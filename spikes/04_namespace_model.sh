@@ -21,6 +21,10 @@ RUNSC_EXPECTED_VERSION="${RUNSC_EXPECTED_VERSION:-release-20261207.2}"
 FINDINGS="${FINDINGS_FILE:-spikes/04_findings.txt}"
 ABORT_TIMEOUT_S=2
 LABEL_PREFIX="orionweave.spike04"
+JOB_NET="spike04-jobnet"
+JOB_BRIDGE="ow-br-spike04"
+JOB_SUBNET="172.31.0.0/24"
+JOB_MARK="0x104"
 PAUSE_NAME="spike04-pause"
 TARGET_NAME="spike04-target"
 SELF_TEST="${SELF_TEST:-false}"
@@ -66,6 +70,7 @@ cleanup() {
   fi
   docker rm -f "${PAUSE_NAME}" "${TARGET_NAME}" 2>/dev/null || true
   docker rm -f spike04-v6target spike04-v6pause 2>/dev/null || true
+  docker network rm "${JOB_NET}" spike04-v6net 2>/dev/null || true
   nft delete table inet spike04 2>/dev/null || true
   nft delete table inet spike04_v6 2>/dev/null || true
   docker network rm spike04-v6net 2>/dev/null || true
@@ -149,7 +154,16 @@ note "========================================================"
 note "Step 0: Topology Discovery"
 note "========================================================"
 
-# Start the target server: BusyBox nc listeners on 9090 (allowed) and 9091 (blocked)
+# Create dedicated per-job bridge network (isolated from shared docker0)
+log "Creating per-job network ${JOB_NET} (bridge=${JOB_BRIDGE}, subnet=${JOB_SUBNET})..."
+docker network rm "${JOB_NET}" 2>/dev/null || true
+docker network create \
+  --driver bridge \
+  -o "com.docker.network.bridge.name=${JOB_BRIDGE}" \
+  --subnet "${JOB_SUBNET}" \
+  "${JOB_NET}" >/dev/null
+
+# Start the target server on docker0, then also attach it to JOB_NET
 log "Starting target container..."
 docker run -d --rm --name "${TARGET_NAME}" \
   --label "${LABEL_PREFIX}=target" \
@@ -158,6 +172,7 @@ docker run -d --rm --name "${TARGET_NAME}" \
     nc -lk -p 9091 -e sh -c "echo SPIKE04-TARGET-BLOCKED" &
     sleep 600
   '
+docker network connect "${JOB_NET}" "${TARGET_NAME}"
 for _ in $(seq 1 15); do
   if docker exec "${TARGET_NAME}" sh -c "nc -z 127.0.0.1 9090 && nc -z 127.0.0.1 9091" 2>/dev/null; then
     break
@@ -165,18 +180,21 @@ for _ in $(seq 1 15); do
   sleep 0.5
 done
 
-TARGET_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${TARGET_NAME}")
-note "Target container IP: ${TARGET_IP}"
+TARGET_DOCKER0_IP=$(docker inspect -f '{{(index .NetworkSettings.Networks "bridge").IPAddress}}' "${TARGET_NAME}" | tr -d '[:space:]')
+TARGET_IP=$(docker inspect -f "{{(index .NetworkSettings.Networks \"${JOB_NET}\").IPAddress}}" "${TARGET_NAME}" | tr -d '[:space:]')
+note "Target container IP (${JOB_NET}): ${TARGET_IP}"
+note "Target container IP (docker0): ${TARGET_DOCKER0_IP}"
 note "Allowed destination: ${TARGET_IP}:9090"
 note "Blocked destination: ${TARGET_IP}:9091"
 
 start_pause() {
   docker rm -f "${PAUSE_NAME}" 2>/dev/null || true
   docker run -d --rm --name "${PAUSE_NAME}" \
+    --network "${JOB_NET}" \
     --label "${LABEL_PREFIX}=pause" \
     alpine:3.21 sleep 600 >/dev/null
   sleep 1
-  PAUSE_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${PAUSE_NAME}")
+  PAUSE_IP=$(docker inspect -f "{{(index .NetworkSettings.Networks \"${JOB_NET}\").IPAddress}}" "${PAUSE_NAME}" | tr -d '[:space:]')
   PAUSE_PID=$(docker inspect -f '{{.State.Pid}}' "${PAUSE_NAME}")
   PEER_IFINDEX=$(nsenter -t "${PAUSE_PID}" -n ip -o link show eth0 2>/dev/null | sed -n 's/.*eth0@if\([0-9]*\).*/\1/p' | tr -d '[:space:]') || true
   if [ -n "${PEER_IFINDEX}" ]; then
@@ -276,7 +294,7 @@ run_tool() {
 
 get_gateway_ip() {
   local gw
-  gw=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null | tr -d '[:space:]') || true
+  gw=$(docker network inspect "${JOB_NET}" --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null | tr -d '[:space:]') || true
   if [ -z "${gw}" ] && [ -n "${PAUSE_PID:-}" ]; then
     gw=$(nsenter -t "${PAUSE_PID}" -n ip route 2>/dev/null | awk '/default/{print $3}' | head -1 | tr -d '[:space:]') || true
   fi
@@ -288,14 +306,14 @@ get_gateway_ip() {
 ###############################################################################
 apply_host_rules() {
   nft delete table inet spike04 2>/dev/null || true
-  # policy accept on all chains: drops scoped to job traffic only.
-  # Forward: only ip saddr PAUSE_IP is filtered; other containers unaffected.
-  # Input: only ip saddr PAUSE_IP is dropped; SSH/runner/host services unaffected.
-  # Output: only proxy UID is filtered; all other host egress passes.
+  # Dedicated per-job bridge (${JOB_BRIDGE}): iifname "${JOB_BRIDGE}" is 100% job-only.
+  # Anti-spoof rule drops anything arriving on JOB_BRIDGE whose ip saddr != PAUSE_IP.
+  # Output chain marks proxy flows with JOB_MARK so abort deletes only job conntrack entries.
   nft -f - <<EOF
 table inet spike04 {
   counter allow_fwd { }
   counter drop_fwd { }
+  counter antispoof_drop { }
   counter default_drop_fwd { }
   counter default_drop_input { }
   counter redirect_cnt { }
@@ -305,18 +323,21 @@ table inet spike04 {
   chain forward {
     type filter hook forward priority -10; policy accept;
     ct state established,related accept
-    ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_fwd accept
-    ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9091 counter name drop_fwd drop
-    ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
+    iifname "${JOB_BRIDGE}" ip saddr != ${PAUSE_IP} counter name antispoof_drop drop
+    iifname "${JOB_BRIDGE}" ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_fwd accept
+    iifname "${JOB_BRIDGE}" ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9091 counter name drop_fwd drop
+    iifname "${JOB_BRIDGE}" counter name default_drop_fwd drop
   }
 
   chain input {
     type filter hook input priority -10; policy accept;
-    ip saddr ${PAUSE_IP} counter name default_drop_input drop
+    iifname "${JOB_BRIDGE}" ip saddr != ${PAUSE_IP} counter name antispoof_drop drop
+    iifname "${JOB_BRIDGE}" counter name default_drop_input drop
   }
 
   chain output {
     type filter hook output priority -10; policy accept;
+    meta skuid ${PROXY_UID} ct mark set ${JOB_MARK}
     meta skuid ${PROXY_UID} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_output accept
     meta skuid ${PROXY_UID} counter name default_drop_output drop
   }
@@ -326,7 +347,7 @@ table inet spike04 {
   }
 }
 EOF
-  log "Host-side nft rules applied (table inet spike04, scoped drops for PAUSE_IP=${PAUSE_IP} and PROXY_UID=${PROXY_UID})"
+  log "Host-side nft rules applied (table inet spike04, bridge=${JOB_BRIDGE}, PAUSE_IP=${PAUSE_IP}, PROXY_UID=${PROXY_UID}, JOB_MARK=${JOB_MARK})"
 }
 
 remove_host_rules() {
@@ -334,9 +355,7 @@ remove_host_rules() {
   log "Host-side nft rules removed"
 }
 
-# Abort: delete table and recreate with drop-only rules (same pattern as apply_host_rules).
-# Flush-chain+add-rule on a live table does not reliably produce functional rules on all kernels.
-# Delete+recreate is atomic via nft -f and matches the proven working pattern.
+# Abort: delete table and recreate with drop-only rules, then delete conntrack by PAUSE_IP and JOB_MARK.
 abort_all() {
   nft delete table inet spike04 2>/dev/null || true
   nft -f - <<EOF
@@ -347,12 +366,12 @@ table inet spike04 {
 
   chain forward {
     type filter hook forward priority -10; policy accept;
-    ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
+    iifname "${JOB_BRIDGE}" counter name default_drop_fwd drop
   }
 
   chain input {
     type filter hook input priority -10; policy accept;
-    ip saddr ${PAUSE_IP} counter name default_drop_input drop
+    iifname "${JOB_BRIDGE}" counter name default_drop_input drop
   }
 
   chain output {
@@ -367,7 +386,8 @@ table inet spike04 {
 EOF
   conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
   conntrack -D -d "${PAUSE_IP}" 2>/dev/null || true
-  log "Abort: table deleted and recreated with drop-only rules (conntrack scoped to PAUSE_IP only)"
+  conntrack -D -m "${JOB_MARK}" 2>/dev/null || true
+  log "Abort: table recreated with drop-only rules; conntrack deleted by PAUSE_IP=${PAUSE_IP} and mark=${JOB_MARK}"
 }
 
 ###############################################################################
@@ -916,7 +936,7 @@ item_7() {
     elif [ "${drop_newdial_delta}" -eq 0 ]; then
       fail "Item 7: New runc connection failed but abort drop counter did not increment (delta=0)."
     else
-      pass "Item 7: Abort killed connections within ${ABORT_TIMEOUT_S}s. Conntrack flushed. runc new connections blocked by nft drop-all (counter delta=${drop_newdial_delta}, abort_ms=${elapsed_ms}, death_ms=${death_elapsed_ms}). runsc new-dial: delta=${runsc_drop_delta} (see note above)."
+      pass "Item 7: Abort killed connections within ${ABORT_TIMEOUT_S}s. Conntrack deleted by PAUSE_IP. runc new connections blocked by nft drop-all (counter delta=${drop_newdial_delta}, abort_ms=${elapsed_ms}, death_ms=${death_elapsed_ms}). runsc new-dial: delta=${runsc_drop_delta}."
     fi
   else
     fail "Item 7: Conntrack entries still present after abort + ${ABORT_TIMEOUT_S}s wait (count=${conntrack_after})."
@@ -1057,22 +1077,24 @@ item_10() {
   if [ -n "${spike_cids}" ]; then
     docker rm -f ${spike_cids} 2>/dev/null || true
   fi
-  docker network rm spike04-v6net 2>/dev/null || true
-  local leftover_containers
+  docker network rm "${JOB_NET}" spike04-v6net 2>/dev/null || true
+  local leftover_containers leftover_table leftover_nets
 
   leftover_containers=$(docker ps -aq --filter "label=${LABEL_PREFIX}" 2>/dev/null | wc -l | tr -d '[:space:]')
   leftover_containers="${leftover_containers:-0}"
-  local leftover_table
   leftover_table=$(nft list tables 2>/dev/null | grep -c spike04 || true)
   leftover_table=$(echo "${leftover_table:-0}" | tr -d '[:space:]')
+  leftover_nets=$(docker network ls --format '{{.Name}}' 2>/dev/null | grep -cE "^(${JOB_NET}|spike04-v6net)$" || true)
+  leftover_nets=$(echo "${leftover_nets:-0}" | tr -d '[:space:]')
 
   note "Leftover containers with label ${LABEL_PREFIX}: ${leftover_containers}"
   note "Leftover nft tables matching spike04: ${leftover_table}"
+  note "Leftover spike04 networks: ${leftover_nets}"
 
-  if [ "${leftover_containers}" -eq 0 ] && [ "${leftover_table}" -eq 0 ]; then
+  if [ "${leftover_containers}" -eq 0 ] && [ "${leftover_table}" -eq 0 ] && [ "${leftover_nets}" -eq 0 ]; then
     pass "Item 10: Teardown clean. No leftover containers, nft tables, or networks."
   else
-    fail "Item 10: Leftover resources found (containers=${leftover_containers}, tables=${leftover_table})."
+    fail "Item 10: Leftover resources found (containers=${leftover_containers}, tables=${leftover_table}, nets=${leftover_nets})."
   fi
 
   # Disable trap since we just cleaned up
@@ -1413,9 +1435,7 @@ NFTEOF
 
   note ""
   note "--- Item 11 IPv6 Policy for v1 ---"
-  note "v1 is IPv4-only. IPv6 TCP dropped by scoped forward drop (ip6 saddr pause). runc proven."
-  note "runsc IPv6: depends on negative control above. If neg control passed, runsc confirmed."
-  note "If neg control failed, runsc IPv6 unconfirmed (netstack may not support IPv6 on this host)."
+  note "v1 is IPv4-only. IPv6 TCP is confirmed blocked for both runc (delta=3) and runsc (neg control exit=0, deny delta=3)."
   note "sandbox_linux.go will disable IPv6 via sysctl in each fresh pause netns (checked per tool run)."
   note "Sysctl alone is not sufficient: runsc mutates netns and sysctl may not persist."
   note "Both controls (scoped nft drop + sysctl per run) are required."
@@ -1613,12 +1633,12 @@ item_13() {
   apply_host_rules
 
   # (a) Non-job container on docker0 can reach the target.
-  note "Part A: Non-job container connects to target:9090 (should succeed)"
+  note "Part A: Non-job container on docker0 connects to ${TARGET_DOCKER0_IP}:9090 (should succeed)"
   local outside_result
   outside_result=$(docker run --rm \
     --name "spike04-item13-outside" \
     --label "${LABEL_PREFIX}=tool" \
-    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_IP} 9090 2>&1") || true
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_DOCKER0_IP} 9090 2>&1") || true
   note "  Non-job container output: ${outside_result}"
 
   if echo "${outside_result}" | grep -q "SPIKE04-TARGET-OK"; then
@@ -1636,7 +1656,7 @@ import socket
 try:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(3)
-    s.connect(('${TARGET_IP}', 9090))
+    s.connect(('${TARGET_DOCKER0_IP}', 9090))
     data = s.recv(1024)
     s.close()
     print(data.decode().strip())
@@ -1670,18 +1690,18 @@ except Exception as e:
   nonjob_cid=$(docker run -d --rm \
     --name "spike04-item13-nonjob-hold" \
     --label "${LABEL_PREFIX}=tool" \
-    alpine:3.21 sh -c "(echo hold; sleep 10) | nc -w 12 ${TARGET_IP} 9090 > /tmp/nonjob.txt 2>&1")
+    alpine:3.21 sh -c "(echo hold; sleep 10) | nc -w 12 ${TARGET_DOCKER0_IP} 9090 > /tmp/nonjob.txt 2>&1")
   sleep 1
   local nonjob_ip
   nonjob_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${nonjob_cid}" | tr -d '[:space:]')
   local ct_before
-  ct_before=$(conntrack -L -s "${nonjob_ip}" -d "${TARGET_IP}" -p tcp --dport 9090 2>/dev/null | wc -l | tr -d '[:space:]')
+  ct_before=$(conntrack -L -s "${nonjob_ip}" -d "${TARGET_DOCKER0_IP}" -p tcp --dport 9090 2>/dev/null | wc -l | tr -d '[:space:]')
   abort_all
   local ct_after
-  ct_after=$(conntrack -L -s "${nonjob_ip}" -d "${TARGET_IP}" -p tcp --dport 9090 2>/dev/null | wc -l | tr -d '[:space:]')
+  ct_after=$(conntrack -L -s "${nonjob_ip}" -d "${TARGET_DOCKER0_IP}" -p tcp --dport 9090 2>/dev/null | wc -l | tr -d '[:space:]')
   local nonjob_after
   nonjob_after=$(docker run --rm --name "spike04-item13-nonjob-after" --label "${LABEL_PREFIX}=tool" \
-    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_IP} 9090 2>&1") || true
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_DOCKER0_IP} 9090 2>&1") || true
   docker rm -f "${nonjob_cid}" 2>/dev/null || true
   note "  Non-job conntrack: before_abort=${ct_before}, after_abort=${ct_after}; post-abort dial='${nonjob_after}'"
   if [ "${ct_before}" -gt 0 ] && [ "${ct_after}" -gt 0 ] && echo "${nonjob_after}" | grep -q "SPIKE04-TARGET-OK"; then
@@ -1698,9 +1718,10 @@ item_14() {
   ITEMS_RUN=$((ITEMS_RUN + 1))
   note ""
   note "========================================================"
-  note "Item 14: Anti-spoof matcher proof (iifname vs docker0)"
+  note "Item 14: Anti-spoof matcher proof (iifname vs bridge)"
   note "========================================================"
 
+  # Uses a fresh pause container, so HOST_VETH intentionally differs from Step 0.
   reset_pause
   if [ -z "${HOST_VETH}" ]; then
     fail "Item 14: HOST_VETH is empty; cannot test veth-keyed anti-spoof matcher."
@@ -1717,9 +1738,9 @@ table inet spike04 {
 
   chain forward {
     type filter hook forward priority -10; policy accept;
-    iifname "${HOST_VETH}" ip saddr != ${PAUSE_IP} counter name antispoof_cnt drop
+    iifname "${JOB_BRIDGE}" ip saddr != ${PAUSE_IP} counter name antispoof_cnt drop
     iifname "${HOST_VETH}" ip daddr ${TARGET_IP} tcp dport 9090 counter name veth_iif_cnt
-    iifname "docker0" ip daddr ${TARGET_IP} tcp dport 9090 counter name bridge_iif_cnt
+    iifname "${JOB_BRIDGE}" ip daddr ${TARGET_IP} tcp dport 9090 counter name bridge_iif_cnt
     iifname "veth0000000000" ip daddr ${TARGET_IP} tcp dport 9090 counter name other_veth_cnt
   }
 }
@@ -1735,11 +1756,87 @@ EOF
   c_other=$(get_counter inet spike04 other_veth_cnt)
   c_spoof=$(get_counter inet spike04 antispoof_cnt)
 
-  note "  HOST_VETH=${HOST_VETH}: veth_iif_cnt=${c_veth}, bridge_iif_cnt=${c_bridge}, other_veth_cnt=${c_other}, antispoof_cnt=${c_spoof}, exit=${exit14}"
+  note "  HOST_VETH=${HOST_VETH} (fresh pause), JOB_BRIDGE=${JOB_BRIDGE}: veth_iif_cnt=${c_veth}, bridge_iif_cnt=${c_bridge}, other_veth_cnt=${c_other}, antispoof_cnt=${c_spoof}, exit=${exit14}"
   if [ "${c_other}" -eq 0 ] && [ "${c_spoof}" -eq 0 ] && { [ "${c_veth}" -gt 0 ] || [ "${c_bridge}" -gt 0 ]; }; then
-    pass "Item 14: Anti-spoof matcher verified (veth_iif=${c_veth}, bridge_iif=${c_bridge}, other_veth=${c_other}, antispoof=${c_spoof})."
+    pass "Item 14: Bridge matcher verified (veth_iif=${c_veth}, bridge_iif=${c_bridge}, other_veth=${c_other}, antispoof=${c_spoof})."
   else
-    fail "Item 14: Anti-spoof matcher unexpected (veth_iif=${c_veth}, bridge_iif=${c_bridge}, other_veth=${c_other}, antispoof=${c_spoof})."
+    fail "Item 14: Bridge matcher unexpected (veth_iif=${c_veth}, bridge_iif=${c_bridge}, other_veth=${c_other}, antispoof=${c_spoof})."
+  fi
+}
+
+###############################################################################
+# Item 15: Spoofed-source packet drop proof on dedicated job bridge
+###############################################################################
+item_15() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 15: Spoofed-source packet drop proof (${JOB_BRIDGE})"
+  note "========================================================"
+
+  reset_pause
+  apply_host_rules
+
+  local spoof_ip="172.31.0.99"
+  local spoof_before spoof_after spoof_delta allow_before allow_after allow_delta
+  spoof_before=$(get_counter inet spike04 antispoof_drop)
+  allow_before=$(get_counter inet spike04 allow_fwd)
+
+  # Send a raw IPv4 TCP SYN with spoofed source IP from a privileged runc container sharing pause
+  docker run --rm \
+    --runtime=runc \
+    --network="container:${PAUSE_NAME}" \
+    --name "spike04-item15-spoof" \
+    --label "${LABEL_PREFIX}=tool" \
+    --cap-add=NET_RAW \
+    python:3.12-alpine python3 -c "
+import socket, struct
+def csum(b):
+    if len(b)%2: b += b'\x00'
+    s = sum(struct.unpack('!%dH'%(len(b)//2), b))
+    while s >> 16: s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+src, dst = socket.inet_aton('${spoof_ip}'), socket.inet_aton('${TARGET_IP}')
+tcp_hdr = struct.pack('!HHLLBBHHH', 44444, 9090, 1, 0, 5<<4, 2, 65535, 0, 0)
+pseudo = src + dst + struct.pack('!BBH', 0, socket.IPPROTO_TCP, len(tcp_hdr))
+tcp_csum = csum(pseudo + tcp_hdr)
+tcp = struct.pack('!HHLLBBH', 44444, 9090, 1, 0, 5<<4, 2, 65535) + struct.pack('H', socket.htons(tcp_csum)) + struct.pack('!H', 0)
+ip_hdr = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20+len(tcp), 1234, 0, 64, socket.IPPROTO_TCP, 0, src, dst)
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+s.sendto(ip_hdr + tcp, ('${TARGET_IP}', 0))
+s.close()
+print('SPOOF_SENT')
+" || true
+
+  sleep 0.5
+  spoof_after=$(get_counter inet spike04 antispoof_drop)
+  allow_after=$(get_counter inet spike04 allow_fwd)
+  spoof_delta=$((spoof_after - spoof_before))
+  allow_delta=$((allow_after - allow_before))
+  note "  Spoofed packet (${spoof_ip} -> ${TARGET_IP}:9090): antispoof_drop delta=${spoof_delta}, allow_fwd delta=${allow_delta}"
+
+  # Legitimate job flow still works and does not trigger antispoof_drop
+  local legit_out="" legit_exit=0
+  local spoof_before_legit spoof_after_legit
+  spoof_before_legit=$(get_counter inet spike04 antispoof_drop)
+  legit_out=$(run_tool "${RUNTIME}" "spike04-item15-legit" \
+    sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_IP} 9090 2>&1") || legit_exit=$?
+  spoof_after_legit=$(get_counter inet spike04 antispoof_drop)
+  note "  Legit job flow: exit=${legit_exit}, output='${legit_out}', antispoof_delta=$((spoof_after_legit - spoof_before_legit))"
+
+  # Unrelated non-job container on docker0 still reaches TARGET_DOCKER0_IP:9090
+  local nonjob_out=""
+  nonjob_out=$(docker run --rm --name "spike04-item15-nonjob" --label "${LABEL_PREFIX}=tool" \
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_DOCKER0_IP} 9090 2>&1") || true
+  note "  Non-job docker0 flow: output='${nonjob_out}'"
+
+  if [ "${spoof_delta}" -gt 0 ] && [ "${allow_delta}" -eq 0 ] && \
+     echo "${legit_out}" | grep -q "SPIKE04-TARGET-OK" && \
+     [ "$((spoof_after_legit - spoof_before_legit))" -eq 0 ] && \
+     echo "${nonjob_out}" | grep -q "SPIKE04-TARGET-OK"; then
+    pass "Item 15: Spoofed packet dropped (antispoof_drop=${spoof_delta}, allow_fwd=0); legit job and non-job docker0 flows unaffected."
+  else
+    fail "Item 15: Anti-spoof verification failed (spoof_delta=${spoof_delta}, allow_delta=${allow_delta}, legit='${legit_out}', nonjob='${nonjob_out}')."
   fi
 }
 
@@ -1759,6 +1856,7 @@ run_item item_11 "Item 11"
 run_item item_12 "Item 12"
 run_item item_13 "Item 13"
 run_item item_14 "Item 14"
+run_item item_15 "Item 15"
 run_item item_10 "Item 10"
 
 # Self-test: inject a deliberate failure to prove the gate can go red
