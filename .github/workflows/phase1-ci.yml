@@ -36,11 +36,15 @@ jobs:
       - name: Install nftables, conntrack, and gVisor runsc
         run: |
           sudo apt-get update
-          sudo apt-get install -y nftables conntrack iproute2
-          curl -fsSL https://storage.googleapis.com/gvisor/releases/release/latest/x86_64/runsc -o /tmp/runsc
-          sudo install -m 0755 /tmp/runsc /usr/local/bin/runsc
-          sudo /usr/local/bin/runsc install
+          sudo apt-get install -y nftables conntrack iproute2 apt-transport-https ca-certificates curl gnupg
+          curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y runsc
+          runsc --version
+          sudo runsc install
           sudo systemctl restart docker
+          docker info | grep -i runsc
 
       - name: Run Spike 01 (netns + nftables + conntrack abort)
         run: sudo bash spikes/01_netns_nftables_docker.sh
