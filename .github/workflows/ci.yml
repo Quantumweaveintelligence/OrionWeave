@@ -35,15 +35,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Install nftables, conntrack, and gVisor runsc
+      - name: Install nftables, conntrack, and pinned gVisor runsc
         timeout-minutes: 5
         run: |
           sudo apt-get update
-          sudo apt-get install -y nftables conntrack iproute2 apt-transport-https ca-certificates curl gnupg
-          curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list > /dev/null
-          sudo apt-get update
-          sudo apt-get install -y runsc
+          sudo apt-get install -y nftables conntrack iproute2 curl
+          curl -fsSL https://storage.googleapis.com/gvisor/releases/pool/20261207.2/binary-amd64/runsc.deb -o /tmp/runsc.deb
+          echo "9f09e4ec9f95423480f8059b392b43906943eeccaf50ee553b43527a9db1dcd8  /tmp/runsc.deb" | sha256sum -c -
+          sudo dpkg -i /tmp/runsc.deb
           runsc --version
           sudo runsc install
           sudo systemctl restart docker
@@ -75,15 +74,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Install nftables, conntrack, and gVisor runsc
+      - name: Install nftables, conntrack, and pinned gVisor runsc
         timeout-minutes: 5
         run: |
           sudo apt-get update
-          sudo apt-get install -y nftables conntrack iproute2 apt-transport-https ca-certificates curl gnupg
-          curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list > /dev/null
-          sudo apt-get update
-          sudo apt-get install -y runsc
+          sudo apt-get install -y nftables conntrack iproute2 curl
+          curl -fsSL https://storage.googleapis.com/gvisor/releases/pool/20261207.2/binary-amd64/runsc.deb -o /tmp/runsc.deb
+          echo "9f09e4ec9f95423480f8059b392b43906943eeccaf50ee553b43527a9db1dcd8  /tmp/runsc.deb" | sha256sum -c -
+          sudo dpkg -i /tmp/runsc.deb
           runsc --version
           sudo runsc install
           sudo systemctl restart docker

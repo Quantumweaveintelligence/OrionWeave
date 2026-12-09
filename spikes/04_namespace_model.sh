@@ -17,6 +17,7 @@ set -Eeuo pipefail
 ###############################################################################
 RUNTIME="${DOCKER_RUNTIME:-runsc}"
 REQUIRE_GVISOR="${REQUIRE_GVISOR:-true}"
+RUNSC_EXPECTED_VERSION="${RUNSC_EXPECTED_VERSION:-release-20261207.2}"
 FINDINGS="${FINDINGS_FILE:-spikes/04_findings.txt}"
 ABORT_TIMEOUT_S=2
 LABEL_PREFIX="orionweave.spike04"
@@ -114,6 +115,14 @@ if ! docker info --format '{{json .Runtimes}}' | grep -q "\"${RUNTIME}\""; then
   RUNTIME="runc"
 fi
 
+if [ "${RUNTIME}" = "runsc" ] && [ -n "${RUNSC_EXPECTED_VERSION}" ]; then
+  actual_runsc=$(runsc --version 2>/dev/null | head -1 || echo "unknown")
+  if ! echo "${actual_runsc}" | grep -q "${RUNSC_EXPECTED_VERSION}"; then
+    fail "runsc version mismatch: expected '${RUNSC_EXPECTED_VERSION}', got '${actual_runsc}'."
+    exit 1
+  fi
+fi
+
 # Version banner
 note "--- Versions ---"
 note "Kernel: $(uname -r)"
@@ -169,6 +178,12 @@ start_pause() {
   sleep 1
   PAUSE_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${PAUSE_NAME}")
   PAUSE_PID=$(docker inspect -f '{{.State.Pid}}' "${PAUSE_NAME}")
+  PEER_IFINDEX=$(nsenter -t "${PAUSE_PID}" -n ip -o link show eth0 2>/dev/null | sed -n 's/.*eth0@if\([0-9]*\).*/\1/p' | tr -d '[:space:]') || true
+  if [ -n "${PEER_IFINDEX}" ]; then
+    HOST_VETH=$(ip -o link | awk -F'[ :]+' -v idx="${PEER_IFINDEX}" '$1 == idx {print $2}' | sed 's/@.*//' | tr -d '[:space:]') || true
+  else
+    HOST_VETH=""
+  fi
 }
 
 reset_pause() {
@@ -176,7 +191,7 @@ reset_pause() {
   routes=$(nsenter -t "${PAUSE_PID:-0}" -n ip route 2>/dev/null | tr '\n' ';' || true)
   log "Pre-reset pause netns (IP=${PAUSE_IP:-none}, PID=${PAUSE_PID:-0}, routes=${routes:-empty})"
   start_pause
-  log "Fresh pause netns (IP=${PAUSE_IP}, PID=${PAUSE_PID})"
+  log "Fresh pause netns (IP=${PAUSE_IP}, PID=${PAUSE_PID}, HOST_VETH=${HOST_VETH:-none})"
 }
 
 # Start the pause container (holds the job netns)
@@ -184,15 +199,9 @@ log "Starting pause container..."
 start_pause
 note "Pause container IP: ${PAUSE_IP}"
 note "Pause container PID: ${PAUSE_PID}"
-
-# Discover the veth pair
-# The pause container's netns has an eth0; find the peer ifindex on the host
-PEER_IFINDEX=$(nsenter -t "${PAUSE_PID}" -n cat /sys/class/net/eth0/iflink 2>/dev/null || echo "")
-if [ -n "${PEER_IFINDEX}" ]; then
-  HOST_VETH=$(ip -o link | awk -F'[ :]+' -v idx="${PEER_IFINDEX}" '$1 == idx {print $2}' | sed 's/@.*//')
+if [ -n "${HOST_VETH}" ]; then
   note "Host-side veth for pause: ${HOST_VETH} (ifindex ${PEER_IFINDEX})"
 else
-  HOST_VETH=""
   note "Could not discover host-side veth"
 fi
 
@@ -357,8 +366,8 @@ table inet spike04 {
 }
 EOF
   conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
-  conntrack -D -d "${TARGET_IP}" 2>/dev/null || true
-  log "Abort: table deleted and recreated with drop-only rules"
+  conntrack -D -d "${PAUSE_IP}" 2>/dev/null || true
+  log "Abort: table deleted and recreated with drop-only rules (conntrack scoped to PAUSE_IP only)"
 }
 
 ###############################################################################
@@ -855,19 +864,19 @@ item_7() {
   abort_all
 
   # New-dial test: use a FRESH runc container on the fresh pause netns.
-  local drop_before_newdial drop_after_newdial drop_newdial_delta
+  local drop_before_newdial drop_after_newdial drop_newdial_delta runc_exit=0
   drop_before_newdial=$(get_counter inet spike04 default_drop_fwd)
   local new_conn_result
   new_conn_result=$(run_tool runc "spike04-item7-newdial" \
-    sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1") || true
+    sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1") || runc_exit=$?
   drop_after_newdial=$(get_counter inet spike04 default_drop_fwd)
   drop_newdial_delta=$((drop_after_newdial - drop_before_newdial))
-  note "New-dial drop counter delta: ${drop_newdial_delta} (runc, fresh pause netns, result=${new_conn_result})"
+  note "New-dial drop counter: before=${drop_before_newdial}, after=${drop_after_newdial}, delta=${drop_newdial_delta} (runc, exit=${runc_exit}, output='${new_conn_result}')"
 
-  # Also observe runsc new-dial after abort: production tools use runsc.
+  # Also observe runsc new-dial after abort: production tools use runsc (independent baseline).
   reset_pause
   abort_all
-  local runsc_drop_before runsc_drop_after runsc_drop_delta
+  local runsc_drop_before runsc_drop_after runsc_drop_delta runsc_exit=0
   runsc_drop_before=$(get_counter inet spike04 default_drop_fwd)
   local runsc_newdial_result
   runsc_newdial_result=$(docker run --rm \
@@ -882,10 +891,10 @@ item_7() {
     --tmpfs /tmp:rw,noexec,nosuid,size=16m \
     --pids-limit=64 \
     --memory=128m \
-    alpine:3.21 sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1") || true
+    alpine:3.21 sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1") || runsc_exit=$?
   runsc_drop_after=$(get_counter inet spike04 default_drop_fwd)
   runsc_drop_delta=$((runsc_drop_after - runsc_drop_before))
-  note "runsc new-dial after abort: output='${runsc_newdial_result}', counter delta=${runsc_drop_delta}"
+  note "runsc new-dial after abort: before=${runsc_drop_before}, after=${runsc_drop_after}, delta=${runsc_drop_delta}, exit=${runsc_exit}, output='${runsc_newdial_result}'"
   if echo "${runsc_newdial_result}" | grep -q "SPIKE04-TARGET-OK"; then
     note "  WARN: runsc new-dial reached target after abort."
   elif [ "${runsc_drop_delta}" -eq 0 ]; then
@@ -1109,30 +1118,33 @@ item_11() {
     fail "Item 11a-runc: IPv4 traffic to unallowed port was not caught by default-deny (delta=${delta_default})."
   fi
 
-  # 11a runsc variant: production uses runsc, so verify it is also blocked.
-  # runsc userspace netstack may not produce wire packets (counter may stay 0),
-  # but the connection must still fail.
-  note "Part A (runsc): IPv4 to ${TARGET_IP}:8888 via runsc"
-  local runsc_11a_result
-  runsc_11a_result=$(docker run --rm \
-    --runtime="${RUNTIME}" \
-    --network="container:${PAUSE_NAME}" \
-    --name "spike04-item11a-runsc" \
-    --label "${LABEL_PREFIX}=tool" \
-    --user 10001:10001 \
-    --cap-drop=ALL \
-    --security-opt=no-new-privileges:true \
-    --read-only \
-    --tmpfs /tmp:rw,noexec,nosuid,size=16m \
-    --pids-limit=64 \
-    --memory=128m \
-    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 2 ${TARGET_IP} 8888 2>&1") || true
+  # 11a runsc variant: fresh pause + positive control (9090 succeeds) + 8888 blocked with counter delta > 0
+  reset_pause
+  apply_host_rules
+  local pos_11a_exit=0 pos_11a_out=""
+  pos_11a_out=$(run_tool "${RUNTIME}" "spike04-item11a-pos" \
+    sh -c "(echo test; sleep 1) | nc -w 2 ${TARGET_IP} 9090 2>&1") || pos_11a_exit=$?
+  note "Part A (runsc) positive control (9090): exit=${pos_11a_exit}, output='${pos_11a_out}'"
 
-  note "  runsc output: ${runsc_11a_result}"
+  reset_pause
+  apply_host_rules
+  note "Part A (runsc): IPv4 to ${TARGET_IP}:8888 via runsc"
+  local before_11a_r after_11a_r delta_11a_r runsc_11a_exit=0 runsc_11a_result=""
+  before_11a_r=$(get_counter inet spike04 default_drop_fwd)
+  runsc_11a_result=$(run_tool "${RUNTIME}" "spike04-item11a-runsc" \
+    sh -c "(echo test; sleep 1) | nc -w 2 ${TARGET_IP} 8888 2>&1") || runsc_11a_exit=$?
+  after_11a_r=$(get_counter inet spike04 default_drop_fwd)
+  delta_11a_r=$((after_11a_r - before_11a_r))
+
+  note "  runsc 11a: exit=${runsc_11a_exit}, default_drop_fwd delta=${delta_11a_r}, output='${runsc_11a_result}'"
   if echo "${runsc_11a_result}" | grep -q "SPIKE04-TARGET"; then
     fail "Item 11a-runsc: runsc traffic to unallowed port reached target despite default-deny."
+  elif ! echo "${pos_11a_out}" | grep -q "SPIKE04-TARGET-OK"; then
+    fail "Item 11a-runsc: positive control (9090) failed (exit=${pos_11a_exit}); cannot prove 8888 block non-vacuously."
+  elif [ "${delta_11a_r}" -gt 0 ]; then
+    pass "Item 11a-runsc: runsc traffic to unallowed port blocked by default-deny (pos=ok, exit=${runsc_11a_exit}, counter delta=${delta_11a_r})."
   else
-    pass "Item 11a-runsc: runsc traffic to unallowed port blocked. (Counter proof from runc above; runsc netstack may not emit wire packets.)"
+    fail "Item 11a-runsc: blocked but default_drop_fwd delta=0 (exit=${runsc_11a_exit})."
   fi
 
   # --- Part B: IPv6 with negative control ---
@@ -1317,7 +1329,7 @@ time.sleep(600)
   nft delete table inet spike04_v6 2>/dev/null || true
   remove_host_rules
 
-  local ipv6_runsc_neg_result
+  local ipv6_runsc_neg_result="" ipv6_runsc_neg_exit=0
   ipv6_runsc_neg_result=$(docker run --rm \
     --runtime="${RUNTIME}" \
     --network="container:${v6_pause}" \
@@ -1330,17 +1342,23 @@ time.sleep(600)
     --tmpfs /tmp:rw,noexec,nosuid,size=16m \
     --pids-limit=64 \
     --memory=128m \
-    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${v6_target_ip6} 9094 2>&1") || true
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${v6_target_ip6} 9094 2>&1") || ipv6_runsc_neg_exit=$?
 
   local runsc_neg_ok=false
   if echo "${ipv6_runsc_neg_result}" | grep -q "SPIKE04-IPV6-OK"; then
-    note "  Negative control: runsc IPv6 connect succeeded without nft table. Good."
+    note "  Negative control: runsc IPv6 connect succeeded without nft table (exit=${ipv6_runsc_neg_exit}). Good."
     runsc_neg_ok=true
   else
-    note "  Negative control: runsc IPv6 connect failed even without nft table."
+    note "  Negative control: runsc IPv6 connect failed even without nft table (exit=${ipv6_runsc_neg_exit})."
     note "  Output: ${ipv6_runsc_neg_result}"
-    note "  runsc userspace netstack may not support IPv6 on this host."
   fi
+
+  # Fresh v6 pause container so neg-control runsc exit mutation does not affect the deny test
+  docker rm -f "${v6_pause}" 2>/dev/null || true
+  docker run -d --rm --name "${v6_pause}" --network "${v6net}" --label "${LABEL_PREFIX}=pause" alpine:3.21 sleep 600 >/dev/null
+  sleep 1
+  v6_pause_ip6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "${v6_pause}" | tr -d '[:space:]')
+  note "  Fresh v6 pause for deny test: ${v6_pause_ip6}"
 
   # Apply default-deny and test again
   nft -f - <<NFTEOF
@@ -1353,10 +1371,9 @@ table inet spike04_v6 {
 }
 NFTEOF
 
-  local before_v6r after_v6r delta_v6r
+  local before_v6r after_v6r delta_v6r ipv6_runsc_exit=0 ipv6_runsc_result=""
   before_v6r=$(get_counter inet spike04_v6 default_drop_v6)
 
-  local ipv6_runsc_result
   ipv6_runsc_result=$(docker run --rm \
     --runtime="${RUNTIME}" \
     --network="container:${v6_pause}" \
@@ -1369,23 +1386,22 @@ NFTEOF
     --tmpfs /tmp:rw,noexec,nosuid,size=16m \
     --pids-limit=64 \
     --memory=128m \
-    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${v6_target_ip6} 9094 2>&1") || true
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${v6_target_ip6} 9094 2>&1") || ipv6_runsc_exit=$?
 
   after_v6r=$(get_counter inet spike04_v6 default_drop_v6)
   delta_v6r=$((after_v6r - before_v6r))
-  note "  default_drop_v6 delta (IPv6/runsc): ${delta_v6r}"
+  note "  11c deny test: exit=${ipv6_runsc_exit}, default_drop_v6 delta=${delta_v6r}, output='${ipv6_runsc_result}'"
 
   nft delete table inet spike04_v6 2>/dev/null || true
   kill "${ipv6_listener_pid_c}" 2>/dev/null || true
 
   if ! echo "${ipv6_runsc_result}" | grep -q "SPIKE04-IPV6-OK"; then
-    if "${runsc_neg_ok}"; then
-      pass "Item 11c: IPv6 from runsc: negative control passed (no table = success), default-deny = blocked. Counter delta: ${delta_v6r}. runc proven; runsc confirmed."
+    if "${runsc_neg_ok}" && [ "${delta_v6r}" -gt 0 ]; then
+      pass "Item 11c: IPv6 from runsc: negative control passed, default-deny blocked with counter delta=${delta_v6r} (exit=${ipv6_runsc_exit}). runc proven; runsc confirmed."
+    elif "${runsc_neg_ok}"; then
+      fail "Item 11c: runsc IPv6 blocked but default_drop_v6 delta=0 (runc proven; runsc unconfirmed — blocked by something other than counted rule)."
     else
-      pass "Item 11c: IPv6 from runsc blocked under default-deny. Counter delta: ${delta_v6r}. runc proven; runsc unconfirmed (negative control failed — runsc IPv6 may not work on this host)."
-    fi
-    if [ "${delta_v6r}" -eq 0 ]; then
-      note "  Note: runsc userspace netstack may not emit IPv6 wire packets. Sysctl disable is defense in depth."
+      fail "Item 11c: runsc IPv6 negative control failed (exit=${ipv6_runsc_neg_exit}); runc proven; runsc unconfirmed."
     fi
   else
     fail "Item 11c: IPv6 traffic from runsc reached target despite default-deny forward chain."
@@ -1647,6 +1663,84 @@ except Exception as e:
   else
     pass "Item 13c: Job container blocked on unallowed port. Scoped forward drop effective."
   fi
+
+  # (d) Post-abort unrelated-flow survival: non-job flow established before abort survives abort_all()
+  note "Part D: Non-job container established flow survives abort_all()"
+  local nonjob_cid
+  nonjob_cid=$(docker run -d --rm \
+    --name "spike04-item13-nonjob-hold" \
+    --label "${LABEL_PREFIX}=tool" \
+    alpine:3.21 sh -c "(echo hold; sleep 10) | nc -w 12 ${TARGET_IP} 9090 > /tmp/nonjob.txt 2>&1")
+  sleep 1
+  local nonjob_ip
+  nonjob_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${nonjob_cid}" | tr -d '[:space:]')
+  local ct_before
+  ct_before=$(conntrack -L -s "${nonjob_ip}" -d "${TARGET_IP}" -p tcp --dport 9090 2>/dev/null | wc -l | tr -d '[:space:]')
+  abort_all
+  local ct_after
+  ct_after=$(conntrack -L -s "${nonjob_ip}" -d "${TARGET_IP}" -p tcp --dport 9090 2>/dev/null | wc -l | tr -d '[:space:]')
+  local nonjob_after
+  nonjob_after=$(docker run --rm --name "spike04-item13-nonjob-after" --label "${LABEL_PREFIX}=tool" \
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_IP} 9090 2>&1") || true
+  docker rm -f "${nonjob_cid}" 2>/dev/null || true
+  note "  Non-job conntrack: before_abort=${ct_before}, after_abort=${ct_after}; post-abort dial='${nonjob_after}'"
+  if [ "${ct_before}" -gt 0 ] && [ "${ct_after}" -gt 0 ] && echo "${nonjob_after}" | grep -q "SPIKE04-TARGET-OK"; then
+    pass "Item 13d: Unrelated non-job flow survived abort_all() (conntrack ${ct_before}->${ct_after}) and new non-job dial succeeded."
+  else
+    fail "Item 13d: Unrelated non-job flow affected by abort_all() (conntrack ${ct_before}->${ct_after}, after='${nonjob_after}')."
+  fi
+}
+
+###############################################################################
+# Item 14: Anti-spoof matcher proof under br_netfilter
+###############################################################################
+item_14() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 14: Anti-spoof matcher proof (iifname vs docker0)"
+  note "========================================================"
+
+  reset_pause
+  if [ -z "${HOST_VETH}" ]; then
+    fail "Item 14: HOST_VETH is empty; cannot test veth-keyed anti-spoof matcher."
+    return 0
+  fi
+
+  nft delete table inet spike04 2>/dev/null || true
+  nft -f - <<EOF
+table inet spike04 {
+  counter veth_iif_cnt { }
+  counter bridge_iif_cnt { }
+  counter other_veth_cnt { }
+  counter antispoof_cnt { }
+
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "${HOST_VETH}" ip saddr != ${PAUSE_IP} counter name antispoof_cnt drop
+    iifname "${HOST_VETH}" ip daddr ${TARGET_IP} tcp dport 9090 counter name veth_iif_cnt
+    iifname "docker0" ip daddr ${TARGET_IP} tcp dport 9090 counter name bridge_iif_cnt
+    iifname "veth_nonexistent" ip daddr ${TARGET_IP} tcp dport 9090 counter name other_veth_cnt
+  }
+}
+EOF
+
+  local out14="" exit14=0
+  out14=$(run_tool "${RUNTIME}" "spike04-item14" \
+    sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_IP} 9090 2>&1") || exit14=$?
+
+  local c_veth c_bridge c_other c_spoof
+  c_veth=$(get_counter inet spike04 veth_iif_cnt)
+  c_bridge=$(get_counter inet spike04 bridge_iif_cnt)
+  c_other=$(get_counter inet spike04 other_veth_cnt)
+  c_spoof=$(get_counter inet spike04 antispoof_cnt)
+
+  note "  HOST_VETH=${HOST_VETH}: veth_iif_cnt=${c_veth}, bridge_iif_cnt=${c_bridge}, other_veth_cnt=${c_other}, antispoof_cnt=${c_spoof}, exit=${exit14}"
+  if [ "${c_other}" -eq 0 ] && [ "${c_spoof}" -eq 0 ] && { [ "${c_veth}" -gt 0 ] || [ "${c_bridge}" -gt 0 ]; }; then
+    pass "Item 14: Anti-spoof matcher verified (veth_iif=${c_veth}, bridge_iif=${c_bridge}, other_veth=${c_other}, antispoof=${c_spoof})."
+  else
+    fail "Item 14: Anti-spoof matcher unexpected (veth_iif=${c_veth}, bridge_iif=${c_bridge}, other_veth=${c_other}, antispoof=${c_spoof})."
+  fi
 }
 
 ###############################################################################
@@ -1664,6 +1758,7 @@ run_item item_9 "Item 9"
 run_item item_11 "Item 11"
 run_item item_12 "Item 12"
 run_item item_13 "Item 13"
+run_item item_14 "Item 14"
 run_item item_10 "Item 10"
 
 # Self-test: inject a deliberate failure to prove the gate can go red
