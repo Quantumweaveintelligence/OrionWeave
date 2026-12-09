@@ -1042,7 +1042,7 @@ item_11() {
   # Create a temporary IPv6-enabled Docker network
   local v6net="spike04-v6net"
   docker network rm "${v6net}" 2>/dev/null || true
-  docker network create --ipv6 --subnet "fd00:s04::/64" --subnet "172.30.0.0/24" "${v6net}" || {
+  docker network create --ipv6 --subnet "fd00:a04::/64" --subnet "172.30.0.0/24" "${v6net}" || {
     note "  Could not create IPv6 Docker network."
     undet "Item 11b: Cannot create IPv6 network. Skipping IPv6 test."
     return 0
