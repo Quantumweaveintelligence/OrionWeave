@@ -788,18 +788,27 @@ item_7() {
   local start_ns end_ns elapsed_ms
   start_ns=$(date +%s%N)
 
-  # Step 1: Drop-all — replace ALL chains with scoped counted drops.
+  # Step 1: Drop-all — atomically replace ALL chains with scoped counted drops.
   # Must NOT include ct state established,related accept, so open flows die.
   # Drops scoped to job traffic only (PAUSE_IP + PROXY_UID). Host unaffected.
-  nft flush chain inet spike04 forward
-  nft add rule inet spike04 forward ip saddr "${PAUSE_IP}" counter name default_drop_fwd drop
-  nft flush chain inet spike04 input
-  nft add rule inet spike04 input ip saddr "${PAUSE_IP}" counter name default_drop_input drop
-  nft flush chain inet spike04 output
-  nft add rule inet spike04 output meta skuid "${PROXY_UID}" counter name default_drop_output drop
-  nft flush chain inet spike04 prerouting
+  # Uses nft -f - (atomic) to avoid race where chain is empty between flush and add.
+  nft -f - <<NFT_ABORT
+flush chain inet spike04 forward
+add rule inet spike04 forward ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
+flush chain inet spike04 input
+add rule inet spike04 input ip saddr ${PAUSE_IP} counter name default_drop_input drop
+flush chain inet spike04 output
+add rule inet spike04 output meta skuid ${PROXY_UID} counter name default_drop_output drop
+flush chain inet spike04 prerouting
+NFT_ABORT
   # Step 2: Flush conntrack for this source
   conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
+
+  # Debug: verify abort rules are in place
+  note "  Abort forward chain:"
+  nft list chain inet spike04 forward 2>&1 | while IFS= read -r line; do note "    ${line}"; done
+  note "  Abort output chain:"
+  nft list chain inet spike04 output 2>&1 | while IFS= read -r line; do note "    ${line}"; done
 
   end_ns=$(date +%s%N)
   elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
@@ -1497,15 +1506,24 @@ PYEOF
   local abort_start abort_end abort_ms
   abort_start=$(date +%s%N)
 
-  nft flush chain inet spike04 forward
-  nft add rule inet spike04 forward ip saddr "${PAUSE_IP}" counter name default_drop_fwd drop
-  nft flush chain inet spike04 input
-  nft add rule inet spike04 input ip saddr "${PAUSE_IP}" counter name default_drop_input drop
-  nft flush chain inet spike04 output
-  nft add rule inet spike04 output meta skuid "${PROXY_UID}" counter name default_drop_output drop
-  nft flush chain inet spike04 prerouting
+  # Atomic abort: nft -f - avoids race where chain is empty between flush and add.
+  nft -f - <<NFT_ABORT12
+flush chain inet spike04 forward
+add rule inet spike04 forward ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
+flush chain inet spike04 input
+add rule inet spike04 input ip saddr ${PAUSE_IP} counter name default_drop_input drop
+flush chain inet spike04 output
+add rule inet spike04 output meta skuid ${PROXY_UID} counter name default_drop_output drop
+flush chain inet spike04 prerouting
+NFT_ABORT12
   conntrack -D -d "${TARGET_IP}" 2>/dev/null || true
   conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
+
+  # Debug: verify abort rules are in place
+  note "  Abort forward chain after atomic load:"
+  nft list chain inet spike04 forward 2>&1 | while IFS= read -r line; do note "    ${line}"; done
+  note "  Abort output chain after atomic load:"
+  nft list chain inet spike04 output 2>&1 | while IFS= read -r line; do note "    ${line}"; done
 
   abort_end=$(date +%s%N)
   abort_ms=$(( (abort_end - abort_start) / 1000000 ))
