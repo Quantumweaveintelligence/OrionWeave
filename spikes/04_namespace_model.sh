@@ -331,6 +331,7 @@ table inet spike04 {
 
   chain input {
     type filter hook input priority -10; policy accept;
+    ct state established,related accept
     iifname "${JOB_BRIDGE}" ip saddr != ${PAUSE_IP} counter name antispoof_drop drop
     iifname "${JOB_BRIDGE}" counter name default_drop_input drop
   }
@@ -1738,6 +1739,7 @@ table inet spike04 {
 
   chain forward {
     type filter hook forward priority -10; policy accept;
+    ct state established,related accept
     iifname "${JOB_BRIDGE}" ip saddr != ${PAUSE_IP} counter name antispoof_cnt drop
     iifname "${HOST_VETH}" ip daddr ${TARGET_IP} tcp dport 9090 counter name veth_iif_cnt
     iifname "${JOB_BRIDGE}" ip daddr ${TARGET_IP} tcp dport 9090 counter name bridge_iif_cnt
