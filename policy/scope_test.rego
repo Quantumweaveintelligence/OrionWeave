@@ -146,6 +146,19 @@ test_ssrf_private_in_cidr_allowed_metadata_always_denied if {
 	}
 }
 
+# Window boundary: request at exact start time must be allowed.
+test_window_exact_start_boundary_allowed if {
+	allowed with data.scope as base_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T22:00:00+05:30",
+	}
+}
+
 test_window_midnight_crossing_and_hard_stop if {
 	not allowed with data.scope as base_scope with input as {
 		"host": "www.example.com",
@@ -167,5 +180,215 @@ test_wildcard_queue_for_admin_blocks_unapproved_subdomain if {
 		"path": "/",
 		"tier": "safe-active",
 		"time": "2026-12-12T23:00:00+05:30",
+	}
+}
+
+# --- New tests from must-fix item 5 ---
+
+# DST duplicate hour: 2026-11-01 01:00-02:00 ET repeats on fall-back.
+# Window: 00:30 EDT (-04:00) to 04:00 EST (-05:00). Both offsets of 01:30 are inside.
+test_dst_fall_back_duplicate_hour_both_offsets_allowed if {
+	dst_scope := json.patch(base_scope, [
+		{"op": "replace", "path": "/limits/window/start", "value": "2026-11-01T00:30:00-04:00"},
+		{"op": "replace", "path": "/limits/window/end", "value": "2026-11-01T04:00:00-05:00"},
+	])
+	# First 01:30 (still EDT, -04:00)
+	allowed with data.scope as dst_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-11-01T01:30:00-04:00",
+	}
+	# Second 01:30 (after fall-back, EST, -05:00)
+	allowed with data.scope as dst_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-11-01T01:30:00-05:00",
+	}
+}
+
+# Intrusive tier: blocked when only passive/safe-active allowed.
+test_intrusive_tier_blocked_when_not_in_tiers_allowed if {
+	not allowed with data.scope as base_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "intrusive",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+}
+
+# Intrusive tier: allowed when added to tiers_allowed, POST permitted.
+test_intrusive_tier_allowed_when_in_tiers if {
+	intrusive_scope := json.patch(base_scope, [
+		{"op": "replace", "path": "/tiers_allowed", "value": ["passive", "safe-active", "intrusive"]},
+	])
+	allowed with data.scope as intrusive_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "POST",
+		"path": "/v1/update",
+		"tier": "intrusive",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+}
+
+# auto_include wildcard: subdomain auto-allowed, but not bare domain or excluded host.
+test_auto_include_wildcard_allows_subdomain if {
+	auto_scope := json.patch(base_scope, [
+		{"op": "replace", "path": "/in_scope/wildcard_policy", "value": "auto_include"},
+	])
+	allowed with data.scope as auto_scope with input as {
+		"host": "staging.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+	# excluded host still blocked even with auto_include
+	not allowed with data.scope as auto_scope with input as {
+		"host": "payments.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+}
+
+# Passthrough: host/IP/port/tier/time enforced, HTTP method/path skipped.
+test_passthrough_skips_http_inspection if {
+	allowed with data.scope as base_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "POST",
+		"path": "/admin/secret",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+		"is_passthrough": true,
+	}
+	# passthrough still blocked if host not in scope
+	not allowed with data.scope as base_scope with input as {
+		"host": "evil.com",
+		"ip": "1.2.3.4",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+		"is_passthrough": true,
+	}
+}
+
+# WebSocket upgrade: blocked for non-intrusive, allowed for intrusive.
+test_websocket_upgrade_blocked_non_intrusive if {
+	not allowed with data.scope as base_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/ws",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+		"is_websocket_upgrade": true,
+	}
+	intrusive_scope := json.patch(base_scope, [
+		{"op": "replace", "path": "/tiers_allowed", "value": ["intrusive"]},
+	])
+	allowed with data.scope as intrusive_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/ws",
+		"tier": "intrusive",
+		"time": "2026-12-12T23:00:00+05:30",
+		"is_websocket_upgrade": true,
+	}
+}
+
+# IPv6: allowed when 6 in ip_versions, blocked when only 4.
+test_ipv6_allowed_when_configured if {
+	v6_scope := json.patch(base_scope, [
+		{"op": "replace", "path": "/in_scope/ip_versions", "value": [4, 6]},
+		{"op": "add", "path": "/in_scope/cidrs/-", "value": "2001:db8::/32"},
+	])
+	allowed with data.scope as v6_scope with input as {
+		"host": "2001:db8::1",
+		"ip": "2001:db8::1",
+		"port": 80,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+	# IPv6 blocked when only v4 allowed
+	not allowed with data.scope as base_scope with input as {
+		"host": "2001:db8::1",
+		"ip": "2001:db8::1",
+		"port": 80,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+}
+
+# hard_stop false: window still enforced for new requests. hard_stop only
+# controls in-flight drain vs kill at the proxy layer, not in Rego.
+test_hard_stop_false_still_denies_after_window if {
+	soft_scope := json.patch(base_scope, [
+		{"op": "replace", "path": "/limits/hard_stop", "value": false},
+	])
+	not allowed with data.scope as soft_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-13T10:00:00+05:30",
+	}
+}
+
+# hard_stop missing: defaults to window enforced (fail closed).
+test_hard_stop_missing_defaults_to_enforced if {
+	no_hs_scope := json.remove(base_scope, ["/limits/hard_stop"])
+	not allowed with data.scope as no_hs_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-13T10:00:00+05:30",
+	}
+}
+
+# CONNECT method: blocked (is_connect true triggers protocol_allowed denial).
+test_connect_method_blocked if {
+	not allowed with data.scope as base_scope with input as {
+		"host": "www.example.com",
+		"ip": "93.184.216.34",
+		"port": 443,
+		"method": "CONNECT",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+		"is_connect": true,
 	}
 }

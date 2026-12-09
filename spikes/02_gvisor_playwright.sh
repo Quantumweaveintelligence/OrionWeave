@@ -55,4 +55,9 @@ NOTE on gVisor + nftables redirect:
 - Fallback if redirect fails under runsc: create a veth pair into the job netns and set the
   container's default route to the proxy's policy-routed veth IP inside the job netns.
 NOTE
-echo "PASS: Spike 02 completed."
+echo "Runtime used: ${RUNTIME}"
+if [ "${REQUIRE_GVISOR}" = "true" ] && [ "${RUNTIME}" != "runsc" ]; then
+  echo "FAIL: REQUIRE_GVISOR=true but runtime is '${RUNTIME}', not 'runsc'."
+  exit 1
+fi
+echo "PASS: Spike 02 completed (runtime=${RUNTIME})."

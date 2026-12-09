@@ -128,10 +128,13 @@ func buildDNSAnswer(headerAndQ []byte, qtype uint16, addrs []netip.Addr) []byte 
 	copy(resp, headerAndQ)
 	resp[2] = 0x81
 	resp[3] = 0x80
-	binary.BigEndian.PutUint16(resp[6:8], uint16(len(addrs)))
+	binary.BigEndian.PutUint16(resp[6:8], uint16(len(addrs))) // #nosec G115 -- capped at 65535 above
 	binary.BigEndian.PutUint16(resp[8:10], 0)
 	binary.BigEndian.PutUint16(resp[10:12], 0)
 
+	if len(addrs) > 65535 {
+		addrs = addrs[:65535]
+	}
 	for _, a := range addrs {
 		// Pointer to QNAME at offset 12 (0xC00C)
 		resp = append(resp, 0xc0, 0x0c)
@@ -141,8 +144,11 @@ func buildDNSAnswer(headerAndQ []byte, qtype uint16, addrs []netip.Addr) []byte 
 		resp = append(resp, 0x00, 0x01)             // Class IN
 		resp = append(resp, 0x00, 0x00, 0x00, 0x3c) // TTL 60s
 		b := a.AsSlice()
+		if len(b) > 65535 {
+			continue
+		}
 		var rdlen [2]byte
-		binary.BigEndian.PutUint16(rdlen[:], uint16(len(b)))
+		binary.BigEndian.PutUint16(rdlen[:], uint16(len(b))) // #nosec G115 -- len(b) is 4 (IPv4) or 16 (IPv6), bounded above
 		resp = append(resp, rdlen[:]...)
 		resp = append(resp, b...)
 	}

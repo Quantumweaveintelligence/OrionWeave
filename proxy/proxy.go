@@ -55,7 +55,8 @@ type TransparentProxy struct {
 	opa        *OPAEvaluator
 	limiter    *DelayRateLimiter
 	pinnedDNS  map[string][]netip.Addr
-	httpClient *http.Client
+	httpClient  *http.Client
+	windowEnd   time.Time
 
 	mu        sync.Mutex
 	active    map[net.Conn]struct{}
@@ -96,6 +97,11 @@ func NewTransparentProxy(ctx context.Context, cfg Config) (*TransparentProxy, er
 		}
 	}
 
+	windowEnd, err := time.Parse(time.RFC3339, cfg.Scope.Limits.Window.End)
+	if err != nil {
+		return nil, fmt.Errorf("parse window end: %w", err)
+	}
+
 	p := &TransparentProxy{
 		cfg:       cfg,
 		ca:        ca,
@@ -103,6 +109,7 @@ func NewTransparentProxy(ctx context.Context, cfg Config) (*TransparentProxy, er
 		opa:       opaEval,
 		limiter:   limiter,
 		pinnedDNS: pinned,
+		windowEnd: windowEnd,
 		active:    make(map[net.Conn]struct{}),
 	}
 
@@ -343,7 +350,18 @@ func (p *TransparentProxy) HandleHTTP(w http.ResponseWriter, r *http.Request, ta
 		canonicalTarget = normPath + "?" + r.URL.RawQuery
 	}
 	upstreamURL := fmt.Sprintf("%s://%s%s", scheme, net.JoinHostPort(origIP.String(), strconv.Itoa(targetPort)), canonicalTarget)
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, bytes.NewReader(bodyBytes))
+	// Backstop: cap upstream request at window end so no response outlasts the scope window,
+	// even if the job controller fails to call Abort().
+	reqCtx := r.Context()
+	if !p.windowEnd.IsZero() {
+		remaining := p.windowEnd.Sub(p.cfg.NowFn())
+		if remaining > 0 {
+			var cancel context.CancelFunc
+			reqCtx, cancel = context.WithTimeout(reqCtx, remaining)
+			defer cancel()
+		}
+	}
+	upReq, err := http.NewRequestWithContext(reqCtx, r.Method, upstreamURL, bytes.NewReader(bodyBytes)) // #nosec G704 -- target IP verified by SSRFGuard and OPA before dial
 	if err != nil {
 		http.Error(w, "build upstream request failed", http.StatusBadGateway)
 		return
@@ -356,7 +374,7 @@ func (p *TransparentProxy) HandleHTTP(w http.ResponseWriter, r *http.Request, ta
 	}
 
 	p.audit(true, "allowed", r.Method, host, origIP.String(), targetPort, r.URL.String(), r.Header)
-	resp, err := p.httpClient.Do(upReq)
+	resp, err := p.httpClient.Do(upReq) // #nosec G704 -- URL built from SSRF-guarded origIP after OPA allow
 	if err != nil {
 		p.audit(false, fmt.Sprintf("upstream error: %v", err), r.Method, host, origIP.String(), targetPort, r.URL.String(), r.Header)
 		http.Error(w, "upstream error", http.StatusBadGateway)

@@ -20,13 +20,13 @@ jobs:
       - name: Go tests, vet, and OPA latency benchmark
         run: |
           go test -v -race ./...
-          go test -bench=BenchmarkOPAEvaluationUnder1ms -benchmem ./proxy
+          go test -bench=BenchmarkOPAEvaluationMeanLatency -benchmem ./proxy
           go vet ./...
 
       - name: Python contract & adapter tests + ruff
         run: |
           pip install pydantic jsonschema pytest ruff
-          PYTHONPATH=.:contracts/python pytest contracts/python/tests adapters/tests -v
+          PYTHONPATH=.:contracts/python:adapters pytest contracts/python/tests adapters/tests -v
           ruff check contracts adapters
 
   linux-spikes:
@@ -48,4 +48,4 @@ jobs:
       - name: Build Httpx image & Run Spike 02 (gVisor runsc + Playwright)
         run: |
           docker build -t orionweave/httpx:1.6.10 tools/httpx
-          REQUIRE_GVISOR=true bash spikes/02_gvisor_playwright.sh
+          sudo REQUIRE_GVISOR=true bash spikes/02_gvisor_playwright.sh
