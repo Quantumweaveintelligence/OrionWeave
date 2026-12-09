@@ -823,12 +823,12 @@ item_7() {
   local death_elapsed_ms=$(( ($(date +%s%N) - end_ns) / 1000000 ))
   note "Conntrack entries after abort: ${conntrack_after} (checked in ${death_elapsed_ms} ms)"
 
-  docker rm -f "${cid}" 2>/dev/null || true
+  # Do NOT kill the runsc tool container yet. runsc mutates the pause netns
+  # on exit, breaking it for subsequent containers. Keep it alive so the pause
+  # netns stays intact for the runc new-dial test.
 
   # New-dial test: use a FRESH runc container on the same pause netns.
   # runc kernel networking always produces countable wire packets.
-  # The runsc container's netstack may be degraded after abort, which would
-  # cause delta=0 for reasons unrelated to the nft rule.
   local drop_before_newdial drop_after_newdial drop_newdial_delta
   drop_before_newdial=$(get_counter inet spike04 default_drop_fwd)
   local new_conn_result
@@ -869,6 +869,9 @@ item_7() {
   else
     note "  runsc new-dial failed with counter delta=${runsc_drop_delta} — nft abort rule caught it."
   fi
+
+  # Now kill the runsc tool container (may mutate pause netns on exit)
+  docker rm -f "${cid}" 2>/dev/null || true
 
   if [ "${conntrack_after}" -eq 0 ]; then
     if echo "${new_conn_result}" | grep -q "SPIKE04-TARGET-OK"; then
@@ -1447,7 +1450,7 @@ try:
 except Exception as e:
     print(f"NEW_DIAL:FAILED:{e}", flush=True)
 PYEOF
-  chmod +x "${proxy_script}"
+  chmod a+rx "${proxy_script}"
 
   # Start proxy as PROXY_UID in background
   sudo -u "#${PROXY_UID}" python3 "${proxy_script}" "${TARGET_IP}" 9090 \
