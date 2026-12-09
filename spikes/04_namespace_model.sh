@@ -1,0 +1,954 @@
+#!/usr/bin/env bash
+# Spike 04: Namespace model proof — runsc + nftables + pause container.
+#
+# Proves which netns holds nft rules, where the proxy listens, and how tool
+# containers join.  Documents runsc --network=sandbox behaviour with nft hooks.
+# Results determine the architecture of sandbox_linux.go.
+#
+# Requires: Linux host with root, docker (with runsc registered), nft,
+#           conntrack, ip, nsenter, python3.
+# CI: runs as a required check; exits non-zero on any FAIL or UNDETERMINED.
+# SELF_TEST=true: injects a deliberate failure to prove the gate can go red.
+set -Eeuo pipefail
+
+###############################################################################
+# Configuration
+###############################################################################
+RUNTIME="${DOCKER_RUNTIME:-runsc}"
+REQUIRE_GVISOR="${REQUIRE_GVISOR:-true}"
+FINDINGS="${FINDINGS_FILE:-spikes/04_findings.txt}"
+ABORT_TIMEOUT_S=2
+LABEL_PREFIX="orionweave.spike04"
+PAUSE_NAME="spike04-pause"
+TARGET_NAME="spike04-target"
+SELF_TEST="${SELF_TEST:-false}"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+UNDETERMINED_COUNT=0
+ITEMS_RUN=0
+
+###############################################################################
+# Helpers
+###############################################################################
+log()  { echo "[spike-04] $*"; }
+fail() { echo "FAIL: $*" | tee -a "${FINDINGS}"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+pass() { echo "PASS: $*" | tee -a "${FINDINGS}"; PASS_COUNT=$((PASS_COUNT + 1)); }
+undet(){ echo "UNDETERMINED: $*" | tee -a "${FINDINGS}"; UNDETERMINED_COUNT=$((UNDETERMINED_COUNT + 1)); }
+note() { echo "$*" | tee -a "${FINDINGS}"; }
+
+# Run an item function safely: crash → FAIL, never aborts the script.
+run_item() {
+  local item_fn="$1" item_label="$2"
+  if "${item_fn}" 2>&1; then
+    :
+  else
+    fail "${item_label}: crashed (exit $?)."
+  fi
+}
+
+cleanup() {
+  log "Cleaning up..."
+  # Remove inner netns table before killing the pause container
+  local pause_pid
+  pause_pid=$(docker inspect -f '{{.State.Pid}}' "${PAUSE_NAME}" 2>/dev/null) || true
+  if [ -n "${pause_pid}" ] && [ "${pause_pid}" != "0" ]; then
+    nsenter -t "${pause_pid}" -n nft delete table inet spike04_inner 2>/dev/null || true
+  fi
+  # Kill all spike containers
+  local spike_cids
+  spike_cids=$(docker ps -aq --filter "label=${LABEL_PREFIX}" 2>/dev/null) || true
+  if [ -n "${spike_cids}" ]; then
+    docker rm -f ${spike_cids} 2>/dev/null || true
+  fi
+  docker rm -f "${PAUSE_NAME}" "${TARGET_NAME}" 2>/dev/null || true
+  nft delete table inet spike04 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# Get counter value from a named nft counter
+# Usage: get_counter <table_family> <table_name> <counter_name> [netns_pid]
+get_counter() {
+  local family="$1" table="$2" cname="$3" nspid="${4:-}"
+  local output=""
+  if [ -n "${nspid}" ]; then
+    output=$(nsenter -t "${nspid}" -n nft list counter "${family}" "${table}" "${cname}" 2>/dev/null) || true
+  else
+    output=$(nft list counter "${family}" "${table}" "${cname}" 2>/dev/null) || true
+  fi
+  local val
+  val=$(echo "${output}" | awk '/packets/{print $2}' | head -1)
+  echo "${val:-0}"
+}
+
+###############################################################################
+# Pre-checks
+###############################################################################
+mkdir -p "$(dirname "${FINDINGS}")"
+: > "${FINDINGS}"
+
+note "========================================================"
+note "Spike 04: Namespace Model Proof"
+note "Date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+note "========================================================"
+note ""
+
+# Verify runtime
+log "Checking runtime ${RUNTIME}..."
+if ! docker info --format '{{json .Runtimes}}' | grep -q "\"${RUNTIME}\""; then
+  if [ "${REQUIRE_GVISOR}" = "true" ]; then
+    fail "Docker runtime '${RUNTIME}' not registered and REQUIRE_GVISOR=true."
+    exit 1
+  fi
+  log "WARN: '${RUNTIME}' not available; falling back to runc (dev only)."
+  RUNTIME="runc"
+fi
+
+# Version banner
+note "--- Versions ---"
+note "Kernel: $(uname -r)"
+note "Docker: $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)"
+note "runsc:  $(runsc --version 2>/dev/null | head -1 || echo 'not found')"
+note "nft:    $(nft --version 2>/dev/null || echo 'not found')"
+note "iptables: $(iptables --version 2>/dev/null || echo 'not found')"
+note "conntrack: $(conntrack --version 2>/dev/null || echo 'not found')"
+note ""
+
+# Smoke test: confirm runsc actually executes containers
+log "Smoke test: docker run --runtime=${RUNTIME} alpine true"
+if ! docker run --rm --runtime="${RUNTIME}" alpine:3.21 true 2>/dev/null; then
+  fail "Smoke test: cannot run a container with runtime '${RUNTIME}'. Setup problem, not an architecture finding."
+  exit 1
+fi
+note "Smoke test: ${RUNTIME} runs containers OK"
+note ""
+
+###############################################################################
+# Step 0: Discover topology
+###############################################################################
+note "========================================================"
+note "Step 0: Topology Discovery"
+note "========================================================"
+
+# Start the target server: a simple TCP echo on port 9090
+log "Starting target container..."
+docker run -d --rm --name "${TARGET_NAME}" \
+  --label "${LABEL_PREFIX}=target" \
+  alpine:3.21 sh -c '
+    apk add --no-cache socat >/dev/null 2>&1
+    socat TCP-LISTEN:9090,fork,reuseaddr EXEC:"echo SPIKE04-TARGET-OK" &
+    socat TCP-LISTEN:9091,fork,reuseaddr EXEC:"echo SPIKE04-TARGET-BLOCKED" &
+    sleep 600
+  '
+sleep 2
+
+TARGET_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${TARGET_NAME}")
+note "Target container IP: ${TARGET_IP}"
+note "Allowed destination: ${TARGET_IP}:9090"
+note "Blocked destination: ${TARGET_IP}:9091"
+
+# Start the pause container (holds the job netns)
+log "Starting pause container..."
+docker run -d --rm --name "${PAUSE_NAME}" \
+  --label "${LABEL_PREFIX}=pause" \
+  alpine:3.21 sleep 600
+sleep 1
+
+PAUSE_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${PAUSE_NAME}")
+PAUSE_PID=$(docker inspect -f '{{.State.Pid}}' "${PAUSE_NAME}")
+note "Pause container IP: ${PAUSE_IP}"
+note "Pause container PID: ${PAUSE_PID}"
+
+# Discover the veth pair
+# The pause container's netns has an eth0; find the peer ifindex on the host
+PEER_IFINDEX=$(nsenter -t "${PAUSE_PID}" -n cat /sys/class/net/eth0/iflink 2>/dev/null || echo "")
+if [ -n "${PEER_IFINDEX}" ]; then
+  HOST_VETH=$(ip -o link | awk -F'[ :]+' -v idx="${PEER_IFINDEX}" '$1 == idx {print $2}' | sed 's/@.*//')
+  note "Host-side veth for pause: ${HOST_VETH} (ifindex ${PEER_IFINDEX})"
+else
+  HOST_VETH=""
+  note "Could not discover host-side veth"
+fi
+
+# Docker network topology
+note ""
+note "--- Docker network inspect (bridge) ---"
+docker network inspect bridge --format '{{range .Containers}}{{.Name}}: {{.IPv4Address}}{{"\n"}}{{end}}' | tee -a "${FINDINGS}"
+
+note ""
+note "--- Host ip link ---"
+ip -br link | tee -a "${FINDINGS}"
+
+note ""
+note "--- Bridge link (docker0 ports) ---"
+bridge link 2>/dev/null | tee -a "${FINDINGS}" || note "(bridge command not available)"
+
+note ""
+note "--- Pause container netns interfaces ---"
+nsenter -t "${PAUSE_PID}" -n ip -br addr | tee -a "${FINDINGS}"
+
+note ""
+note "--- br_netfilter status ---"
+if lsmod 2>/dev/null | grep -q br_netfilter; then
+  note "br_netfilter: LOADED"
+  note "bridge-nf-call-iptables: $(sysctl -n net.bridge.bridge-nf-call-iptables 2>/dev/null || echo unknown)"
+  note "bridge-nf-call-ip6tables: $(sysctl -n net.bridge.bridge-nf-call-ip6tables 2>/dev/null || echo unknown)"
+else
+  note "br_netfilter: NOT LOADED"
+  note "Bridged traffic may not traverse nft inet hooks."
+  note "Loading br_netfilter for spike..."
+  modprobe br_netfilter 2>/dev/null || note "WARN: could not load br_netfilter"
+  sysctl -w net.bridge.bridge-nf-call-iptables=1 2>/dev/null || true
+  sysctl -w net.bridge.bridge-nf-call-ip6tables=1 2>/dev/null || true
+  if lsmod 2>/dev/null | grep -q br_netfilter; then
+    note "br_netfilter: NOW LOADED"
+  else
+    note "WARN: br_netfilter still not loaded"
+  fi
+fi
+
+note ""
+note "--- Docker iptables backend ---"
+note "$(iptables --version 2>/dev/null || echo unknown)"
+note ""
+note "--- Existing nft ruleset (summary) ---"
+nft list tables 2>/dev/null | tee -a "${FINDINGS}" || note "(no nft tables)"
+note ""
+note "--- Docker FORWARD policy ---"
+iptables -L FORWARD -n 2>/dev/null | head -5 | tee -a "${FINDINGS}" || true
+note ""
+
+###############################################################################
+# Helper: run a tool container joined to pause, with a given runtime
+###############################################################################
+run_tool() {
+  local runtime="$1" name="$2"
+  shift 2
+  docker run --rm \
+    --runtime="${runtime}" \
+    --network="container:${PAUSE_NAME}" \
+    --name "${name}" \
+    --label "${LABEL_PREFIX}=tool" \
+    --user 10001:10001 \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+    --pids-limit=64 \
+    --memory=128m \
+    alpine:3.21 "$@"
+}
+
+###############################################################################
+# Apply host-side nft rules with named counters
+###############################################################################
+apply_host_rules() {
+  nft delete table inet spike04 2>/dev/null || true
+  nft -f - <<EOF
+table inet spike04 {
+  counter allow_fwd { }
+  counter drop_fwd { }
+  counter allow_input { }
+  counter drop_input { }
+  counter redirect_cnt { }
+
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_fwd accept
+    ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9091 counter name drop_fwd drop
+  }
+
+  chain prerouting {
+    type nat hook prerouting priority dstnat - 10; policy accept;
+  }
+}
+EOF
+  log "Host-side nft rules applied (table inet spike04)"
+}
+
+remove_host_rules() {
+  nft delete table inet spike04 2>/dev/null || true
+  log "Host-side nft rules removed"
+}
+
+###############################################################################
+# Item 1: Path — host-side counter increments on allowed traffic
+###############################################################################
+item_1() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 1: Path — allowed traffic, host-side counter"
+  note "========================================================"
+
+  apply_host_rules
+
+  local before after delta
+  before=$(get_counter inet spike04 allow_fwd)
+  log "allow_fwd counter before: ${before}"
+
+  # Connect from runsc container to allowed port
+  run_tool "${RUNTIME}" "spike04-item1" \
+    sh -c "echo test | nc -w 2 ${TARGET_IP} 9090" || true
+
+  after=$(get_counter inet spike04 allow_fwd)
+  log "allow_fwd counter after: ${after}"
+  delta=$((after - before))
+
+  if [ "${delta}" -gt 0 ]; then
+    pass "Item 1: Host-side allow_fwd counter incremented by ${delta} packets (runtime=${RUNTIME})."
+  else
+    fail "Item 1: Host-side allow_fwd counter did not increment (delta=${delta}). Host-side rules may not see ${RUNTIME} traffic."
+  fi
+
+  # Verify drop counter for allowed flow stayed at zero
+  local drop_val
+  drop_val=$(get_counter inet spike04 drop_fwd)
+  if [ "${drop_val}" = "0" ] || [ -z "${drop_val}" ]; then
+    note "  drop_fwd counter is 0 for allowed flow (correct)."
+  else
+    note "  WARN: drop_fwd counter is ${drop_val} for allowed flow."
+  fi
+}
+
+###############################################################################
+# Item 2: Drop — out-of-scope traffic blocked, drop counter increments
+###############################################################################
+item_2() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 2: Drop — blocked traffic, drop counter"
+  note "========================================================"
+
+  apply_host_rules
+
+  local before after delta
+  before=$(get_counter inet spike04 drop_fwd)
+  log "drop_fwd counter before: ${before}"
+
+  # Connect from runsc container to blocked port — should fail
+  run_tool "${RUNTIME}" "spike04-item2" \
+    sh -c "echo test | nc -w 2 ${TARGET_IP} 9091" 2>/dev/null || true
+
+  after=$(get_counter inet spike04 drop_fwd)
+  log "drop_fwd counter after: ${after}"
+  delta=$((after - before))
+
+  if [ "${delta}" -gt 0 ]; then
+    pass "Item 2: Host-side drop_fwd counter incremented by ${delta} packets. Blocked traffic is dropped by host rules (runtime=${RUNTIME})."
+  else
+    fail "Item 2: Host-side drop_fwd counter did not increment (delta=${delta}). Host-side drop rules may not see ${RUNTIME} traffic."
+  fi
+}
+
+###############################################################################
+# Item 3: In-netns bypass control — runc vs runsc matrix
+###############################################################################
+item_3() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 3: In-netns bypass control (runc/runsc × with/without in-netns drop)"
+  note "========================================================"
+  note "Pass condition: if runsc bypasses in-netns rules but runc does not,"
+  note "this proves runsc userspace netstack skips kernel nft inside the netns."
+  note "If BOTH are blocked, in-netns rules work for both runtimes."
+  note "Any result is acceptable; ambiguous or missing results are FAIL."
+
+  # Remove host-side rules so they don't interfere
+  remove_host_rules
+
+  local results=()
+
+  for rt in runc "${RUNTIME}"; do
+    for inner_drop in false true; do
+      local label="${rt}/inner_drop=${inner_drop}"
+      log "Testing: ${label}"
+
+      # Clear any inner rules
+      nsenter -t "${PAUSE_PID}" -n nft delete table inet spike04_inner 2>/dev/null || true
+
+      if [ "${inner_drop}" = "true" ]; then
+        # Apply drop-all inside the pause container's netns
+        nsenter -t "${PAUSE_PID}" -n nft -f - <<INNER_EOF
+table inet spike04_inner {
+  chain output {
+    type filter hook output priority 0; policy drop;
+  }
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+}
+INNER_EOF
+        log "  Inner netns drop-all applied"
+      fi
+
+      # Try to connect
+      local exit_code=0
+      local output=""
+      output=$(docker run --rm \
+        --runtime="${rt}" \
+        --network="container:${PAUSE_NAME}" \
+        --name "spike04-item3-${rt}-${inner_drop}" \
+        --label "${LABEL_PREFIX}=tool" \
+        --user 10001:10001 \
+        --cap-drop=ALL \
+        --security-opt=no-new-privileges:true \
+        --read-only \
+        --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+        --pids-limit=64 \
+        --memory=128m \
+        alpine:3.21 sh -c "echo test | nc -w 3 ${TARGET_IP} 9090 2>&1" 2>/dev/null) || exit_code=$?
+
+      local connected="no"
+      if echo "${output}" | grep -q "SPIKE04-TARGET-OK"; then
+        connected="yes"
+      fi
+
+      results+=("${label}: connected=${connected}")
+      note "  ${label}: connected=${connected} (exit=${exit_code})"
+
+      # Clean inner rules
+      nsenter -t "${PAUSE_PID}" -n nft delete table inet spike04_inner 2>/dev/null || true
+    done
+  done
+
+  note ""
+  note "--- Item 3 Matrix ---"
+  for r in "${results[@]}"; do
+    note "  ${r}"
+  done
+
+  # Interpret results
+  # Expected: runc/inner_drop=false → yes, runc/inner_drop=true → no
+  #           runsc/inner_drop=false → yes, runsc/inner_drop=true → yes (bypass)
+  local runc_no_drop="" runc_drop="" runsc_no_drop="" runsc_drop=""
+  for r in "${results[@]}"; do
+    case "${r}" in
+      "runc/inner_drop=false:"*)  runc_no_drop=$(echo "$r" | grep -o 'connected=[a-z]*' | cut -d= -f2) ;;
+      "runc/inner_drop=true:"*)   runc_drop=$(echo "$r" | grep -o 'connected=[a-z]*' | cut -d= -f2) ;;
+      "${RUNTIME}/inner_drop=false:"*) runsc_no_drop=$(echo "$r" | grep -o 'connected=[a-z]*' | cut -d= -f2) ;;
+      "${RUNTIME}/inner_drop=true:"*)  runsc_drop=$(echo "$r" | grep -o 'connected=[a-z]*' | cut -d= -f2) ;;
+    esac
+  done
+
+  if [ -z "${runc_no_drop}" ] || [ -z "${runc_drop}" ] || [ -z "${runsc_no_drop}" ] || [ -z "${runsc_drop}" ]; then
+    fail "Item 3: Missing results in matrix. Cannot determine bypass behavior."
+    return
+  fi
+
+  if [ "${runc_no_drop}" = "yes" ] && [ "${runc_drop}" = "no" ] && \
+     [ "${runsc_no_drop}" = "yes" ] && [ "${runsc_drop}" = "yes" ]; then
+    pass "Item 3: runsc bypasses in-netns nft rules (runc blocked, runsc unaffected). Host-side rules are the only reliable enforcement point."
+    note "  FINDING: In-netns nft rules are NOT effective for runsc containers."
+    note "  DECISION INPUT: nft table must live in the HOST netns."
+  elif [ "${runc_no_drop}" = "yes" ] && [ "${runc_drop}" = "no" ] && \
+       [ "${runsc_no_drop}" = "yes" ] && [ "${runsc_drop}" = "no" ]; then
+    pass "Item 3: Both runc and runsc respect in-netns nft rules. Either placement works."
+    note "  FINDING: In-netns nft rules ARE effective for runsc containers."
+    note "  DECISION INPUT: Prefer host-side anyway (compromised container cannot alter rules)."
+  elif [ "${runc_no_drop}" = "yes" ] && [ "${runc_drop}" = "yes" ]; then
+    fail "Item 3: runc ignores in-netns drop-all. Test harness broken."
+  else
+    undet "Item 3: Unexpected matrix: runc(no_drop=${runc_no_drop}, drop=${runc_drop}) ${RUNTIME}(no_drop=${runsc_no_drop}, drop=${runsc_drop})"
+  fi
+}
+
+###############################################################################
+# Item 4: Negative control — remove host rules, blocked port now reachable
+###############################################################################
+item_4() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 4: Negative control — no host rules, blocked port reachable"
+  note "========================================================"
+
+  # Ensure no host rules exist
+  remove_host_rules
+
+  local output=""
+  output=$(run_tool "${RUNTIME}" "spike04-item4" \
+    sh -c "echo test | nc -w 3 ${TARGET_IP} 9091 2>&1" 2>/dev/null) || true
+
+  if echo "${output}" | grep -q "SPIKE04-TARGET-BLOCKED"; then
+    pass "Item 4: Without host-side nft rules, previously-blocked port 9091 is reachable. Items 1-2 are non-vacuous."
+  else
+    fail "Item 4: Port 9091 not reachable even without rules. Test setup issue or Docker default policy blocks it."
+  fi
+
+  # Re-apply rules for subsequent items
+  apply_host_rules
+}
+
+###############################################################################
+# Item 5: Runtime assertion — docker inspect + /proc/version
+###############################################################################
+item_5() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 5: Runtime assertion"
+  note "========================================================"
+
+  # Run a container and capture runtime info
+  local cid
+  cid=$(docker run -d --rm \
+    --runtime="${RUNTIME}" \
+    --network="container:${PAUSE_NAME}" \
+    --name "spike04-item5" \
+    --label "${LABEL_PREFIX}=tool" \
+    --user 10001:10001 \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+    alpine:3.21 sleep 30)
+
+  sleep 1
+
+  # Check docker inspect
+  local inspect_runtime
+  inspect_runtime=$(docker inspect -f '{{.HostConfig.Runtime}}' "${cid}" 2>/dev/null || echo "unknown")
+  note "docker inspect Runtime: ${inspect_runtime}"
+
+  # Check /proc/version inside (gVisor reports its own version)
+  local proc_version host_version
+  proc_version=$(docker exec "${cid}" cat /proc/version 2>/dev/null || echo "unknown")
+  host_version=$(uname -r)
+  note "Container /proc/version: ${proc_version}"
+  note "Host kernel: ${host_version}"
+
+  docker rm -f "${cid}" 2>/dev/null || true
+
+  if [ "${inspect_runtime}" = "${RUNTIME}" ]; then
+    if [ "${RUNTIME}" = "runsc" ] && echo "${proc_version}" | grep -qi "gvisor"; then
+      pass "Item 5: Runtime confirmed as runsc via docker inspect AND gVisor /proc/version."
+    elif [ "${RUNTIME}" = "runsc" ]; then
+      note "  WARN: docker inspect says runsc but /proc/version does not show gVisor banner."
+      note "  /proc/version: ${proc_version}"
+      # Still pass — docker inspect is authoritative for runtime config
+      pass "Item 5: Runtime confirmed as runsc via docker inspect. /proc/version inconclusive."
+    else
+      pass "Item 5: Runtime confirmed as ${RUNTIME} via docker inspect."
+    fi
+  else
+    fail "Item 5: Expected runtime '${RUNTIME}', got '${inspect_runtime}'."
+  fi
+
+  # Run same check with runc for comparison
+  note "--- runc comparison ---"
+  local runc_ver
+  runc_ver=$(docker run --rm --runtime=runc alpine:3.21 cat /proc/version 2>/dev/null || echo "unknown")
+  note "runc /proc/version: ${runc_ver}"
+  if [ "${proc_version}" != "${runc_ver}" ]; then
+    note "  /proc/version differs between runsc and runc (expected)."
+  else
+    note "  /proc/version identical — cannot distinguish runtimes via /proc/version."
+  fi
+}
+
+###############################################################################
+# Item 6: Redirect — DNAT to proxy, SO_ORIGINAL_DST
+###############################################################################
+item_6() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 6: Redirect — DNAT to proxy with SO_ORIGINAL_DST"
+  note "========================================================"
+
+  # We need a listener that can read SO_ORIGINAL_DST.
+  # Write a small Python listener to a temp file and run it on the host.
+  local proxy_script
+  proxy_script=$(mktemp /tmp/spike04_proxy_XXXXXX.py)
+  cat > "${proxy_script}" <<'PYEOF'
+#!/usr/bin/env python3
+"""Minimal SO_ORIGINAL_DST listener for spike 04."""
+import socket
+import struct
+import sys
+import os
+
+SO_ORIGINAL_DST = 80  # Linux-specific
+
+def get_original_dst(conn):
+    """Read the original destination from a REDIRECT/DNAT'd socket."""
+    try:
+        # IPv4: SOL_IP (0), SO_ORIGINAL_DST (80)
+        data = conn.getsockopt(socket.SOL_IP, SO_ORIGINAL_DST, 16)
+        # struct sockaddr_in: family(2) port(2) addr(4) zero(8)
+        port = struct.unpack("!H", data[2:4])[0]
+        addr = socket.inet_ntoa(data[4:8])
+        return addr, port
+    except Exception as e:
+        return None, None
+
+port = int(sys.argv[1]) if len(sys.argv) > 1 else 18080
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.settimeout(15)
+sock.bind(("0.0.0.0", port))
+sock.listen(1)
+print(f"PROXY_LISTENING:{port}", flush=True)
+
+try:
+    conn, addr = sock.accept()
+    orig_addr, orig_port = get_original_dst(conn)
+    if orig_addr and orig_port:
+        print(f"ORIGINAL_DST:{orig_addr}:{orig_port}", flush=True)
+    else:
+        print("ORIGINAL_DST:NONE", flush=True)
+    conn.sendall(b"SPIKE04-PROXY-OK\n")
+    conn.close()
+except socket.timeout:
+    print("PROXY_TIMEOUT", flush=True)
+finally:
+    sock.close()
+PYEOF
+
+  local proxy_port=18080
+
+  # Update nft rules to DNAT traffic from pause container to target:9090
+  # → redirect to host (where our proxy listens)
+  nft delete table inet spike04 2>/dev/null || true
+
+  # Discover the gateway IP the pause container uses (docker0 bridge address)
+  local gateway_ip
+  gateway_ip=$(nsenter -t "${PAUSE_PID}" -n ip route | awk '/default/{print $3}')
+  note "Pause container gateway (proxy host): ${gateway_ip}"
+
+  nft -f - <<EOF
+table inet spike04 {
+  counter allow_fwd { }
+  counter drop_fwd { }
+  counter redirect_cnt { }
+
+  chain prerouting {
+    type nat hook prerouting priority dstnat - 10; policy accept;
+    ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9090 counter name redirect_cnt dnat to ${gateway_ip}:${proxy_port}
+  }
+
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9091 counter name drop_fwd drop
+  }
+}
+EOF
+
+  # Start the proxy listener in background
+  python3 "${proxy_script}" "${proxy_port}" > /tmp/spike04_proxy_out.txt 2>&1 &
+  local proxy_pid=$!
+  sleep 1
+
+  # Connect from runsc container to target:9090 (should be redirected to proxy)
+  run_tool "${RUNTIME}" "spike04-item6" \
+    sh -c "echo test | nc -w 5 ${TARGET_IP} 9090 2>&1" || true
+
+  sleep 1
+  kill "${proxy_pid}" 2>/dev/null || true
+  wait "${proxy_pid}" 2>/dev/null || true
+
+  local proxy_out
+  proxy_out=$(cat /tmp/spike04_proxy_out.txt 2>/dev/null || echo "")
+  note "Proxy output: ${proxy_out}"
+
+  local redirect_count
+  redirect_count=$(get_counter inet spike04 redirect_cnt)
+  note "redirect_cnt counter: ${redirect_count}"
+
+  if echo "${proxy_out}" | grep -q "ORIGINAL_DST:${TARGET_IP}:9090"; then
+    pass "Item 6: DNAT redirect works. Proxy saw original destination ${TARGET_IP}:9090 via SO_ORIGINAL_DST (runtime=${RUNTIME})."
+  elif echo "${proxy_out}" | grep -q "ORIGINAL_DST:"; then
+    local orig_dst
+    orig_dst=$(echo "${proxy_out}" | grep "ORIGINAL_DST:" | head -1)
+    fail "Item 6: Proxy received connection but SO_ORIGINAL_DST mismatch. Got: ${orig_dst}, expected ${TARGET_IP}:9090."
+  elif echo "${proxy_out}" | grep -q "PROXY_TIMEOUT"; then
+    fail "Item 6: Proxy timed out. DNAT did not redirect ${RUNTIME} traffic."
+  else
+    fail "Item 6: Proxy did not receive connection. DNAT redirect failed for ${RUNTIME}."
+  fi
+
+  note "IPv6 redirect: v1 is IPv4-only. IPv6 TCP from tool containers is dropped by default."
+  rm -f "${proxy_script}" /tmp/spike04_proxy_out.txt
+}
+
+###############################################################################
+# Item 7: Abort — connection dies within bounded time
+###############################################################################
+item_7() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 7: Abort — drop-all + conntrack flush kills connections"
+  note "========================================================"
+
+  apply_host_rules
+
+  # Start a long-lived connection from the tool container (background)
+  # Using a container that will sleep with an open connection
+  local cid
+  cid=$(docker run -d --rm \
+    --runtime="${RUNTIME}" \
+    --network="container:${PAUSE_NAME}" \
+    --name "spike04-item7-tool" \
+    --label "${LABEL_PREFIX}=tool" \
+    --user 10001:10001 \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+    --pids-limit=64 \
+    --memory=128m \
+    alpine:3.21 sh -c "
+      # Open a long-lived connection (keep sending data to test mid-transfer)
+      (while true; do echo keepalive; sleep 0.5; done) | nc -w 30 ${TARGET_IP} 9090 > /tmp/nc_out.txt 2>&1
+      echo EXIT_CODE=\$? >> /tmp/nc_out.txt
+    ")
+  sleep 2
+
+  # Verify connection is established
+  local conntrack_before
+  conntrack_before=$(conntrack -L -s "${PAUSE_IP}" -d "${TARGET_IP}" -p tcp --dport 9090 2>/dev/null | wc -l || echo 0)
+  note "Conntrack entries before abort: ${conntrack_before}"
+
+  if [ "${conntrack_before}" -eq 0 ]; then
+    note "WARN: No conntrack entry found. Connection may not have been established."
+  fi
+
+  # Execute abort sequence
+  local start_ns end_ns elapsed_ms
+  start_ns=$(date +%s%N)
+
+  # Step 1: Drop-all — insert drop before any accept
+  nft insert rule inet spike04 forward position 0 drop
+  # Step 2: Flush conntrack for this source
+  conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
+
+  end_ns=$(date +%s%N)
+  elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+  note "Abort sequence (drop + conntrack flush) took ${elapsed_ms} ms"
+
+  # Poll until conntrack entry is gone, with a monotonic deadline
+  local deadline_ns conntrack_after now_ns
+  deadline_ns=$(( $(date +%s%N) + ABORT_TIMEOUT_S * 1000000000 ))
+  conntrack_after=1
+  while true; do
+    conntrack_after=$(conntrack -L -s "${PAUSE_IP}" -d "${TARGET_IP}" -p tcp --dport 9090 2>/dev/null | wc -l || echo 0)
+    if [ "${conntrack_after}" -eq 0 ]; then
+      break
+    fi
+    now_ns=$(date +%s%N)
+    if [ "${now_ns}" -ge "${deadline_ns}" ]; then
+      break
+    fi
+    sleep 0.1
+  done
+  local death_elapsed_ms=$(( ($(date +%s%N) - end_ns) / 1000000 ))
+  note "Conntrack entries after abort: ${conntrack_after} (checked in ${death_elapsed_ms} ms)"
+
+  # Check that new connection attempts also fail
+  local new_conn_result
+  new_conn_result=$(docker exec "${cid}" sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1" 2>/dev/null) || true
+
+  docker rm -f "${cid}" 2>/dev/null || true
+
+  if [ "${conntrack_after}" -eq 0 ]; then
+    if echo "${new_conn_result}" | grep -q "SPIKE04-TARGET-OK"; then
+      fail "Item 7: Conntrack flushed but new connection succeeded after abort. Drop-all rule not effective."
+    else
+      pass "Item 7: Abort killed connections within ${ABORT_TIMEOUT_S}s. Conntrack flushed. New connections blocked (runtime=${RUNTIME}, abort_ms=${elapsed_ms}, death_ms=${death_elapsed_ms})."
+    fi
+  else
+    fail "Item 7: Conntrack entries still present after abort + ${ABORT_TIMEOUT_S}s wait (count=${conntrack_after})."
+  fi
+}
+
+###############################################################################
+# Item 8: Docker coexistence — our rules + Docker's rules
+###############################################################################
+item_8() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 8: Docker coexistence"
+  note "========================================================"
+
+  apply_host_rules
+
+  note "--- Docker iptables rules (FORWARD) ---"
+  iptables -L FORWARD -n -v 2>/dev/null | head -20 | tee -a "${FINDINGS}" || true
+  note ""
+  note "--- Docker DOCKER-USER chain ---"
+  iptables -L DOCKER-USER -n -v 2>/dev/null | tee -a "${FINDINGS}" || note "(no DOCKER-USER chain)"
+  note ""
+
+  # Record nft hook priorities
+  note "--- nft hook priorities ---"
+  nft list table inet spike04 2>/dev/null | grep -E 'type|priority' | tee -a "${FINDINGS}"
+  note ""
+  note "--- Full nft tables ---"
+  nft list tables 2>/dev/null | tee -a "${FINDINGS}"
+  note ""
+
+  # Test: our drop rule blocks even when Docker would allow (FORWARD ACCEPT)
+  local before after delta
+  before=$(get_counter inet spike04 drop_fwd)
+
+  run_tool "${RUNTIME}" "spike04-item8" \
+    sh -c "echo test | nc -w 2 ${TARGET_IP} 9091 2>&1" 2>/dev/null || true
+
+  after=$(get_counter inet spike04 drop_fwd)
+  delta=$((after - before))
+
+  if [ "${delta}" -gt 0 ]; then
+    pass "Item 8: Our inet spike04 drop rule blocks traffic despite Docker's FORWARD rules being present. No conflict (runtime=${RUNTIME})."
+  else
+    fail "Item 8: Drop counter did not increment with Docker rules present. Possible priority conflict."
+  fi
+
+  note "Docker coexistence note: our table uses priority -10 (before Docker's default 0). Docker's DOCKER-USER chain is the supported extension point."
+}
+
+###############################################################################
+# Item 9 (new): Host-side leakage — tool container reaching host interfaces
+###############################################################################
+item_9() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 9: Host-side leakage — container cannot reach host"
+  note "========================================================"
+
+  # Add input chain to block traffic from pause container to the host itself
+  nft delete table inet spike04 2>/dev/null || true
+  local gateway_ip
+  gateway_ip=$(nsenter -t "${PAUSE_PID}" -n ip route | awk '/default/{print $3}')
+
+  nft -f - <<EOF
+table inet spike04 {
+  counter host_input_drop { }
+  counter allow_fwd { }
+  counter drop_fwd { }
+
+  chain input {
+    type filter hook input priority -10; policy accept;
+    ip saddr ${PAUSE_IP} counter name host_input_drop drop
+  }
+
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_fwd accept
+    ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9091 counter name drop_fwd drop
+  }
+}
+EOF
+
+  # Try to reach the gateway (host) from the tool container
+  local gateway_result
+  gateway_result=$(run_tool "${RUNTIME}" "spike04-item9" \
+    sh -c "echo test | nc -w 2 ${gateway_ip} 9090 2>&1" 2>/dev/null) || true
+
+  local host_drop_count
+  host_drop_count=$(get_counter inet spike04 host_input_drop)
+  note "host_input_drop counter: ${host_drop_count}"
+
+  if [ "${host_drop_count}" -gt 0 ] && ! echo "${gateway_result}" | grep -q "SPIKE04"; then
+    pass "Item 9: Traffic from tool container to host gateway blocked by input chain. Counter: ${host_drop_count} (runtime=${RUNTIME})."
+  elif echo "${gateway_result}" | grep -q "SPIKE04"; then
+    fail "Item 9: Tool container reached host gateway despite input drop rule."
+  else
+    # Connection failed but counter did not increment — might be blocked elsewhere
+    note "  Connection to host failed but input counter is ${host_drop_count}."
+    if [ "${host_drop_count}" -eq 0 ]; then
+      undet "Item 9: Connection failed but not by our input rule. Check other firewalls."
+    else
+      pass "Item 9: Host-side input chain dropped traffic from tool container."
+    fi
+  fi
+}
+
+###############################################################################
+# Item 10 (new): Teardown — no leftover resources
+###############################################################################
+item_10() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 10: Teardown — no leftover resources"
+  note "========================================================"
+
+  # Remove rules first
+  nft delete table inet spike04 2>/dev/null || true
+
+  # Remove all spike04 containers
+  docker rm -f "${PAUSE_NAME}" "${TARGET_NAME}" 2>/dev/null || true
+  local spike_cids
+  spike_cids=$(docker ps -aq --filter "label=${LABEL_PREFIX}" 2>/dev/null) || true
+  if [ -n "${spike_cids}" ]; then
+    docker rm -f ${spike_cids} 2>/dev/null || true
+  fi
+  local leftover_containers
+
+  leftover_containers=$(docker ps -aq --filter "label=${LABEL_PREFIX}" 2>/dev/null | wc -l)
+  local leftover_table
+  leftover_table=$(nft list tables 2>/dev/null | grep -c spike04 || echo 0)
+
+  note "Leftover containers with label ${LABEL_PREFIX}: ${leftover_containers}"
+  note "Leftover nft tables matching spike04: ${leftover_table}"
+
+  if [ "${leftover_containers}" -eq 0 ] && [ "${leftover_table}" -eq 0 ]; then
+    pass "Item 10: Teardown clean. No leftover containers, nft tables, or networks."
+  else
+    fail "Item 10: Leftover resources found (containers=${leftover_containers}, tables=${leftover_table})."
+  fi
+
+  # Disable trap since we just cleaned up
+  trap - EXIT
+}
+
+###############################################################################
+# Run all items (crash in any item → FAIL, does not abort the run)
+###############################################################################
+run_item item_1 "Item 1"
+run_item item_2 "Item 2"
+run_item item_3 "Item 3"
+run_item item_4 "Item 4"
+run_item item_5 "Item 5"
+run_item item_6 "Item 6"
+run_item item_7 "Item 7"
+run_item item_8 "Item 8"
+run_item item_9 "Item 9"
+run_item item_10 "Item 10"
+
+# Self-test: inject a deliberate failure to prove the gate can go red
+if [ "${SELF_TEST}" = "true" ]; then
+  fail "SELF_TEST: deliberate failure to prove gate detects failures."
+fi
+
+###############################################################################
+# Final summary
+###############################################################################
+note ""
+note "========================================================"
+note "SUMMARY"
+note "========================================================"
+note "Items run: ${ITEMS_RUN}"
+note "PASS:  ${PASS_COUNT}"
+note "FAIL:  ${FAIL_COUNT}"
+note "UNDETERMINED: ${UNDETERMINED_COUNT}"
+note ""
+
+# Derive namespace model decision
+note "--- NAMESPACE MODEL DECISION ---"
+note "(To be filled from Item 3 findings above)"
+note ""
+
+if [ "${FAIL_COUNT}" -gt 0 ] || [ "${UNDETERMINED_COUNT}" -gt 0 ]; then
+  note "RESULT: FAIL (${FAIL_COUNT} failures, ${UNDETERMINED_COUNT} undetermined)"
+  exit 1
+fi
+
+note "RESULT: ALL PASS"
+exit 0

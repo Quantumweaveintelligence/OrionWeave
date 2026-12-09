@@ -53,3 +53,13 @@ jobs:
         run: |
           docker build -t orionweave/httpx:1.6.10 tools/httpx
           sudo REQUIRE_GVISOR=true bash spikes/02_gvisor_playwright.sh
+
+      - name: Run Spike 04 (namespace model proof)
+        run: sudo REQUIRE_GVISOR=true bash spikes/04_namespace_model.sh
+
+      - name: Upload spike 04 findings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-04-findings
+          path: spikes/04_findings.txt
