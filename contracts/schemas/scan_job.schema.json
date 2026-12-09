@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://orionweave.local/schemas/scan_job.schema.json",
+  "title": "ScanJob",
+  "type": "object",
+  "required": ["version", "job_id", "engagement_id", "tool", "tier", "scope_sha256", "pinned_dns", "targets"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "type": "string", "const": "1.0.0" },
+    "job_id": { "type": "string", "minLength": 1 },
+    "engagement_id": { "type": "string", "minLength": 1 },
+    "tool": { "type": "string", "minLength": 1 },
+    "tier": { "type": "string", "enum": ["passive", "safe-active", "intrusive"] },
+    "scope_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "pinned_dns": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    },
+    "targets": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "max_observations": { "type": "integer", "minimum": 1, "default": 5000 }
+  }
+}

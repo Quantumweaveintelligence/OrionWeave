@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://orionweave.local/schemas/job_status.schema.json",
+  "title": "JobStatus",
+  "type": "object",
+  "required": ["version", "job_id", "state", "updated_at"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "type": "string", "const": "1.0.0" },
+    "job_id": { "type": "string", "minLength": 1 },
+    "state": { "type": "string", "enum": ["queued", "running", "paused", "completed", "failed", "aborted"] },
+    "updated_at": { "type": "string", "format": "date-time" },
+    "checkpoint": { "type": "string" },
+    "error_reason": { "type": "string" },
+    "observations_count": { "type": "integer", "minimum": 0 }
+  }
+}

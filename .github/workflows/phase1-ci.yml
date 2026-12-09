@@ -1,0 +1,51 @@
+name: Phase 1 CI
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+
+jobs:
+  unit-and-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Go tests, vet, and OPA latency benchmark
+        run: |
+          go test -v -race ./...
+          go test -bench=BenchmarkOPAEvaluationUnder1ms -benchmem ./proxy
+          go vet ./...
+
+      - name: Python contract & adapter tests + ruff
+        run: |
+          pip install pydantic jsonschema pytest ruff
+          PYTHONPATH=.:contracts/python pytest contracts/python/tests adapters/tests -v
+          ruff check contracts adapters
+
+  linux-spikes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nftables, conntrack, and gVisor runsc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables conntrack iproute2
+          curl -fsSL https://storage.googleapis.com/gvisor/releases/release/latest/x86_64/runsc -o /tmp/runsc
+          sudo install -m 0755 /tmp/runsc /usr/local/bin/runsc
+          sudo /usr/local/bin/runsc install
+          sudo systemctl restart docker
+
+      - name: Run Spike 01 (netns + nftables + conntrack abort)
+        run: sudo bash spikes/01_netns_nftables_docker.sh
+
+      - name: Build Httpx image & Run Spike 02 (gVisor runsc + Playwright)
+        run: |
+          docker build -t orionweave/httpx:1.6.10 tools/httpx
+          REQUIRE_GVISOR=true bash spikes/02_gvisor_playwright.sh

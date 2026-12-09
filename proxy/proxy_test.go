@@ -1,0 +1,474 @@
+package proxy
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/binary"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/quantumweave/orionweave/contracts/go"
+)
+
+func loadRegoSource(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatalf("read scope.rego: %v", err)
+	}
+	return string(b)
+}
+
+func testScope() contracts.ScopeRecord {
+	return contracts.ScopeRecord{
+		Version:      "1.0.0",
+		EngagementID: "eng-phase1",
+		InScope: contracts.InScope{
+			Hosts:            []string{"www.example.com", "api.example.com"},
+			Wildcards:        []string{"*.example.com"},
+			CIDRs:            []string{"127.0.0.0/8", "10.10.0.0/16"},
+			Ports:            []int{80, 443, 8443},
+			IPVersions:       []int{4},
+			WildcardPolicy:   "queue_for_admin",
+			LoginEndpoint:    "/api/login",
+			GraphQLEndpoints: []string{"/graphql"},
+		},
+		OutOfScope: contracts.OutOfScope{
+			Hosts:          []string{"payments.example.com"},
+			Paths:          []string{"/admin*"},
+			DangerousURLs:  []string{"/logout", "/delete*"},
+			MethodsBlocked: []string{"DELETE"},
+		},
+		TiersAllowed: []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS:        100,
+			MaxQueueDepth: 20,
+			MaxWaitMS:     500,
+			Window: contracts.ScopeWindow{
+				TZ:    "America/New_York",
+				Start: "2026-11-01T00:30:00-04:00", // DST fall-back night
+				End:   "2026-11-01T04:00:00-05:00",
+			},
+			HardStop: true,
+		},
+	}
+}
+
+func TestCANameConstraintsDNSAndIP(t *testing.T) {
+	ca, err := NewEphemeralCA(
+		[]string{"www.example.com"},
+		[]string{"*.example.com"},
+		[]string{"10.10.0.0/16"},
+		time.Hour,
+	)
+	if err != nil {
+		t.Fatalf("NewEphemeralCA: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(ca.CertPEM()) {
+		t.Fatal("failed to append CA PEM")
+	}
+
+	// In-scope DNS leaf validates
+	leafDNS, err := ca.LeafForHost("www.example.com")
+	if err != nil {
+		t.Fatalf("LeafForHost DNS: %v", err)
+	}
+	if _, err := leafDNS.Leaf.Verify(x509.VerifyOptions{DNSName: "www.example.com", Roots: pool}); err != nil {
+		t.Fatalf("expected DNS leaf to verify: %v", err)
+	}
+
+	// Out-of-scope DNS leaf must fail Name Constraints
+	leafEvil, err := ca.LeafForHost("evil.com")
+	if err != nil {
+		t.Fatalf("LeafForHost evil: %v", err)
+	}
+	if _, err := leafEvil.Leaf.Verify(x509.VerifyOptions{DNSName: "evil.com", Roots: pool}); err == nil {
+		t.Fatal("expected out-of-scope DNS leaf to fail Name Constraints")
+	}
+
+	// In-scope IP leaf validates
+	leafIP, err := ca.LeafForHost("10.10.1.5")
+	if err != nil {
+		t.Fatalf("LeafForHost IP: %v", err)
+	}
+	if _, err := leafIP.Leaf.Verify(x509.VerifyOptions{DNSName: "10.10.1.5", Roots: pool}); err != nil {
+		t.Fatalf("expected IP leaf to verify: %v", err)
+	}
+
+	// Out-of-scope IP leaf fails
+	leafBadIP, err := ca.LeafForHost("192.168.1.5")
+	if err != nil {
+		t.Fatalf("LeafForHost bad IP: %v", err)
+	}
+	if _, err := leafBadIP.Leaf.Verify(x509.VerifyOptions{DNSName: "192.168.1.5", Roots: pool}); err == nil {
+		t.Fatal("expected out-of-scope IP leaf to fail Name Constraints")
+	}
+}
+
+func TestSSRFGuardExtendedDenylist(t *testing.T) {
+	g, err := NewSSRFGuard([]string{"10.10.0.0/16", "169.254.0.0/16"}, []string{"www.example.com"}, []int{4, 6})
+	if err != nil {
+		t.Fatalf("NewSSRFGuard: %v", err)
+	}
+	if _, err := g.CheckDial("10.10.1.5", "10.10.1.5"); err != nil {
+		t.Fatalf("expected in-scope private IP allowed: %v", err)
+	}
+	for _, blocked := range []string{
+		"169.254.169.254",
+		"::ffff:169.254.169.254",
+		"100.64.0.1",
+		"0.0.0.1",
+		"fe80::1",
+		"fd00:ec2::254",
+		"192.168.1.10",
+	} {
+		if _, err := g.CheckDial("www.example.com", blocked); err == nil {
+			t.Fatalf("expected SSRF IP %s to be blocked", blocked)
+		}
+	}
+}
+
+func TestPathNormalizationAndSmuggling(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"/Logout", "/Logout"},
+		{"/%6cogout", "/logout"},
+		{"//admin/../admin/users.", "/admin/users"},
+	} {
+		got, err := NormalizePath(tc.raw)
+		if err != nil {
+			t.Fatalf("NormalizePath(%q): %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("NormalizePath(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://www.example.com/", nil)
+	req.Header["Host"] = []string{"www.example.com", "evil.com"}
+	if err := ValidateRequestSmuggling(req); err == nil {
+		t.Fatal("expected duplicate Host header to be rejected")
+	}
+}
+
+func TestGraphQLInspection(t *testing.T) {
+	ops, bad := InspectGraphQL(http.MethodPost, "", []byte(`[{"query":"query { me { id } }"},{"query":"mutation { del }"}]`))
+	if bad || len(ops) < 2 {
+		t.Fatalf("expected batch ops [query mutation], got ops=%v bad=%v", ops, bad)
+	}
+	_, badPersisted := InspectGraphQL(http.MethodPost, "", []byte(`{"extensions":{"persistedQuery":{"version":1}}}`))
+	if !badPersisted {
+		t.Fatal("expected persisted query without query text to be marked unparsable")
+	}
+	_, badEmpty := InspectGraphQL(http.MethodPost, "", []byte(`not-json`))
+	if !badEmpty {
+		t.Fatal("expected invalid JSON to be marked unparsable")
+	}
+}
+
+func TestProxySNIAndNoSNIIPRule(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewTransparentProxy(ctx, Config{
+		JobID:      "job-sni",
+		Tier:       contracts.TierSafeActive,
+		Scope:      testScope(),
+		PinnedDNS:  map[string][]string{"www.example.com": {"93.184.216.34"}},
+		RegoSource: loadRegoSource(t),
+		NowFn:      func() time.Time { return time.Date(2026, 11, 1, 1, 30, 0, 0, time.FixedZone("EST", -5*3600)) },
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+
+	// Missing SNI for non-IP-literal target -> blocked
+	if _, err := p.VerifySNIMatchesPinnedIP("", netip.MustParseAddr("93.184.216.34")); err == nil {
+		t.Fatal("expected missing SNI for non-in-scope-CIDR IP to be blocked")
+	}
+	// Missing SNI for in-scope CIDR IP -> allowed with IP as host
+	host, err := p.VerifySNIMatchesPinnedIP("", netip.MustParseAddr("10.10.1.5"))
+	if err != nil || host != "10.10.1.5" {
+		t.Fatalf("expected in-scope IP without SNI allowed as 10.10.1.5, got host=%q err=%v", host, err)
+	}
+	// Mismatched SNI -> blocked
+	if _, err := p.VerifySNIMatchesPinnedIP("www.example.com", netip.MustParseAddr("10.10.1.5")); err == nil {
+		t.Fatal("expected SNI/IP mismatch to be blocked")
+	}
+}
+
+type memListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+}
+
+func newMemListener() *memListener {
+	return &memListener{ch: make(chan net.Conn, 8), closed: make(chan struct{})}
+}
+
+func (l *memListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *memListener) Close() error {
+	select {
+	case <-l.closed:
+	default:
+		close(l.closed)
+	}
+	return nil
+}
+
+func (l *memListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80} }
+
+func (l *memListener) DialContext(_ context.Context, _, _ string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	l.ch <- c2
+	return c1, nil
+}
+
+func TestProxyEndToEndHTTPAndLogRedaction(t *testing.T) {
+	ln := newMemListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Set-Cookie", "sid=supersecret")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	targetPort := 80
+	scope := testScope()
+
+	var mu sync.Mutex
+	var events []AuditEvent
+
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:      "job-e2e",
+		Tier:       contracts.TierSafeActive,
+		Scope:      scope,
+		PinnedDNS:  map[string][]string{"www.example.com": {"127.0.0.1"}},
+		RegoSource: loadRegoSource(t),
+		NowFn:      func() time.Time { return time.Date(2026, 11, 1, 1, 30, 0, 0, time.FixedZone("EST", -5*3600)) },
+		DialFn:     ln.DialContext,
+		AuditSink: func(e AuditEvent) {
+			mu.Lock()
+			events = append(events, e)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+
+	// 1. Allowed GET with secret headers/query -> allowed & redacted in audit log
+	req := httptest.NewRequest(http.MethodGet, "http://www.example.com/hello?token=mysecret", nil)
+	req.Host = "www.example.com"
+	req.Header.Set("Authorization", "Bearer topsecret")
+	req.Header.Set("Cookie", "session=abc")
+	rec := httptest.NewRecorder()
+	p.HandleHTTP(rec, req, "127.0.0.1", targetPort, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s) events=%+v", rec.Code, rec.Body.String(), events)
+	}
+
+	// 2. Case-bypass /%6cogout -> blocked
+	reqLogout := httptest.NewRequest(http.MethodGet, "http://www.example.com/%6cogout", nil)
+	reqLogout.Host = "www.example.com"
+	recLogout := httptest.NewRecorder()
+	p.HandleHTTP(recLogout, reqLogout, "127.0.0.1", targetPort, "")
+	if recLogout.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for /%%6cogout, got %d", recLogout.Code)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) < 2 {
+		t.Fatalf("expected >= 2 audit events, got %d", len(events))
+	}
+	first := events[0]
+	if strings.Contains(first.URL, "mysecret") {
+		t.Fatalf("expected query token redacted in audit URL, got %q", first.URL)
+	}
+	if first.Headers.Get("Authorization") != "[REDACTED]" || first.Headers.Get("Cookie") != "[REDACTED]" {
+		t.Fatalf("expected headers redacted, got %+v", first.Headers)
+	}
+}
+
+func TestRateLimiterMaxWaitReturns429(t *testing.T) {
+	lim := NewDelayRateLimiter(2, 5, 50*time.Millisecond)
+	if err := lim.Wait(context.Background()); err != nil {
+		t.Fatalf("first wait failed: %v", err)
+	}
+	if err := lim.Wait(context.Background()); err != ErrMaxWaitExceeded {
+		t.Fatalf("expected ErrMaxWaitExceeded, got %v", err)
+	}
+}
+
+func TestAbortKillsActiveConnectionsQuickly(t *testing.T) {
+	// Measure p95 abort latency over 5 runs against configurable threshold (default 200ms).
+	threshold := 200 * time.Millisecond
+	var durations []time.Duration
+
+	for i := 0; i < 5; i++ {
+		p, err := NewTransparentProxy(context.Background(), Config{
+			JobID:      "job-abort",
+			Tier:       contracts.TierSafeActive,
+			Scope:      testScope(),
+			RegoSource: loadRegoSource(t),
+			NowFn:      func() time.Time { return time.Date(2026, 11, 1, 1, 30, 0, 0, time.FixedZone("EST", -5*3600)) },
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy: %v", err)
+		}
+		c1, c2 := net.Pipe()
+		p.trackConn(c1)
+
+		start := time.Now()
+		p.Abort()
+		buf := make([]byte, 1)
+		_ = c2.SetReadDeadline(time.Now().Add(threshold))
+		_, readErr := c2.Read(buf)
+		elapsed := time.Since(start)
+		_ = c2.Close()
+
+		if readErr == nil {
+			t.Fatal("expected aborted connection to close")
+		}
+		durations = append(durations, elapsed)
+	}
+	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+	p95 := durations[len(durations)-1]
+	if p95 > threshold {
+		t.Fatalf("abort p95 %v exceeded threshold %v", p95, threshold)
+	}
+}
+
+func TestPinnedDNSStub(t *testing.T) {
+	stub := NewPinnedDNSStub(map[string][]string{
+		"www.example.com": {"93.184.216.34"},
+	})
+
+	// In-scope domain -> NOERROR (rcode 0) with 1 answer
+	pkt := buildTestDNSQuery("www.example.com", 1)
+	resp := stub.handleQuery(pkt)
+	if len(resp) < 12 || resp[3]&0x0f != 0 || binary.BigEndian.Uint16(resp[6:8]) != 1 {
+		t.Fatalf("expected NOERROR with 1 answer, got len=%d rcode=%d ancount=%d", len(resp), resp[3]&0x0f, binary.BigEndian.Uint16(resp[6:8]))
+	}
+
+	// Out-of-scope domain -> REFUSED (rcode 5)
+	pktEvil := buildTestDNSQuery("evil.com", 1)
+	respEvil := stub.handleQuery(pktEvil)
+	if len(respEvil) < 12 || respEvil[3]&0x0f != 5 {
+		t.Fatalf("expected REFUSED rcode 5, got %d", respEvil[3]&0x0f)
+	}
+}
+
+func buildTestDNSQuery(name string, qtype uint16) []byte {
+	pkt := make([]byte, 12)
+	binary.BigEndian.PutUint16(pkt[0:2], 0x1234)
+	binary.BigEndian.PutUint16(pkt[4:6], 1)
+	for _, lbl := range strings.Split(name, ".") {
+		pkt = append(pkt, byte(len(lbl)))
+		pkt = append(pkt, []byte(lbl)...)
+	}
+	pkt = append(pkt, 0)
+	var tail [4]byte
+	binary.BigEndian.PutUint16(tail[0:2], qtype)
+	binary.BigEndian.PutUint16(tail[2:4], 1)
+	return append(pkt, tail[:]...)
+}
+
+func TestVAPTRegressions(t *testing.T) {
+	// VAPT-01: Triple-quoted GraphQL block string must not hide mutation
+	ops, bad := InspectGraphQL(http.MethodPost, "", []byte(`{"query":"query q($a: String = \"\"\" \" \"\"\") { __typename } mutation evil { deleteAll }"}`))
+	if !bad && !containsStr(ops, "mutation") {
+		t.Fatalf("VAPT-01 failed: expected mutation detected or unparsable, got ops=%v bad=%v", ops, bad)
+	}
+
+	// VAPT-02: GET persisted query without query text must be blocked
+	_, badGet := InspectGraphQL(http.MethodGet, "extensions=%7B%22persistedQuery%22%3A%7B%22version%22%3A1%7D%7D", nil)
+	if !badGet {
+		t.Fatal("VAPT-02 failed: expected GET persisted query without query text to be unparsable")
+	}
+
+	// VAPT-06: Double-encoding %256cogout and matrix params /logout;jsessionid=1
+	if _, err := NormalizePath("/%256cogout"); err == nil {
+		t.Fatal("VAPT-06 failed: expected double-encoded %256cogout to be rejected")
+	}
+	normMatrix, err := NormalizePath("/logout;jsessionid=1")
+	if err != nil || normMatrix != "/logout" {
+		t.Fatalf("VAPT-06 failed: expected /logout;jsessionid=1 -> /logout, got %q err=%v", normMatrix, err)
+	}
+
+	// VAPT-07: DNS-only CA rejects IP SANs; IP-only CA rejects DNS SANs
+	dnsOnlyCA, err := NewEphemeralCA([]string{"www.example.com"}, nil, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("NewEphemeralCA dns-only: %v", err)
+	}
+	poolDNS := x509.NewCertPool()
+	poolDNS.AppendCertsFromPEM(dnsOnlyCA.CertPEM())
+	ipLeaf, _ := dnsOnlyCA.LeafForHost("169.254.169.254")
+	if _, err := ipLeaf.Leaf.Verify(x509.VerifyOptions{DNSName: "169.254.169.254", Roots: poolDNS}); err == nil {
+		t.Fatal("VAPT-07 failed: DNS-only CA must reject IP SAN")
+	}
+
+	// VAPT-09: ::/128 IPv6 unspecified blocked
+	g, _ := NewSSRFGuard([]string{"10.10.0.0/16"}, nil, []int{4, 6})
+	if _, err := g.CheckDial("www.example.com", "::"); err == nil {
+		t.Fatal("VAPT-09 failed: expected ::/128 to be blocked")
+	}
+}
+
+func containsStr(xs []string, target string) bool {
+	for _, x := range xs {
+		if x == target {
+			return true
+		}
+	}
+	return false
+}
+
+func BenchmarkOPAEvaluationUnder1ms(b *testing.B) {
+	regoBytes, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		b.Fatalf("read scope.rego: %v", err)
+	}
+	eval, err := NewOPAEvaluator(context.Background(), string(regoBytes), testScope())
+	if err != nil {
+		b.Fatalf("NewOPAEvaluator: %v", err)
+	}
+	in := PolicyInput{
+		Host:   "www.example.com",
+		IP:     "93.184.216.34",
+		Port:   443,
+		Method: "GET",
+		Path:   "/index.html",
+		Tier:   "safe-active",
+		Time:   "2026-11-01T01:30:00-05:00",
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ok, err := eval.Allowed(context.Background(), in)
+		if err != nil || !ok {
+			b.Fatalf("unexpected eval result: ok=%v err=%v", ok, err)
+		}
+	}
+}

@@ -1,0 +1,2 @@
+{"url":"https://www.example.com/","status_code":200,"title":"<script>alert(1)</script> Example","tech":["nginx","React"]}
+{"url":"https://api.example.com/v1","status_code":404,"title":"API"}

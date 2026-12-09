@@ -1,0 +1,27 @@
+name: httpx
+version: "1.6.10"
+image: "projectdiscovery/httpx"
+# Pinned digest from `docker inspect --format='{{index .RepoDigests 0}}' projectdiscovery/httpx:v1.6.10`
+image_digest: "sha256:2d5b7a7d8bb4e590da4ad1a1674f9b95db5ab6f69b605d123df7e210ea91a64b"
+command_template:
+  - "-l"
+  - "/work/targets.txt"
+  - "-json"
+  - "-o"
+  - "/work/out.jsonl"
+  - "-silent"
+  - "-no-color"
+  - "-title"
+  - "-status-code"
+  - "-tech-detect"
+input_type: urls
+timeout_sec: 300
+cpu_limit: "1.0"
+mem_limit: "512m"
+output_format: jsonl
+tier: safe-active
+engine_family: projectdiscovery-httpx
+speaks_http: true
+needs_tls_passthrough: false
+requires_http2: false
+licence: MIT
