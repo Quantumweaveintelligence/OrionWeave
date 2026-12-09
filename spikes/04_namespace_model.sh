@@ -280,40 +280,37 @@ PROXY_UID=10080
 ###############################################################################
 apply_host_rules() {
   nft delete table inet spike04 2>/dev/null || true
+  # policy accept on all chains: drops scoped to job traffic only.
+  # Forward: only ip saddr PAUSE_IP is filtered; other containers unaffected.
+  # Input: only ip saddr PAUSE_IP is dropped; SSH/runner/host services unaffected.
+  # Output: only proxy UID is filtered; all other host egress passes.
   nft -f - <<EOF
 table inet spike04 {
   counter allow_fwd { }
   counter drop_fwd { }
   counter default_drop_fwd { }
-  counter allow_input { }
-  counter drop_input { }
   counter default_drop_input { }
   counter redirect_cnt { }
   counter allow_output { }
   counter default_drop_output { }
 
   chain forward {
-    type filter hook forward priority -10; policy drop;
+    type filter hook forward priority -10; policy accept;
     ct state established,related accept
     ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_fwd accept
     ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9091 counter name drop_fwd drop
-    counter name default_drop_fwd
+    ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
   }
 
   chain input {
-    type filter hook input priority -10; policy drop;
-    ct state established,related accept
-    iif lo accept
-    counter name default_drop_input
+    type filter hook input priority -10; policy accept;
+    ip saddr ${PAUSE_IP} counter name default_drop_input drop
   }
 
   chain output {
-    type filter hook output priority -10; policy drop;
-    ct state established,related accept
-    oif lo accept
+    type filter hook output priority -10; policy accept;
     meta skuid ${PROXY_UID} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_output accept
-    meta skuid != ${PROXY_UID} accept
-    counter name default_drop_output
+    meta skuid ${PROXY_UID} counter name default_drop_output drop
   }
 
   chain prerouting {
@@ -321,7 +318,7 @@ table inet spike04 {
   }
 }
 EOF
-  log "Host-side nft rules applied (table inet spike04, default-deny forward+input+output)"
+  log "Host-side nft rules applied (table inet spike04, scoped drops for PAUSE_IP=${PAUSE_IP} and PROXY_UID=${PROXY_UID})"
 }
 
 remove_host_rules() {
@@ -792,16 +789,15 @@ item_7() {
   local start_ns end_ns elapsed_ms
   start_ns=$(date +%s%N)
 
-  # Step 1: Drop-all — replace ALL chains with bare counted drops.
+  # Step 1: Drop-all — replace ALL chains with scoped counted drops.
   # Must NOT include ct state established,related accept, so open flows die.
-  # Covers forward (tool traffic), input (host-bound), output (proxy upstream),
-  # and prerouting (clears DNAT).
+  # Drops scoped to job traffic only (PAUSE_IP + PROXY_UID). Host unaffected.
   nft flush chain inet spike04 forward
-  nft add rule inet spike04 forward counter name default_drop_fwd drop
+  nft add rule inet spike04 forward ip saddr "${PAUSE_IP}" counter name default_drop_fwd drop
   nft flush chain inet spike04 input
-  nft add rule inet spike04 input counter name default_drop_input drop
+  nft add rule inet spike04 input ip saddr "${PAUSE_IP}" counter name default_drop_input drop
   nft flush chain inet spike04 output
-  nft add rule inet spike04 output counter name default_drop_output drop
+  nft add rule inet spike04 output meta skuid "${PROXY_UID}" counter name default_drop_output drop
   nft flush chain inet spike04 prerouting
   # Step 2: Flush conntrack for this source
   conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
@@ -843,13 +839,45 @@ item_7() {
   drop_newdial_delta=$((drop_after_newdial - drop_before_newdial))
   note "New-dial drop counter delta: ${drop_newdial_delta} (runc, fresh container on same pause netns)"
 
+  # Also observe runsc new-dial after abort: production tools use runsc.
+  local runsc_drop_before runsc_drop_after runsc_drop_delta
+  runsc_drop_before=$(get_counter inet spike04 default_drop_fwd)
+  local runsc_newdial_result
+  runsc_newdial_result=$(docker run --rm \
+    --runtime="${RUNTIME}" \
+    --network="container:${PAUSE_NAME}" \
+    --name "spike04-item7-runsc-newdial" \
+    --label "${LABEL_PREFIX}=tool" \
+    --user 10001:10001 \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+    --pids-limit=64 \
+    --memory=128m \
+    alpine:3.21 sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1") || true
+  runsc_drop_after=$(get_counter inet spike04 default_drop_fwd)
+  runsc_drop_delta=$((runsc_drop_after - runsc_drop_before))
+  note "runsc new-dial after abort: output='${runsc_newdial_result}', counter delta=${runsc_drop_delta}"
+  if echo "${runsc_newdial_result}" | grep -q "SPIKE04-TARGET-OK"; then
+    note "  WARN: runsc new-dial reached target after abort."
+  elif [ "${runsc_drop_delta}" -eq 0 ]; then
+    note "  runsc new-dial failed with counter delta=0. Likely cause: runsc userspace netstack"
+    note "  starts a new netstack instance per container. The abort drop rules are scoped to"
+    note "  ip saddr PAUSE_IP. If runsc's netstack does not emit wire packets through the host"
+    note "  kernel, the nft hook never fires. Production mitigation: abort also kills the tool"
+    note "  container (docker rm -f), terminating the runsc process regardless of nft."
+  else
+    note "  runsc new-dial failed with counter delta=${runsc_drop_delta} — nft abort rule caught it."
+  fi
+
   if [ "${conntrack_after}" -eq 0 ]; then
     if echo "${new_conn_result}" | grep -q "SPIKE04-TARGET-OK"; then
-      fail "Item 7: Conntrack flushed but new connection succeeded after abort. Drop-all rule not effective."
+      fail "Item 7: Conntrack flushed but new runc connection succeeded after abort. Drop-all rule not effective."
     elif [ "${drop_newdial_delta}" -eq 0 ]; then
-      fail "Item 7: New connection failed but abort drop counter did not increment (delta=0)."
+      fail "Item 7: New runc connection failed but abort drop counter did not increment (delta=0)."
     else
-      pass "Item 7: Abort killed connections within ${ABORT_TIMEOUT_S}s. Conntrack flushed. New connections blocked by nft drop-all (counter delta=${drop_newdial_delta}, runtime=${RUNTIME}, abort_ms=${elapsed_ms}, death_ms=${death_elapsed_ms})."
+      pass "Item 7: Abort killed connections within ${ABORT_TIMEOUT_S}s. Conntrack flushed. runc new connections blocked by nft drop-all (counter delta=${drop_newdial_delta}, abort_ms=${elapsed_ms}, death_ms=${death_elapsed_ms}). runsc new-dial: delta=${runsc_drop_delta} (see note above)."
     fi
   else
     fail "Item 7: Conntrack entries still present after abort + ${ABORT_TIMEOUT_S}s wait (count=${conntrack_after})."
@@ -931,19 +959,16 @@ table inet spike04 {
   counter default_drop_fwd { }
 
   chain input {
-    type filter hook input priority -10; policy drop;
-    ct state established,related accept
-    iif lo accept
+    type filter hook input priority -10; policy accept;
     ip saddr ${PAUSE_IP} counter name host_input_drop drop
-    counter name default_drop_fwd
   }
 
   chain forward {
-    type filter hook forward priority -10; policy drop;
+    type filter hook forward priority -10; policy accept;
     ct state established,related accept
     ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_fwd accept
     ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9091 counter name drop_fwd drop
-    counter name default_drop_fwd
+    ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
   }
 }
 EOF
@@ -1190,9 +1215,8 @@ except Exception as e:
 table inet spike04_v6 {
   counter default_drop_v6 { }
   chain forward {
-    type filter hook forward priority -10; policy drop;
-    ct state established,related accept
-    counter name default_drop_v6
+    type filter hook forward priority -10; policy accept;
+    ip6 saddr ${v6_pause_ip6} counter name default_drop_v6 drop
   }
 }
 NFTEOF
@@ -1293,9 +1317,8 @@ time.sleep(600)
 table inet spike04_v6 {
   counter default_drop_v6 { }
   chain forward {
-    type filter hook forward priority -10; policy drop;
-    ct state established,related accept
-    counter name default_drop_v6
+    type filter hook forward priority -10; policy accept;
+    ip6 saddr ${v6_pause_ip6} counter name default_drop_v6 drop
   }
 }
 NFTEOF
@@ -1344,12 +1367,12 @@ NFTEOF
 
   note ""
   note "--- Item 11 IPv6 Policy for v1 ---"
-  note "v1 is IPv4-only. IPv6 TCP dropped by default-deny forward chain (policy drop). runc proven."
+  note "v1 is IPv4-only. IPv6 TCP dropped by scoped forward drop (ip6 saddr pause). runc proven."
   note "runsc IPv6: depends on negative control above. If neg control passed, runsc confirmed."
   note "If neg control failed, runsc IPv6 unconfirmed (netstack may not support IPv6 on this host)."
-  note "sandbox_linux.go will also disable IPv6 via sysctl in pause netns as defense in depth."
+  note "sandbox_linux.go will disable IPv6 via sysctl in each fresh pause netns (checked per tool run)."
   note "Sysctl alone is not sufficient: runsc mutates netns and sysctl may not persist."
-  note "Both controls (nft default-deny + sysctl) are required."
+  note "Both controls (scoped nft drop + sysctl per run) are required."
 }
 
 ###############################################################################
@@ -1473,11 +1496,11 @@ PYEOF
   abort_start=$(date +%s%N)
 
   nft flush chain inet spike04 forward
-  nft add rule inet spike04 forward counter name default_drop_fwd drop
+  nft add rule inet spike04 forward ip saddr "${PAUSE_IP}" counter name default_drop_fwd drop
   nft flush chain inet spike04 input
-  nft add rule inet spike04 input counter name default_drop_input drop
+  nft add rule inet spike04 input ip saddr "${PAUSE_IP}" counter name default_drop_input drop
   nft flush chain inet spike04 output
-  nft add rule inet spike04 output counter name default_drop_output drop
+  nft add rule inet spike04 output meta skuid "${PROXY_UID}" counter name default_drop_output drop
   nft flush chain inet spike04 prerouting
   conntrack -D -d "${TARGET_IP}" 2>/dev/null || true
   conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
@@ -1530,6 +1553,73 @@ PYEOF
 }
 
 ###############################################################################
+# Item 13: Host-unaffected check — scoped rules do not block non-job traffic
+###############################################################################
+item_13() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 13: Host-unaffected check"
+  note "========================================================"
+  note "Proves: scoped nft rules do not block unrelated host/container traffic."
+
+  reset_pause
+  apply_host_rules
+
+  # (a) Non-job container on docker0 can reach the target.
+  note "Part A: Non-job container connects to target:9090 (should succeed)"
+  local outside_result
+  outside_result=$(docker run --rm \
+    --name "spike04-item13-outside" \
+    --label "${LABEL_PREFIX}=tool" \
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_IP} 9090 2>&1") || true
+  note "  Non-job container output: ${outside_result}"
+
+  if echo "${outside_result}" | grep -q "SPIKE04-TARGET-OK"; then
+    pass "Item 13a: Non-job container reached target. Forward chain does not block non-job traffic."
+  else
+    fail "Item 13a: Non-job container could not reach target. Scoped rules may be too broad."
+  fi
+
+  # (b) Host's own egress works (curl localhost or any outbound).
+  # Test by running a command as root (not PROXY_UID) that makes an outbound connection.
+  note "Part B: Host egress (non-proxy UID) should pass output chain"
+  local host_egress_result
+  host_egress_result=$(python3 -c "
+import socket
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(3)
+    s.connect(('${TARGET_IP}', 9090))
+    data = s.recv(1024)
+    s.close()
+    print(data.decode().strip())
+except Exception as e:
+    print(f'CONNECT_FAILED: {e}')
+" 2>&1) || true
+  note "  Host egress output: ${host_egress_result}"
+
+  if echo "${host_egress_result}" | grep -q "SPIKE04-TARGET-OK"; then
+    pass "Item 13b: Host egress (non-proxy UID) works. Output chain does not block host traffic."
+  else
+    fail "Item 13b: Host egress failed. Output chain may be blocking non-proxy traffic."
+  fi
+
+  # (c) Job container (from pause netns) is still blocked on unallowed port.
+  note "Part C: Job container on unallowed port (should be blocked)"
+  local job_blocked_result
+  job_blocked_result=$(run_tool runc "spike04-item13-job" \
+    sh -c "(echo test; sleep 1) | nc -w 2 ${TARGET_IP} 9091 2>&1") || true
+  note "  Job container output: ${job_blocked_result}"
+
+  if echo "${job_blocked_result}" | grep -q "SPIKE04-TARGET-BLOCKED"; then
+    fail "Item 13c: Job container reached blocked port. Scoped forward drop not effective."
+  else
+    pass "Item 13c: Job container blocked on unallowed port. Scoped forward drop effective."
+  fi
+}
+
+###############################################################################
 # Run all items (crash in any item → FAIL, does not abort the run)
 ###############################################################################
 run_item item_1 "Item 1"
@@ -1543,6 +1633,7 @@ run_item item_8 "Item 8"
 run_item item_9 "Item 9"
 run_item item_11 "Item 11"
 run_item item_12 "Item 12"
+run_item item_13 "Item 13"
 run_item item_10 "Item 10"
 
 # Self-test: inject a deliberate failure to prove the gate can go red
@@ -1565,9 +1656,11 @@ note ""
 
 # Derive namespace model decision
 note "--- NAMESPACE MODEL DECISION ---"
-note "runsc userspace netstack bypasses in-netns nft rules (Item 3 matrix)."
+note "nft table lives in the host netns; the proxy listens in the host netns on the bridge-side"
+note "address; the tool joins a fresh pause container per run. Drops scoped to job traffic"
+note "(ip saddr PAUSE_IP for forward/input, meta skuid PROXY_UID for output)."
+note "Finding: runsc userspace netstack bypasses in-netns nft rules (Item 3 matrix)."
 note "Host-side nft is the only reliable enforcement point for gVisor containers."
-note "Per-tool-run pause container + host nft with UID-scoped output chain = production model."
 note ""
 
 if [ "${FAIL_COUNT}" -gt 0 ] || [ "${UNDETERMINED_COUNT}" -gt 0 ]; then
