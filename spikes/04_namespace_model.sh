@@ -325,6 +325,42 @@ remove_host_rules() {
   log "Host-side nft rules removed"
 }
 
+# Abort: delete table and recreate with drop-only rules (same pattern as apply_host_rules).
+# Flush-chain+add-rule on a live table does not reliably produce functional rules on all kernels.
+# Delete+recreate is atomic via nft -f and matches the proven working pattern.
+abort_all() {
+  nft delete table inet spike04 2>/dev/null || true
+  nft -f - <<EOF
+table inet spike04 {
+  counter default_drop_fwd { }
+  counter default_drop_input { }
+  counter default_drop_output { }
+
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
+  }
+
+  chain input {
+    type filter hook input priority -10; policy accept;
+    ip saddr ${PAUSE_IP} counter name default_drop_input drop
+  }
+
+  chain output {
+    type filter hook output priority -10; policy accept;
+    meta skuid ${PROXY_UID} counter name default_drop_output drop
+  }
+
+  chain prerouting {
+    type nat hook prerouting priority dstnat - 10; policy accept;
+  }
+}
+EOF
+  conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
+  conntrack -D -d "${TARGET_IP}" 2>/dev/null || true
+  log "Abort: table deleted and recreated with drop-only rules"
+}
+
 ###############################################################################
 # Item 1: Path — host-side counter increments on allowed traffic
 ###############################################################################
@@ -784,35 +820,15 @@ item_7() {
     note "WARN: No conntrack entry found. Connection may not have been established."
   fi
 
-  # Execute abort sequence
+  # Execute abort sequence: delete+recreate table (proven pattern from apply_host_rules).
   local start_ns end_ns elapsed_ms
   start_ns=$(date +%s%N)
 
-  # Step 1: Drop-all — atomically replace ALL chains with scoped counted drops.
-  # Must NOT include ct state established,related accept, so open flows die.
-  # Drops scoped to job traffic only (PAUSE_IP + PROXY_UID). Host unaffected.
-  # Uses nft -f - (atomic) to avoid race where chain is empty between flush and add.
-  nft -f - <<NFT_ABORT
-flush chain inet spike04 forward
-add rule inet spike04 forward ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
-flush chain inet spike04 input
-add rule inet spike04 input ip saddr ${PAUSE_IP} counter name default_drop_input drop
-flush chain inet spike04 output
-add rule inet spike04 output meta skuid ${PROXY_UID} counter name default_drop_output drop
-flush chain inet spike04 prerouting
-NFT_ABORT
-  # Step 2: Flush conntrack for this source
-  conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
-
-  # Debug: verify abort rules are in place
-  note "  Abort forward chain:"
-  nft list chain inet spike04 forward 2>&1 | while IFS= read -r line; do note "    ${line}"; done
-  note "  Abort output chain:"
-  nft list chain inet spike04 output 2>&1 | while IFS= read -r line; do note "    ${line}"; done
+  abort_all
 
   end_ns=$(date +%s%N)
   elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
-  note "Abort sequence (drop + conntrack flush) took ${elapsed_ms} ms"
+  note "Abort sequence (delete+recreate table + conntrack flush) took ${elapsed_ms} ms"
 
   # Poll until conntrack entry is gone, with a monotonic deadline
   local deadline_ns conntrack_after now_ns
@@ -836,15 +852,9 @@ NFT_ABORT
   # does not block the fresh runc new-dial wire-packet test.
   docker rm -f "${cid}" 2>/dev/null || true
   reset_pause
-  nft -f - <<NFT_ABORT_NEWDIAL
-flush chain inet spike04 forward
-add rule inet spike04 forward ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
-flush chain inet spike04 input
-add rule inet spike04 input ip saddr ${PAUSE_IP} counter name default_drop_input drop
-NFT_ABORT_NEWDIAL
+  abort_all
 
   # New-dial test: use a FRESH runc container on the fresh pause netns.
-  # runc kernel networking always produces countable wire packets.
   local drop_before_newdial drop_after_newdial drop_newdial_delta
   drop_before_newdial=$(get_counter inet spike04 default_drop_fwd)
   local new_conn_result
@@ -856,10 +866,7 @@ NFT_ABORT_NEWDIAL
 
   # Also observe runsc new-dial after abort: production tools use runsc.
   reset_pause
-  nft -f - <<NFT_ABORT_RUNSC
-flush chain inet spike04 forward
-add rule inet spike04 forward ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
-NFT_ABORT_RUNSC
+  abort_all
   local runsc_drop_before runsc_drop_after runsc_drop_delta
   runsc_drop_before=$(get_counter inet spike04 default_drop_fwd)
   local runsc_newdial_result
@@ -1521,33 +1528,16 @@ PYEOF
   proxy_ct=$(conntrack -L -d "${TARGET_IP}" -p tcp --dport 9090 2>/dev/null | wc -l || echo 0)
   note "  Proxy upstream conntrack entries: ${proxy_ct}"
 
-  # Execute abort: swap ALL chains to drop-all, flush conntrack
+  # Execute abort: delete+recreate table with drop-only rules + flush conntrack.
   local abort_start abort_end abort_ms
   abort_start=$(date +%s%N)
 
-  # Atomic abort: nft -f - avoids race where chain is empty between flush and add.
-  nft -f - <<NFT_ABORT12
-flush chain inet spike04 forward
-add rule inet spike04 forward ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
-flush chain inet spike04 input
-add rule inet spike04 input ip saddr ${PAUSE_IP} counter name default_drop_input drop
-flush chain inet spike04 output
-add rule inet spike04 output meta skuid ${PROXY_UID} counter name default_drop_output drop
-flush chain inet spike04 prerouting
-NFT_ABORT12
-  conntrack -D -d "${TARGET_IP}" 2>/dev/null || true
-  conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
+  abort_all
   touch "${abort_sig}" && chmod a+r "${abort_sig}"
-
-  # Debug: verify abort rules are in place
-  note "  Abort forward chain after atomic load:"
-  nft list chain inet spike04 forward 2>&1 | while IFS= read -r line; do note "    ${line}"; done
-  note "  Abort output chain after atomic load:"
-  nft list chain inet spike04 output 2>&1 | while IFS= read -r line; do note "    ${line}"; done
 
   abort_end=$(date +%s%N)
   abort_ms=$(( (abort_end - abort_start) / 1000000 ))
-  note "  Abort sequence (all chains + conntrack flush) took ${abort_ms} ms"
+  note "  Abort sequence (delete+recreate table + conntrack flush) took ${abort_ms} ms"
 
   # Wait for proxy to finish (it will detect connection death + try new dial)
   wait "${proxy_pid}" 2>/dev/null || true
