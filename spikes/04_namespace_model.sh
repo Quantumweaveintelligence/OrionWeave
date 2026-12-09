@@ -832,11 +832,18 @@ NFT_ABORT
   local death_elapsed_ms=$(( ($(date +%s%N) - end_ns) / 1000000 ))
   note "Conntrack entries after abort: ${conntrack_after} (checked in ${death_elapsed_ms} ms)"
 
-  # Do NOT kill the runsc tool container yet. runsc mutates the pause netns
-  # on exit, breaking it for subsequent containers. Keep it alive so the pause
-  # netns stays intact for the runc new-dial test.
+  # Kill the runsc tool container, then reset pause so runsc's netns mutation
+  # does not block the fresh runc new-dial wire-packet test.
+  docker rm -f "${cid}" 2>/dev/null || true
+  reset_pause
+  nft -f - <<NFT_ABORT_NEWDIAL
+flush chain inet spike04 forward
+add rule inet spike04 forward ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
+flush chain inet spike04 input
+add rule inet spike04 input ip saddr ${PAUSE_IP} counter name default_drop_input drop
+NFT_ABORT_NEWDIAL
 
-  # New-dial test: use a FRESH runc container on the same pause netns.
+  # New-dial test: use a FRESH runc container on the fresh pause netns.
   # runc kernel networking always produces countable wire packets.
   local drop_before_newdial drop_after_newdial drop_newdial_delta
   drop_before_newdial=$(get_counter inet spike04 default_drop_fwd)
@@ -845,9 +852,14 @@ NFT_ABORT
     sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1") || true
   drop_after_newdial=$(get_counter inet spike04 default_drop_fwd)
   drop_newdial_delta=$((drop_after_newdial - drop_before_newdial))
-  note "New-dial drop counter delta: ${drop_newdial_delta} (runc, fresh container on same pause netns)"
+  note "New-dial drop counter delta: ${drop_newdial_delta} (runc, fresh pause netns, result=${new_conn_result})"
 
   # Also observe runsc new-dial after abort: production tools use runsc.
+  reset_pause
+  nft -f - <<NFT_ABORT_RUNSC
+flush chain inet spike04 forward
+add rule inet spike04 forward ip saddr ${PAUSE_IP} counter name default_drop_fwd drop
+NFT_ABORT_RUNSC
   local runsc_drop_before runsc_drop_after runsc_drop_delta
   runsc_drop_before=$(get_counter inet spike04 default_drop_fwd)
   local runsc_newdial_result
@@ -879,8 +891,8 @@ NFT_ABORT
     note "  runsc new-dial failed with counter delta=${runsc_drop_delta} — nft abort rule caught it."
   fi
 
-  # Now kill the runsc tool container (may mutate pause netns on exit)
-  docker rm -f "${cid}" 2>/dev/null || true
+  # Now kill the runsc tool container (already cleaned above)
+  :
 
   if [ "${conntrack_after}" -eq 0 ]; then
     if echo "${new_conn_result}" | grep -q "SPIKE04-TARGET-OK"; then
@@ -1447,11 +1459,15 @@ except Exception as e:
 finally:
     s.close()
 
-# Step 3: Try a new dial (should fail after abort)
-time.sleep(0.5)
+# Step 3: Wait for abort signal file before attempting new dial (avoids race with abort setup)
+abort_sig = sys.argv[3]
+deadline = time.time() + 10.0
+while not os.path.exists(abort_sig) and time.time() < deadline:
+    time.sleep(0.05)
+
 try:
     s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s2.settimeout(3)
+    s2.settimeout(2)
     s2.connect((target_ip, target_port))
     data2 = s2.recv(1024)
     s2.close()
@@ -1461,8 +1477,11 @@ except Exception as e:
 PYEOF
   chmod a+rx "${proxy_script}"
 
+  local abort_sig="/tmp/spike04_abort12_done"
+  rm -f "${abort_sig}"
+
   # Start proxy as PROXY_UID in background
-  sudo -u "#${PROXY_UID}" python3 "${proxy_script}" "${TARGET_IP}" 9090 \
+  sudo -u "#${PROXY_UID}" python3 "${proxy_script}" "${TARGET_IP}" 9090 "${abort_sig}" \
     > /tmp/spike04_proxy12_out.txt 2>&1 &
   local proxy_pid=$!
 
@@ -1482,7 +1501,7 @@ PYEOF
     note "  Proxy failed to connect. Output: ${proxy_out}"
     kill "${proxy_pid}" 2>/dev/null || true
     wait "${proxy_pid}" 2>/dev/null || true
-    rm -f "${proxy_script}" /tmp/spike04_proxy12_out.txt
+    rm -f "${proxy_script}" /tmp/spike04_proxy12_out.txt "${abort_sig}"
     fail "Item 12: Proxy could not connect to target as UID ${PROXY_UID}. Output chain may be blocking."
     return 0
   fi
@@ -1518,6 +1537,7 @@ flush chain inet spike04 prerouting
 NFT_ABORT12
   conntrack -D -d "${TARGET_IP}" 2>/dev/null || true
   conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
+  touch "${abort_sig}" && chmod a+r "${abort_sig}"
 
   # Debug: verify abort rules are in place
   note "  Abort forward chain after atomic load:"
