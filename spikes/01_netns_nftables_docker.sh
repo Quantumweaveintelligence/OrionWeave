@@ -99,7 +99,7 @@ for i in $(seq 1 "${ABORT_RUNS}"); do
   fi
   # Restore rules for next iteration
   for ch in output_filter forward_filter; do
-    handle=$(ip netns exec "${JOB_NS}" nft -a list chain inet orionweave_job "${ch}" | awk '/^[[:space:]]*drop # handle /{print $NF; exit}')
+    handle=$(ip netns exec "${JOB_NS}" nft -a list chain inet orionweave_job "${ch}" | awk '/^[[:space:]]*drop # handle / && !f{print $NF; f=1}')
     [ -n "${handle}" ] && ip netns exec "${JOB_NS}" nft delete rule inet orionweave_job "${ch}" handle "${handle}"
   done
 done
