@@ -1,4 +1,4 @@
-name: Phase 1 CI
+name: CI
 
 on:
   push:
@@ -8,6 +8,7 @@ on:
 jobs:
   unit-and-security:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -31,9 +32,11 @@ jobs:
 
   linux-spikes:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install nftables, conntrack, and gVisor runsc
+        timeout-minutes: 5
         run: |
           sudo apt-get update
           sudo apt-get install -y nftables conntrack iproute2 apt-transport-https ca-certificates curl gnupg
@@ -47,14 +50,17 @@ jobs:
           docker info | grep -i runsc
 
       - name: Run Spike 01 (netns + nftables + conntrack abort)
+        timeout-minutes: 3
         run: sudo bash spikes/01_netns_nftables_docker.sh
 
       - name: Build Httpx image & Run Spike 02 (gVisor runsc + Playwright)
+        timeout-minutes: 3
         run: |
           docker build -t orionweave/httpx:1.6.10 tools/httpx
           sudo REQUIRE_GVISOR=true bash spikes/02_gvisor_playwright.sh
 
       - name: Run Spike 04 (namespace model proof)
+        timeout-minutes: 5
         run: sudo REQUIRE_GVISOR=true bash spikes/04_namespace_model.sh
 
       - name: Upload spike 04 findings
@@ -62,4 +68,38 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: spike-04-findings
+          path: spikes/04_findings.txt
+
+  spike-04-self-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nftables, conntrack, and gVisor runsc
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables conntrack iproute2 apt-transport-https ca-certificates curl gnupg
+          curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y runsc
+          runsc --version
+          sudo runsc install
+          sudo systemctl restart docker
+
+      - name: Run Spike 04 with SELF_TEST (must fail)
+        timeout-minutes: 5
+        run: |
+          if sudo SELF_TEST=true REQUIRE_GVISOR=true bash spikes/04_namespace_model.sh; then
+            echo "ERROR: Spike 04 self-test did not fail. Gate is broken."
+            exit 1
+          fi
+          echo "OK: Spike 04 self-test failed as expected. Gate works."
+
+      - name: Upload self-test findings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-04-self-test-findings
           path: spikes/04_findings.txt

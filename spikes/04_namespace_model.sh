@@ -273,14 +273,25 @@ apply_host_rules() {
 table inet spike04 {
   counter allow_fwd { }
   counter drop_fwd { }
+  counter default_drop_fwd { }
   counter allow_input { }
   counter drop_input { }
+  counter default_drop_input { }
   counter redirect_cnt { }
 
   chain forward {
-    type filter hook forward priority -10; policy accept;
+    type filter hook forward priority -10; policy drop;
+    ct state established,related accept
     ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_fwd accept
     ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9091 counter name drop_fwd drop
+    counter name default_drop_fwd
+  }
+
+  chain input {
+    type filter hook input priority -10; policy drop;
+    ct state established,related accept
+    iif lo accept
+    counter name default_drop_input
   }
 
   chain prerouting {
@@ -288,7 +299,7 @@ table inet spike04 {
   }
 }
 EOF
-  log "Host-side nft rules applied (table inet spike04)"
+  log "Host-side nft rules applied (table inet spike04, default-deny forward+input)"
 }
 
 remove_host_rules() {
@@ -327,13 +338,13 @@ item_1() {
     fail "Item 1: Host-side allow_fwd counter did not increment (delta=${delta}). Host-side rules may not see ${RUNTIME} traffic."
   fi
 
-  # Verify drop counter for allowed flow stayed at zero
+  # Hard assertion: drop counter for allowed flow must be 0
   local drop_val
   drop_val=$(get_counter inet spike04 drop_fwd)
   if [ "${drop_val}" = "0" ] || [ -z "${drop_val}" ]; then
     note "  drop_fwd counter is 0 for allowed flow (correct)."
   else
-    note "  WARN: drop_fwd counter is ${drop_val} for allowed flow."
+    fail "Item 1: drop_fwd counter is ${drop_val} for allowed flow (expected 0). Allowed traffic hit a drop rule."
   fi
 }
 
@@ -706,7 +717,8 @@ EOF
     fail "Item 6: Proxy did not receive connection. DNAT redirect failed for ${RUNTIME}."
   fi
 
-  note "IPv6 redirect: v1 is IPv4-only. IPv6 TCP from tool containers is dropped by default."
+  note "IPv6 TCP redirect: out of scope for v1. IPv6 TCP is dropped by default-deny forward chain."
+  note "IPv6 DNAT would require ip6 nat rules and an IPv6-capable proxy listener — deferred to v2 if needed."
   rm -f "${proxy_script}" /tmp/spike04_proxy_out.txt
 }
 
@@ -758,8 +770,10 @@ item_7() {
   local start_ns end_ns elapsed_ms
   start_ns=$(date +%s%N)
 
-  # Step 1: Drop-all — insert drop before any accept
-  nft insert rule inet spike04 forward position 0 drop
+  # Step 1: Drop-all — replace forward chain with a counted drop-all.
+  # Must NOT include ct state established,related accept, so open flows die.
+  nft flush chain inet spike04 forward
+  nft add rule inet spike04 forward counter name default_drop_fwd drop
   # Step 2: Flush conntrack for this source
   conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
 
@@ -785,15 +799,22 @@ item_7() {
   local death_elapsed_ms=$(( ($(date +%s%N) - end_ns) / 1000000 ))
   note "Conntrack entries after abort: ${conntrack_after} (checked in ${death_elapsed_ms} ms)"
 
-  # Check that new connection attempts also fail
+  # Check that new connection attempts also fail (container still alive at this point)
+  local drop_before_newdial drop_after_newdial drop_newdial_delta
+  drop_before_newdial=$(get_counter inet spike04 default_drop_fwd)
   local new_conn_result
   new_conn_result=$(docker exec "${cid}" sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1" 2>/dev/null) || true
+  drop_after_newdial=$(get_counter inet spike04 default_drop_fwd)
+  drop_newdial_delta=$((drop_after_newdial - drop_before_newdial))
+  note "New-dial drop counter delta: ${drop_newdial_delta} (proves nft rule blocked it, not container death)"
 
   docker rm -f "${cid}" 2>/dev/null || true
 
   if [ "${conntrack_after}" -eq 0 ]; then
     if echo "${new_conn_result}" | grep -q "SPIKE04-TARGET-OK"; then
       fail "Item 7: Conntrack flushed but new connection succeeded after abort. Drop-all rule not effective."
+    elif [ "${drop_newdial_delta}" -eq 0 ]; then
+      fail "Item 7: New connection failed but abort drop counter did not increment. Failure may not be from nft rule."
     else
       pass "Item 7: Abort killed connections within ${ABORT_TIMEOUT_S}s. Conntrack flushed. New connections blocked (runtime=${RUNTIME}, abort_ms=${elapsed_ms}, death_ms=${death_elapsed_ms})."
     fi
@@ -874,16 +895,22 @@ table inet spike04 {
   counter host_input_drop { }
   counter allow_fwd { }
   counter drop_fwd { }
+  counter default_drop_fwd { }
 
   chain input {
-    type filter hook input priority -10; policy accept;
+    type filter hook input priority -10; policy drop;
+    ct state established,related accept
+    iif lo accept
     ip saddr ${PAUSE_IP} counter name host_input_drop drop
+    counter name default_drop_fwd
   }
 
   chain forward {
-    type filter hook forward priority -10; policy accept;
+    type filter hook forward priority -10; policy drop;
+    ct state established,related accept
     ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_fwd accept
     ip saddr ${PAUSE_IP} ip daddr ${TARGET_IP} tcp dport 9091 counter name drop_fwd drop
+    counter name default_drop_fwd
   }
 }
 EOF
@@ -954,6 +981,179 @@ item_10() {
 }
 
 ###############################################################################
+# Item 11: Default-deny proof — IPv4 unknown dest + IPv6 with negative control
+###############################################################################
+item_11() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 11: Default-deny proof (IPv4 unknown + IPv6)"
+  note "========================================================"
+  note "Proves that traffic not matching any explicit allow rule is dropped"
+  note "by the default-deny forward chain, for both IPv4 and IPv6."
+
+  # --- Part A: IPv4 to an address with no rule ---
+  reset_pause
+  apply_host_rules
+
+  local unknown_ip="172.17.0.254"
+  note "Part A: IPv4 to unknown address ${unknown_ip} (no rule exists for it)"
+
+  local before_default after_default delta_default
+  before_default=$(get_counter inet spike04 default_drop_fwd)
+
+  run_tool "${RUNTIME}" "spike04-item11a" \
+    sh -c "(echo test; sleep 1) | nc -w 2 ${unknown_ip} 9090 2>&1" || true
+
+  after_default=$(get_counter inet spike04 default_drop_fwd)
+  delta_default=$((after_default - before_default))
+  note "  default_drop_fwd delta: ${delta_default}"
+
+  if [ "${delta_default}" -gt 0 ]; then
+    pass "Item 11a: IPv4 traffic to unknown address dropped by default-deny. Counter delta: ${delta_default}."
+  else
+    fail "Item 11a: IPv4 traffic to unknown address was not caught by default-deny (delta=${delta_default})."
+  fi
+
+  # --- Part B: IPv6 with negative control ---
+  # Docker default bridge has no IPv6, so we must add a ULA address to the
+  # pause container's netns and a matching address on the target, then prove:
+  #   (1) Negative control: with no nft table, IPv6 connect succeeds.
+  #   (2) With the default-deny table, IPv6 connect fails and default_drop increments.
+  note ""
+  note "Part B: IPv6 default-deny with negative control"
+
+  # Add ULA addresses to pause and target netns
+  local ula_pause="fd00:spike04::3"
+  local ula_target="fd00:spike04::2"
+  local target_pid
+  target_pid=$(docker inspect -f '{{.State.Pid}}' "${TARGET_NAME}" 2>/dev/null) || true
+
+  if [ -z "${target_pid}" ] || [ "${target_pid}" = "0" ]; then
+    # Target was cleaned up by item 10; restart it
+    docker run -d --rm --name "${TARGET_NAME}" \
+      --label "${LABEL_PREFIX}=target" \
+      alpine:3.21 sh -c '
+        nc -lk -p 9090 -e sh -c "echo SPIKE04-TARGET-OK" &
+        nc -lk -p 9091 -e sh -c "echo SPIKE04-TARGET-BLOCKED" &
+        sleep 600
+      '
+    for _ in $(seq 1 15); do
+      if docker exec "${TARGET_NAME}" sh -c "nc -z 127.0.0.1 9090 && nc -z 127.0.0.1 9091" 2>/dev/null; then
+        break
+      fi
+      sleep 0.5
+    done
+    target_pid=$(docker inspect -f '{{.State.Pid}}' "${TARGET_NAME}")
+  fi
+
+  reset_pause
+
+  # Assign ULA addresses
+  nsenter -t "${PAUSE_PID}" -n ip -6 addr add "${ula_pause}/64" dev eth0 2>/dev/null || true
+  nsenter -t "${target_pid}" -n ip -6 addr add "${ula_target}/64" dev eth0 2>/dev/null || true
+  # Wait for DAD
+  sleep 2
+
+  # Verify IPv6 connectivity: target must have a listener on the ULA address
+  # BusyBox nc -lk listens on 0.0.0.0 (IPv4 only in many builds). Start an
+  # explicit IPv6 listener on the target.
+  nsenter -t "${target_pid}" -n sh -c '
+    nc -lk -p 9094 -e sh -c "echo SPIKE04-IPV6-OK" &
+  ' 2>/dev/null || true
+  sleep 1
+
+  # Negative control: remove our nft table, try IPv6 connect
+  remove_host_rules
+  local ipv6_neg_result
+  ipv6_neg_result=$(run_tool runc "spike04-item11b-neg" \
+    sh -c "(echo test; sleep 1) | nc -w 3 ${ula_target} 9094 2>&1") || true
+
+  if echo "${ipv6_neg_result}" | grep -q "SPIKE04-IPV6-OK"; then
+    note "  Negative control: IPv6 connect to ${ula_target}:9094 succeeded (no nft table). Good."
+  else
+    note "  Negative control: IPv6 connect to ${ula_target}:9094 failed even without nft table."
+    note "  Output: ${ipv6_neg_result}"
+    # Try to diagnose: is the ULA address reachable at all?
+    local ping_result
+    ping_result=$(nsenter -t "${PAUSE_PID}" -n ping6 -c 1 -W 2 "${ula_target}" 2>&1) || true
+    note "  Ping6 from pause to target: ${ping_result}"
+    undet "Item 11b: IPv6 negative control failed. Cannot prove default-deny non-vacuously."
+    # Clean up IPv6 listener
+    nsenter -t "${target_pid}" -n sh -c 'kill $(pgrep -f "nc -lk -p 9094") 2>/dev/null' || true
+    return 0
+  fi
+
+  # Now apply default-deny rules and retry
+  reset_pause
+  # Re-add ULA to the new pause container
+  nsenter -t "${PAUSE_PID}" -n ip -6 addr add "${ula_pause}/64" dev eth0 2>/dev/null || true
+  sleep 2
+  apply_host_rules
+
+  local before_v6 after_v6 delta_v6
+  before_v6=$(get_counter inet spike04 default_drop_fwd)
+
+  local ipv6_deny_result
+  ipv6_deny_result=$(run_tool runc "spike04-item11b-deny" \
+    sh -c "(echo test; sleep 1) | nc -w 3 ${ula_target} 9094 2>&1") || true
+
+  after_v6=$(get_counter inet spike04 default_drop_fwd)
+  delta_v6=$((after_v6 - before_v6))
+  note "  default_drop_fwd delta (IPv6): ${delta_v6}"
+
+  if [ "${delta_v6}" -gt 0 ] && ! echo "${ipv6_deny_result}" | grep -q "SPIKE04-IPV6-OK"; then
+    pass "Item 11b: IPv6 traffic dropped by default-deny forward chain. Counter delta: ${delta_v6}. Negative control passed."
+  elif echo "${ipv6_deny_result}" | grep -q "SPIKE04-IPV6-OK"; then
+    fail "Item 11b: IPv6 traffic reached target despite default-deny forward chain."
+  else
+    if [ "${delta_v6}" -eq 0 ]; then
+      undet "Item 11b: IPv6 connect failed but default_drop counter did not increment. Traffic may not reach our hooks."
+    else
+      pass "Item 11b: IPv6 traffic dropped by default-deny. Counter delta: ${delta_v6}."
+    fi
+  fi
+
+  # Also test with runsc runtime
+  note ""
+  note "Part C: IPv6 default-deny with runsc runtime"
+  reset_pause
+  nsenter -t "${PAUSE_PID}" -n ip -6 addr add "${ula_pause}/64" dev eth0 2>/dev/null || true
+  sleep 2
+  apply_host_rules
+
+  local before_v6r after_v6r delta_v6r
+  before_v6r=$(get_counter inet spike04 default_drop_fwd)
+
+  local ipv6_runsc_result
+  ipv6_runsc_result=$(run_tool "${RUNTIME}" "spike04-item11c" \
+    sh -c "(echo test; sleep 1) | nc -w 3 ${ula_target} 9094 2>&1") || true
+
+  after_v6r=$(get_counter inet spike04 default_drop_fwd)
+  delta_v6r=$((after_v6r - before_v6r))
+  note "  default_drop_fwd delta (IPv6/runsc): ${delta_v6r}"
+
+  if ! echo "${ipv6_runsc_result}" | grep -q "SPIKE04-IPV6-OK"; then
+    pass "Item 11c: IPv6 traffic from runsc dropped or unreachable under default-deny. Counter delta: ${delta_v6r}."
+    if [ "${delta_v6r}" -eq 0 ]; then
+      note "  Note: runsc userspace netstack may not emit IPv6 on the wire at all. The sysctl disable is defense in depth."
+    fi
+  else
+    fail "Item 11c: IPv6 traffic from runsc reached target despite default-deny forward chain."
+  fi
+
+  # Clean up IPv6 listener
+  nsenter -t "${target_pid}" -n sh -c 'kill $(pgrep -f "nc -lk -p 9094") 2>/dev/null' || true
+
+  note ""
+  note "--- Item 11 IPv6 Policy for v1 ---"
+  note "v1 is IPv4-only. IPv6 TCP is dropped by the default-deny forward chain (policy drop)."
+  note "Additionally, sandbox_linux.go will disable IPv6 via sysctl in the pause netns as defense in depth."
+  note "The sysctl alone is not sufficient: runsc mutates the netns, and sysctl may not persist."
+  note "Both controls (nft default-deny + sysctl) are required."
+}
+
+###############################################################################
 # Run all items (crash in any item → FAIL, does not abort the run)
 ###############################################################################
 run_item item_1 "Item 1"
@@ -965,6 +1165,7 @@ run_item item_6 "Item 6"
 run_item item_7 "Item 7"
 run_item item_8 "Item 8"
 run_item item_9 "Item 9"
+run_item item_11 "Item 11"
 run_item item_10 "Item 10"
 
 # Self-test: inject a deliberate failure to prove the gate can go red
