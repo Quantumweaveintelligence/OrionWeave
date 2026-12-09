@@ -130,17 +130,21 @@ note "========================================================"
 note "Step 0: Topology Discovery"
 note "========================================================"
 
-# Start the target server: a simple TCP echo on port 9090
+# Start the target server: BusyBox nc listeners on 9090 (allowed) and 9091 (blocked)
 log "Starting target container..."
 docker run -d --rm --name "${TARGET_NAME}" \
   --label "${LABEL_PREFIX}=target" \
   alpine:3.21 sh -c '
-    apk add --no-cache socat >/dev/null 2>&1
-    socat TCP-LISTEN:9090,fork,reuseaddr EXEC:"echo SPIKE04-TARGET-OK" &
-    socat TCP-LISTEN:9091,fork,reuseaddr EXEC:"echo SPIKE04-TARGET-BLOCKED" &
+    nc -lk -p 9090 -e sh -c "echo SPIKE04-TARGET-OK" &
+    nc -lk -p 9091 -e sh -c "echo SPIKE04-TARGET-BLOCKED" &
     sleep 600
   '
-sleep 2
+for _ in $(seq 1 15); do
+  if docker exec "${TARGET_NAME}" sh -c "nc -z 127.0.0.1 9090 && nc -z 127.0.0.1 9091" 2>/dev/null; then
+    break
+  fi
+  sleep 0.5
+done
 
 TARGET_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${TARGET_NAME}")
 note "Target container IP: ${TARGET_IP}"
@@ -239,6 +243,15 @@ run_tool() {
     alpine:3.21 "$@"
 }
 
+get_gateway_ip() {
+  local gw
+  gw=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null | tr -d '[:space:]') || true
+  if [ -z "${gw}" ] && [ -n "${PAUSE_PID:-}" ]; then
+    gw=$(nsenter -t "${PAUSE_PID}" -n ip route 2>/dev/null | awk '/default/{print $3}' | head -1 | tr -d '[:space:]') || true
+  fi
+  echo "${gw}"
+}
+
 ###############################################################################
 # Apply host-side nft rules with named counters
 ###############################################################################
@@ -329,7 +342,7 @@ item_2() {
 
   # Connect from runsc container to blocked port — should fail
   run_tool "${RUNTIME}" "spike04-item2" \
-    sh -c "echo test | nc -w 2 ${TARGET_IP} 9091" 2>/dev/null || true
+    sh -c "(echo test; sleep 1) | nc -w 2 ${TARGET_IP} 9091" || true
 
   after=$(get_counter inet spike04 drop_fwd)
   log "drop_fwd counter after: ${after}"
@@ -399,7 +412,7 @@ INNER_EOF
         --tmpfs /tmp:rw,noexec,nosuid,size=16m \
         --pids-limit=64 \
         --memory=128m \
-        alpine:3.21 sh -c "echo test | nc -w 3 ${TARGET_IP} 9090 2>&1" 2>/dev/null) || exit_code=$?
+        alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_IP} 9090 2>&1") || exit_code=$?
 
       local connected="no"
       if echo "${output}" | grep -q "SPIKE04-TARGET-OK"; then
@@ -470,7 +483,7 @@ item_4() {
 
   local output=""
   output=$(run_tool "${RUNTIME}" "spike04-item4" \
-    sh -c "echo test | nc -w 3 ${TARGET_IP} 9091 2>&1" 2>/dev/null) || true
+    sh -c "(echo test; sleep 1) | nc -w 3 ${TARGET_IP} 9091 2>&1") || true
 
   if echo "${output}" | grep -q "SPIKE04-TARGET-BLOCKED"; then
     pass "Item 4: Without host-side nft rules, previously-blocked port 9091 is reachable. Items 1-2 are non-vacuous."
@@ -616,8 +629,13 @@ PYEOF
 
   # Discover the gateway IP the pause container uses (docker0 bridge address)
   local gateway_ip
-  gateway_ip=$(nsenter -t "${PAUSE_PID}" -n ip route | awk '/default/{print $3}')
+  gateway_ip=$(get_gateway_ip)
   note "Pause container gateway (proxy host): ${gateway_ip}"
+  if [ -z "${gateway_ip}" ]; then
+    fail "Item 6: Could not discover bridge gateway IP."
+    rm -f "${proxy_script}"
+    return 0
+  fi
 
   nft -f - <<EOF
 table inet spike04 {
@@ -797,7 +815,7 @@ item_8() {
   before=$(get_counter inet spike04 drop_fwd)
 
   run_tool "${RUNTIME}" "spike04-item8" \
-    sh -c "echo test | nc -w 2 ${TARGET_IP} 9091 2>&1" 2>/dev/null || true
+    sh -c "(echo test; sleep 1) | nc -w 2 ${TARGET_IP} 9091 2>&1" || true
 
   after=$(get_counter inet spike04 drop_fwd)
   delta=$((after - before))
@@ -824,7 +842,11 @@ item_9() {
   # Add input chain to block traffic from pause container to the host itself
   nft delete table inet spike04 2>/dev/null || true
   local gateway_ip
-  gateway_ip=$(nsenter -t "${PAUSE_PID}" -n ip route | awk '/default/{print $3}')
+  gateway_ip=$(get_gateway_ip)
+  if [ -z "${gateway_ip}" ]; then
+    fail "Item 9: Could not discover bridge gateway IP."
+    return 0
+  fi
 
   nft -f - <<EOF
 table inet spike04 {
@@ -848,7 +870,7 @@ EOF
   # Try to reach the gateway (host) from the tool container
   local gateway_result
   gateway_result=$(run_tool "${RUNTIME}" "spike04-item9" \
-    sh -c "echo test | nc -w 2 ${gateway_ip} 9090 2>&1" 2>/dev/null) || true
+    sh -c "(echo test; sleep 1) | nc -w 2 ${gateway_ip} 9090 2>&1") || true
 
   local host_drop_count
   host_drop_count=$(get_counter inet spike04 host_input_drop)
@@ -891,9 +913,11 @@ item_10() {
   fi
   local leftover_containers
 
-  leftover_containers=$(docker ps -aq --filter "label=${LABEL_PREFIX}" 2>/dev/null | wc -l)
+  leftover_containers=$(docker ps -aq --filter "label=${LABEL_PREFIX}" 2>/dev/null | wc -l | tr -d '[:space:]')
+  leftover_containers="${leftover_containers:-0}"
   local leftover_table
-  leftover_table=$(nft list tables 2>/dev/null | grep -c spike04 || echo 0)
+  leftover_table=$(nft list tables 2>/dev/null | grep -c spike04 || true)
+  leftover_table=$(echo "${leftover_table:-0}" | tr -d '[:space:]')
 
   note "Leftover containers with label ${LABEL_PREFIX}: ${leftover_containers}"
   note "Leftover nft tables matching spike04: ${leftover_table}"
