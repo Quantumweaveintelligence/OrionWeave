@@ -151,15 +151,27 @@ note "Target container IP: ${TARGET_IP}"
 note "Allowed destination: ${TARGET_IP}:9090"
 note "Blocked destination: ${TARGET_IP}:9091"
 
+start_pause() {
+  docker rm -f "${PAUSE_NAME}" 2>/dev/null || true
+  docker run -d --rm --name "${PAUSE_NAME}" \
+    --label "${LABEL_PREFIX}=pause" \
+    alpine:3.21 sleep 600 >/dev/null
+  sleep 1
+  PAUSE_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${PAUSE_NAME}")
+  PAUSE_PID=$(docker inspect -f '{{.State.Pid}}' "${PAUSE_NAME}")
+}
+
+reset_pause() {
+  local routes
+  routes=$(nsenter -t "${PAUSE_PID:-0}" -n ip route 2>/dev/null | tr '\n' ';' || true)
+  log "Pre-reset pause netns (IP=${PAUSE_IP:-none}, PID=${PAUSE_PID:-0}, routes=${routes:-empty})"
+  start_pause
+  log "Fresh pause netns (IP=${PAUSE_IP}, PID=${PAUSE_PID})"
+}
+
 # Start the pause container (holds the job netns)
 log "Starting pause container..."
-docker run -d --rm --name "${PAUSE_NAME}" \
-  --label "${LABEL_PREFIX}=pause" \
-  alpine:3.21 sleep 600
-sleep 1
-
-PAUSE_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${PAUSE_NAME}")
-PAUSE_PID=$(docker inspect -f '{{.State.Pid}}' "${PAUSE_NAME}")
+start_pause
 note "Pause container IP: ${PAUSE_IP}"
 note "Pause container PID: ${PAUSE_PID}"
 
@@ -294,6 +306,7 @@ item_1() {
   note "Item 1: Path — allowed traffic, host-side counter"
   note "========================================================"
 
+  reset_pause
   apply_host_rules
 
   local before after delta
@@ -334,6 +347,7 @@ item_2() {
   note "Item 2: Drop — blocked traffic, drop counter"
   note "========================================================"
 
+  reset_pause
   apply_host_rules
 
   local before after delta
@@ -376,6 +390,7 @@ item_3() {
 
   for rt in runc "${RUNTIME}"; do
     for inner_drop in false true; do
+      reset_pause
       local label="${rt}/inner_drop=${inner_drop}"
       log "Testing: ${label}"
 
@@ -479,6 +494,7 @@ item_4() {
   note "========================================================"
 
   # Ensure no host rules exist
+  reset_pause
   remove_host_rules
 
   local output=""
@@ -492,6 +508,7 @@ item_4() {
   fi
 
   # Re-apply rules for subsequent items
+  reset_pause
   apply_host_rules
 }
 
@@ -622,6 +639,7 @@ finally:
 PYEOF
 
   local proxy_port=18080
+  reset_pause
 
   # Update nft rules to DNAT traffic from pause container to target:9090
   # → redirect to host (where our proxy listens)
@@ -702,6 +720,7 @@ item_7() {
   note "Item 7: Abort — drop-all + conntrack flush kills connections"
   note "========================================================"
 
+  reset_pause
   apply_host_rules
 
   # Start a long-lived connection from the tool container (background)
@@ -793,6 +812,7 @@ item_8() {
   note "Item 8: Docker coexistence"
   note "========================================================"
 
+  reset_pause
   apply_host_rules
 
   note "--- Docker iptables rules (FORWARD) ---"
@@ -840,6 +860,7 @@ item_9() {
   note "========================================================"
 
   # Add input chain to block traffic from pause container to the host itself
+  reset_pause
   nft delete table inet spike04 2>/dev/null || true
   local gateway_ip
   gateway_ip=$(get_gateway_ip)
