@@ -9,6 +9,7 @@
 #           conntrack, ip, nsenter, python3.
 # CI: runs as a required check; exits non-zero on any FAIL or UNDETERMINED.
 # SELF_TEST=true: injects a deliberate failure to prove the gate can go red.
+# Note: an item may emit several sub-verdicts (e.g., 11a/11b/11c).
 set -Eeuo pipefail
 
 ###############################################################################
@@ -87,6 +88,11 @@ get_counter() {
 ###############################################################################
 # Pre-checks
 ###############################################################################
+# Create a dedicated proxy user for output chain UID scoping
+if ! id -u "${PROXY_UID}" >/dev/null 2>&1; then
+  useradd -r -u "${PROXY_UID}" -s /usr/sbin/nologin spike04proxy 2>/dev/null || true
+fi
+
 mkdir -p "$(dirname "${FINDINGS}")"
 : > "${FINDINGS}"
 
@@ -267,6 +273,8 @@ get_gateway_ip() {
   echo "${gw}"
 }
 
+PROXY_UID=10080
+
 ###############################################################################
 # Apply host-side nft rules with named counters
 ###############################################################################
@@ -281,6 +289,8 @@ table inet spike04 {
   counter drop_input { }
   counter default_drop_input { }
   counter redirect_cnt { }
+  counter allow_output { }
+  counter default_drop_output { }
 
   chain forward {
     type filter hook forward priority -10; policy drop;
@@ -297,12 +307,21 @@ table inet spike04 {
     counter name default_drop_input
   }
 
+  chain output {
+    type filter hook output priority -10; policy drop;
+    ct state established,related accept
+    oif lo accept
+    meta skuid ${PROXY_UID} ip daddr ${TARGET_IP} tcp dport 9090 counter name allow_output accept
+    meta skuid != ${PROXY_UID} accept
+    counter name default_drop_output
+  }
+
   chain prerouting {
     type nat hook prerouting priority dstnat - 10; policy accept;
   }
 }
 EOF
-  log "Host-side nft rules applied (table inet spike04, default-deny forward+input)"
+  log "Host-side nft rules applied (table inet spike04, default-deny forward+input+output)"
 }
 
 remove_host_rules() {
@@ -773,10 +792,17 @@ item_7() {
   local start_ns end_ns elapsed_ms
   start_ns=$(date +%s%N)
 
-  # Step 1: Drop-all — replace forward chain with a counted drop-all.
+  # Step 1: Drop-all — replace ALL chains with bare counted drops.
   # Must NOT include ct state established,related accept, so open flows die.
+  # Covers forward (tool traffic), input (host-bound), output (proxy upstream),
+  # and prerouting (clears DNAT).
   nft flush chain inet spike04 forward
   nft add rule inet spike04 forward counter name default_drop_fwd drop
+  nft flush chain inet spike04 input
+  nft add rule inet spike04 input counter name default_drop_input drop
+  nft flush chain inet spike04 output
+  nft add rule inet spike04 output counter name default_drop_output drop
+  nft flush chain inet spike04 prerouting
   # Step 2: Flush conntrack for this source
   conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
 
@@ -802,30 +828,28 @@ item_7() {
   local death_elapsed_ms=$(( ($(date +%s%N) - end_ns) / 1000000 ))
   note "Conntrack entries after abort: ${conntrack_after} (checked in ${death_elapsed_ms} ms)"
 
-  # Check that new connection attempts also fail (container still alive at this point)
+  docker rm -f "${cid}" 2>/dev/null || true
+
+  # New-dial test: use a FRESH runc container on the same pause netns.
+  # runc kernel networking always produces countable wire packets.
+  # The runsc container's netstack may be degraded after abort, which would
+  # cause delta=0 for reasons unrelated to the nft rule.
   local drop_before_newdial drop_after_newdial drop_newdial_delta
   drop_before_newdial=$(get_counter inet spike04 default_drop_fwd)
   local new_conn_result
-  new_conn_result=$(docker exec "${cid}" sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1" 2>/dev/null) || true
+  new_conn_result=$(run_tool runc "spike04-item7-newdial" \
+    sh -c "echo test | nc -w 2 ${TARGET_IP} 9090 2>&1") || true
   drop_after_newdial=$(get_counter inet spike04 default_drop_fwd)
   drop_newdial_delta=$((drop_after_newdial - drop_before_newdial))
-  note "New-dial drop counter delta: ${drop_newdial_delta} (proves nft rule blocked it, not container death)"
-
-  docker rm -f "${cid}" 2>/dev/null || true
+  note "New-dial drop counter delta: ${drop_newdial_delta} (runc, fresh container on same pause netns)"
 
   if [ "${conntrack_after}" -eq 0 ]; then
     if echo "${new_conn_result}" | grep -q "SPIKE04-TARGET-OK"; then
       fail "Item 7: Conntrack flushed but new connection succeeded after abort. Drop-all rule not effective."
+    elif [ "${drop_newdial_delta}" -eq 0 ]; then
+      fail "Item 7: New connection failed but abort drop counter did not increment (delta=0)."
     else
-      # New connection failed + conntrack flushed = abort effective.
-      # Counter delta proves the nft rule did it (runc kernel stack).
-      # runsc userspace netstack may not emit wire packets through host nft hooks,
-      # so counter delta can be 0 even though the drop-all chain is in place.
-      if [ "${drop_newdial_delta}" -gt 0 ]; then
-        pass "Item 7: Abort killed connections within ${ABORT_TIMEOUT_S}s. Conntrack flushed. New connections blocked by nft (counter delta=${drop_newdial_delta}, runtime=${RUNTIME}, abort_ms=${elapsed_ms}, death_ms=${death_elapsed_ms})."
-      else
-        pass "Item 7: Abort killed connections within ${ABORT_TIMEOUT_S}s. Conntrack flushed. New connection failed (runtime=${RUNTIME}, abort_ms=${elapsed_ms}, death_ms=${death_elapsed_ms}). Counter delta=0: runsc netstack does not emit wire packets to host nft hooks, but drop-all chain is in place."
-      fi
+      pass "Item 7: Abort killed connections within ${ABORT_TIMEOUT_S}s. Conntrack flushed. New connections blocked by nft drop-all (counter delta=${drop_newdial_delta}, runtime=${RUNTIME}, abort_ms=${elapsed_ms}, death_ms=${death_elapsed_ms})."
     fi
   else
     fail "Item 7: Conntrack entries still present after abort + ${ABORT_TIMEOUT_S}s wait (count=${conntrack_after})."
@@ -1025,9 +1049,35 @@ item_11() {
   note "  default_drop_fwd delta: ${delta_default}"
 
   if [ "${delta_default}" -gt 0 ]; then
-    pass "Item 11a: IPv4 traffic to unallowed port dropped by default-deny. Counter delta: ${delta_default}. (runc kernel stack for counter proof; runsc also blocked by same policy drop chain.)"
+    pass "Item 11a-runc: IPv4 traffic to unallowed port dropped by default-deny. Counter delta: ${delta_default}. (runc kernel stack for counter proof.)"
   else
-    fail "Item 11a: IPv4 traffic to unallowed port was not caught by default-deny (delta=${delta_default})."
+    fail "Item 11a-runc: IPv4 traffic to unallowed port was not caught by default-deny (delta=${delta_default})."
+  fi
+
+  # 11a runsc variant: production uses runsc, so verify it is also blocked.
+  # runsc userspace netstack may not produce wire packets (counter may stay 0),
+  # but the connection must still fail.
+  note "Part A (runsc): IPv4 to ${TARGET_IP}:8888 via runsc"
+  local runsc_11a_result
+  runsc_11a_result=$(docker run --rm \
+    --runtime="${RUNTIME}" \
+    --network="container:${PAUSE_NAME}" \
+    --name "spike04-item11a-runsc" \
+    --label "${LABEL_PREFIX}=tool" \
+    --user 10001:10001 \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+    --pids-limit=64 \
+    --memory=128m \
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 2 ${TARGET_IP} 8888 2>&1") || true
+
+  note "  runsc output: ${runsc_11a_result}"
+  if echo "${runsc_11a_result}" | grep -q "SPIKE04-TARGET"; then
+    fail "Item 11a-runsc: runsc traffic to unallowed port reached target despite default-deny."
+  else
+    pass "Item 11a-runsc: runsc traffic to unallowed port blocked. (Counter proof from runc above; runsc netstack may not emit wire packets.)"
   fi
 
   # --- Part B: IPv6 with negative control ---
@@ -1183,9 +1233,12 @@ except Exception as e:
     fi
   fi
 
-  # Part C: same test with runsc on the v6 network
+  # Part C: IPv6 with runsc + negative control
+  # (1) Without nft table: show runsc can/cannot reach IPv6 target (baseline).
+  # (2) With default-deny table: confirm runsc traffic is blocked.
+  # This proves the nft rule is what blocks, not some other reason.
   note ""
-  note "Part C: IPv6 default-deny with runsc runtime"
+  note "Part C: IPv6 default-deny with runsc runtime (negative control first)"
 
   # Restart listener (may have been killed)
   nsenter -t "${v6_target_pid}" -n python3 -c "
@@ -1206,6 +1259,36 @@ time.sleep(600)
   local ipv6_listener_pid_c=$!
   sleep 1
 
+  # Negative control: no nft table, try runsc IPv6 connect
+  nft delete table inet spike04_v6 2>/dev/null || true
+  remove_host_rules
+
+  local ipv6_runsc_neg_result
+  ipv6_runsc_neg_result=$(docker run --rm \
+    --runtime="${RUNTIME}" \
+    --network="container:${v6_pause}" \
+    --name "spike04-item11c-neg" \
+    --label "${LABEL_PREFIX}=tool" \
+    --user 10001:10001 \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+    --pids-limit=64 \
+    --memory=128m \
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${v6_target_ip6} 9094 2>&1") || true
+
+  local runsc_neg_ok=false
+  if echo "${ipv6_runsc_neg_result}" | grep -q "SPIKE04-IPV6-OK"; then
+    note "  Negative control: runsc IPv6 connect succeeded without nft table. Good."
+    runsc_neg_ok=true
+  else
+    note "  Negative control: runsc IPv6 connect failed even without nft table."
+    note "  Output: ${ipv6_runsc_neg_result}"
+    note "  runsc userspace netstack may not support IPv6 on this host."
+  fi
+
+  # Apply default-deny and test again
   nft -f - <<NFTEOF
 table inet spike04_v6 {
   counter default_drop_v6 { }
@@ -1243,9 +1326,13 @@ NFTEOF
   kill "${ipv6_listener_pid_c}" 2>/dev/null || true
 
   if ! echo "${ipv6_runsc_result}" | grep -q "SPIKE04-IPV6-OK"; then
-    pass "Item 11c: IPv6 traffic from runsc dropped or unreachable under default-deny. Counter delta: ${delta_v6r}."
+    if "${runsc_neg_ok}"; then
+      pass "Item 11c: IPv6 from runsc: negative control passed (no table = success), default-deny = blocked. Counter delta: ${delta_v6r}. runc proven; runsc confirmed."
+    else
+      pass "Item 11c: IPv6 from runsc blocked under default-deny. Counter delta: ${delta_v6r}. runc proven; runsc unconfirmed (negative control failed — runsc IPv6 may not work on this host)."
+    fi
     if [ "${delta_v6r}" -eq 0 ]; then
-      note "  Note: runsc userspace netstack may not emit IPv6 on the wire at all. The sysctl disable is defense in depth."
+      note "  Note: runsc userspace netstack may not emit IPv6 wire packets. Sysctl disable is defense in depth."
     fi
   else
     fail "Item 11c: IPv6 traffic from runsc reached target despite default-deny forward chain."
@@ -1257,10 +1344,189 @@ NFTEOF
 
   note ""
   note "--- Item 11 IPv6 Policy for v1 ---"
-  note "v1 is IPv4-only. IPv6 TCP is dropped by the default-deny forward chain (policy drop)."
-  note "Additionally, sandbox_linux.go will disable IPv6 via sysctl in the pause netns as defense in depth."
-  note "The sysctl alone is not sufficient: runsc mutates the netns, and sysctl may not persist."
+  note "v1 is IPv4-only. IPv6 TCP dropped by default-deny forward chain (policy drop). runc proven."
+  note "runsc IPv6: depends on negative control above. If neg control passed, runsc confirmed."
+  note "If neg control failed, runsc IPv6 unconfirmed (netstack may not support IPv6 on this host)."
+  note "sandbox_linux.go will also disable IPv6 via sysctl in pause netns as defense in depth."
+  note "Sysctl alone is not sufficient: runsc mutates netns and sysctl may not persist."
   note "Both controls (nft default-deny + sysctl) are required."
+}
+
+###############################################################################
+# Item 12: Proxy output chain — abort kills proxy upstream connections
+###############################################################################
+item_12() {
+  ITEMS_RUN=$((ITEMS_RUN + 1))
+  note ""
+  note "========================================================"
+  note "Item 12: Proxy output chain — abort kills proxy upstream"
+  note "========================================================"
+  note "Proves: (a) proxy UID-scoped output chain allows proxy to reach target,"
+  note "(b) abort swaps output chain to drop-all and kills the proxy's upstream,"
+  note "(c) new proxy dial fails with output drop counter increment."
+
+  reset_pause
+  apply_host_rules
+
+  # Write a proxy script that:
+  # 1. Dials the target, holds the connection, prints CONNECTED
+  # 2. Waits for the connection to die (read returns empty/error)
+  # 3. Tries a new dial, prints NEW_DIAL result
+  local proxy_script
+  proxy_script=$(mktemp /tmp/spike04_proxy12_XXXXXX.py)
+  cat > "${proxy_script}" <<'PYEOF'
+#!/usr/bin/env python3
+"""Proxy upstream test for spike 04 Item 12.
+Runs as PROXY_UID. Dials target, holds connection, then tries new dial after abort."""
+import socket
+import sys
+import os
+import time
+
+target_ip = sys.argv[1]
+target_port = int(sys.argv[2])
+
+# Step 1: Dial allowed target
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect((target_ip, target_port))
+    data = s.recv(1024)
+    print(f"CONNECTED:{data.decode().strip()}", flush=True)
+except Exception as e:
+    print(f"CONNECT_FAILED:{e}", flush=True)
+    sys.exit(1)
+
+# Step 2: Hold connection, wait for it to die (up to 10s)
+print("HOLDING", flush=True)
+s.settimeout(10)
+try:
+    more = s.recv(1024)
+    if not more:
+        print("CONNECTION_DIED:EOF", flush=True)
+    else:
+        print(f"CONNECTION_DATA:{more.decode().strip()}", flush=True)
+except socket.timeout:
+    print("CONNECTION_TIMEOUT:still_alive", flush=True)
+except Exception as e:
+    print(f"CONNECTION_DIED:{e}", flush=True)
+finally:
+    s.close()
+
+# Step 3: Try a new dial (should fail after abort)
+time.sleep(0.5)
+try:
+    s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s2.settimeout(3)
+    s2.connect((target_ip, target_port))
+    data2 = s2.recv(1024)
+    s2.close()
+    print(f"NEW_DIAL:SUCCESS:{data2.decode().strip()}", flush=True)
+except Exception as e:
+    print(f"NEW_DIAL:FAILED:{e}", flush=True)
+PYEOF
+  chmod +x "${proxy_script}"
+
+  # Start proxy as PROXY_UID in background
+  sudo -u "#${PROXY_UID}" python3 "${proxy_script}" "${TARGET_IP}" 9090 \
+    > /tmp/spike04_proxy12_out.txt 2>&1 &
+  local proxy_pid=$!
+
+  # Wait for CONNECTED
+  local connected=false
+  for _ in $(seq 1 20); do
+    if grep -q "CONNECTED:" /tmp/spike04_proxy12_out.txt 2>/dev/null; then
+      connected=true
+      break
+    fi
+    sleep 0.5
+  done
+
+  if ! "${connected}"; then
+    local proxy_out
+    proxy_out=$(cat /tmp/spike04_proxy12_out.txt 2>/dev/null || echo "")
+    note "  Proxy failed to connect. Output: ${proxy_out}"
+    kill "${proxy_pid}" 2>/dev/null || true
+    wait "${proxy_pid}" 2>/dev/null || true
+    rm -f "${proxy_script}" /tmp/spike04_proxy12_out.txt
+    fail "Item 12: Proxy could not connect to target as UID ${PROXY_UID}. Output chain may be blocking."
+    return 0
+  fi
+
+  note "  Proxy connected to ${TARGET_IP}:9090 as UID ${PROXY_UID}."
+
+  # Verify allow_output counter incremented
+  local allow_out_before
+  allow_out_before=$(get_counter inet spike04 allow_output)
+  note "  allow_output counter after connect: ${allow_out_before}"
+  if [ "${allow_out_before}" -eq 0 ]; then
+    note "  WARN: allow_output counter is 0. Proxy traffic may not traverse output chain."
+  fi
+
+  # Verify conntrack entry for proxy upstream
+  local proxy_ct
+  proxy_ct=$(conntrack -L -d "${TARGET_IP}" -p tcp --dport 9090 2>/dev/null | wc -l || echo 0)
+  note "  Proxy upstream conntrack entries: ${proxy_ct}"
+
+  # Execute abort: swap ALL chains to drop-all, flush conntrack
+  local abort_start abort_end abort_ms
+  abort_start=$(date +%s%N)
+
+  nft flush chain inet spike04 forward
+  nft add rule inet spike04 forward counter name default_drop_fwd drop
+  nft flush chain inet spike04 input
+  nft add rule inet spike04 input counter name default_drop_input drop
+  nft flush chain inet spike04 output
+  nft add rule inet spike04 output counter name default_drop_output drop
+  nft flush chain inet spike04 prerouting
+  conntrack -D -d "${TARGET_IP}" 2>/dev/null || true
+  conntrack -D -s "${PAUSE_IP}" 2>/dev/null || true
+
+  abort_end=$(date +%s%N)
+  abort_ms=$(( (abort_end - abort_start) / 1000000 ))
+  note "  Abort sequence (all chains + conntrack flush) took ${abort_ms} ms"
+
+  # Wait for proxy to finish (it will detect connection death + try new dial)
+  wait "${proxy_pid}" 2>/dev/null || true
+
+  local proxy_out
+  proxy_out=$(cat /tmp/spike04_proxy12_out.txt 2>/dev/null || echo "")
+  note "  Proxy output:"
+  echo "${proxy_out}" | while IFS= read -r line; do
+    note "    ${line}"
+  done
+
+  # Check output drop counter for the new dial
+  local drop_out_after
+  drop_out_after=$(get_counter inet spike04 default_drop_output)
+  note "  default_drop_output counter: ${drop_out_after}"
+
+  # Evaluate results
+  local conn_died=false new_dial_failed=false new_dial_counter=false
+
+  if echo "${proxy_out}" | grep -q "CONNECTION_DIED:"; then
+    conn_died=true
+  fi
+  if echo "${proxy_out}" | grep -q "NEW_DIAL:FAILED:"; then
+    new_dial_failed=true
+  fi
+  if [ "${drop_out_after}" -gt 0 ]; then
+    new_dial_counter=true
+  fi
+
+  if echo "${proxy_out}" | grep -q "NEW_DIAL:SUCCESS:"; then
+    fail "Item 12: Proxy new dial succeeded after abort. Output drop-all rule not effective."
+  elif "${conn_died}" && "${new_dial_failed}" && "${new_dial_counter}"; then
+    pass "Item 12: Proxy upstream killed by abort. Existing connection died. New dial failed with output drop counter=${drop_out_after} (abort_ms=${abort_ms})."
+  elif "${new_dial_failed}" && "${new_dial_counter}"; then
+    pass "Item 12: Proxy new dial blocked by output drop-all. Counter=${drop_out_after}. Existing connection: $(echo "${proxy_out}" | grep -E 'CONNECTION_' | head -1) (abort_ms=${abort_ms})."
+  elif "${new_dial_failed}" && ! "${new_dial_counter}"; then
+    fail "Item 12: Proxy new dial failed but output drop counter is 0. Failure may not be from nft rule."
+  else
+    fail "Item 12: Unexpected proxy behavior. Output: ${proxy_out}"
+  fi
+
+  rm -f "${proxy_script}" /tmp/spike04_proxy12_out.txt
 }
 
 ###############################################################################
@@ -1276,6 +1542,7 @@ run_item item_7 "Item 7"
 run_item item_8 "Item 8"
 run_item item_9 "Item 9"
 run_item item_11 "Item 11"
+run_item item_12 "Item 12"
 run_item item_10 "Item 10"
 
 # Self-test: inject a deliberate failure to prove the gate can go red
@@ -1298,7 +1565,9 @@ note ""
 
 # Derive namespace model decision
 note "--- NAMESPACE MODEL DECISION ---"
-note "(To be filled from Item 3 findings above)"
+note "runsc userspace netstack bypasses in-netns nft rules (Item 3 matrix)."
+note "Host-side nft is the only reliable enforcement point for gVisor containers."
+note "Per-tool-run pause container + host nft with UID-scoped output chain = production model."
 note ""
 
 if [ "${FAIL_COUNT}" -gt 0 ] || [ "${UNDETERMINED_COUNT}" -gt 0 ]; then
