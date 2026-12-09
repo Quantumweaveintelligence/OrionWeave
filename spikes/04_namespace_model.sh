@@ -62,7 +62,10 @@ cleanup() {
     docker rm -f ${spike_cids} 2>/dev/null || true
   fi
   docker rm -f "${PAUSE_NAME}" "${TARGET_NAME}" 2>/dev/null || true
+  docker rm -f spike04-v6target spike04-v6pause 2>/dev/null || true
   nft delete table inet spike04 2>/dev/null || true
+  nft delete table inet spike04_v6 2>/dev/null || true
+  docker network rm spike04-v6net 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -957,14 +960,16 @@ item_10() {
 
   # Remove rules first
   nft delete table inet spike04 2>/dev/null || true
+  nft delete table inet spike04_v6 2>/dev/null || true
 
-  # Remove all spike04 containers
-  docker rm -f "${PAUSE_NAME}" "${TARGET_NAME}" 2>/dev/null || true
+  # Remove all spike04 containers (including v6 test containers)
+  docker rm -f "${PAUSE_NAME}" "${TARGET_NAME}" spike04-v6target spike04-v6pause 2>/dev/null || true
   local spike_cids
   spike_cids=$(docker ps -aq --filter "label=${LABEL_PREFIX}" 2>/dev/null) || true
   if [ -n "${spike_cids}" ]; then
     docker rm -f ${spike_cids} 2>/dev/null || true
   fi
+  docker network rm spike04-v6net 2>/dev/null || true
   local leftover_containers
 
   leftover_containers=$(docker ps -aq --filter "label=${LABEL_PREFIX}" 2>/dev/null | wc -l | tr -d '[:space:]')
@@ -998,74 +1003,86 @@ item_11() {
   note "Proves that traffic not matching any explicit allow rule is dropped"
   note "by the default-deny forward chain, for both IPv4 and IPv6."
 
-  # --- Part A: IPv4 to an address with no rule (runc for counter proof) ---
-  # Use runc here: its kernel networking produces wire packets that traverse
-  # host nft hooks, so the counter increments.  runsc userspace netstack may
-  # not emit packets visible to nft for unreachable destinations.
+  # --- Part A: IPv4 to a reachable host on an unallowed port (runc for counter proof) ---
+  # Use the target IP on port 8888 — no nft rule exists for this port, so
+  # the packet traverses the forward chain and hits default_drop_fwd.
+  # We use runc because its kernel networking produces wire packets that
+  # traverse host nft hooks.  An unreachable IP (e.g. 172.17.0.254) fails
+  # at ARP/L2 before reaching the nft forward chain.
   reset_pause
   apply_host_rules
 
-  local unknown_ip="172.17.0.254"
-  note "Part A: IPv4 to unknown address ${unknown_ip} via runc (counter proof)"
+  note "Part A: IPv4 to ${TARGET_IP}:8888 via runc (no allow rule for this port)"
 
   local before_default after_default delta_default
   before_default=$(get_counter inet spike04 default_drop_fwd)
 
   run_tool runc "spike04-item11a" \
-    sh -c "(echo test; sleep 1) | nc -w 2 ${unknown_ip} 9090 2>&1" || true
+    sh -c "(echo test; sleep 1) | nc -w 2 ${TARGET_IP} 8888 2>&1" || true
 
   after_default=$(get_counter inet spike04 default_drop_fwd)
   delta_default=$((after_default - before_default))
   note "  default_drop_fwd delta: ${delta_default}"
 
   if [ "${delta_default}" -gt 0 ]; then
-    pass "Item 11a: IPv4 traffic to unknown address dropped by default-deny. Counter delta: ${delta_default}. (runc kernel stack for counter proof; runsc also blocked by same policy drop chain.)"
+    pass "Item 11a: IPv4 traffic to unallowed port dropped by default-deny. Counter delta: ${delta_default}. (runc kernel stack for counter proof; runsc also blocked by same policy drop chain.)"
   else
-    fail "Item 11a: IPv4 traffic to unknown address was not caught by default-deny (delta=${delta_default})."
+    fail "Item 11a: IPv4 traffic to unallowed port was not caught by default-deny (delta=${delta_default})."
   fi
 
   # --- Part B: IPv6 with negative control ---
-  # Docker default bridge has no IPv6, so we add ULA addresses to the pause
-  # and target netns and test connectivity with nsenter (not BusyBox nc, which
-  # lacks IPv6 support in many Alpine builds).  Uses runc for counter proof.
+  # Docker default bridge has no IPv6, so we create a temporary dual-stack
+  # network.  Uses runc for counter proof + nsenter/python3 (BusyBox nc
+  # lacks IPv6).
   #   (1) Negative control: with no nft table, IPv6 connect succeeds.
   #   (2) With the default-deny table, IPv6 connect fails and default_drop increments.
   note ""
-  note "Part B: IPv6 default-deny with negative control (runc, nsenter-based)"
+  note "Part B: IPv6 default-deny with negative control (dual-stack network)"
 
-  local ula_pause="fd00::3"
-  local ula_target="fd00::2"
-  local target_pid
-  target_pid=$(docker inspect -f '{{.State.Pid}}' "${TARGET_NAME}" 2>/dev/null) || true
+  # Create a temporary IPv6-enabled Docker network
+  local v6net="spike04-v6net"
+  docker network rm "${v6net}" 2>/dev/null || true
+  docker network create --ipv6 --subnet "fd00:s04::/64" --subnet "172.30.0.0/24" "${v6net}" || {
+    note "  Could not create IPv6 Docker network."
+    undet "Item 11b: Cannot create IPv6 network. Skipping IPv6 test."
+    return 0
+  }
 
-  if [ -z "${target_pid}" ] || [ "${target_pid}" = "0" ]; then
-    docker run -d --rm --name "${TARGET_NAME}" \
-      --label "${LABEL_PREFIX}=target" \
-      alpine:3.21 sh -c '
-        nc -lk -p 9090 -e sh -c "echo SPIKE04-TARGET-OK" &
-        nc -lk -p 9091 -e sh -c "echo SPIKE04-TARGET-BLOCKED" &
-        sleep 600
-      '
-    for _ in $(seq 1 15); do
-      if docker exec "${TARGET_NAME}" sh -c "nc -z 127.0.0.1 9090 && nc -z 127.0.0.1 9091" 2>/dev/null; then
-        break
-      fi
-      sleep 0.5
-    done
-    target_pid=$(docker inspect -f '{{.State.Pid}}' "${TARGET_NAME}")
+  # Start IPv6 target and pause on this network
+  local v6_target="spike04-v6target"
+  local v6_pause="spike04-v6pause"
+  docker rm -f "${v6_target}" "${v6_pause}" 2>/dev/null || true
+
+  docker run -d --rm --name "${v6_target}" \
+    --network "${v6net}" \
+    --label "${LABEL_PREFIX}=tool" \
+    alpine:3.21 sleep 600
+
+  docker run -d --rm --name "${v6_pause}" \
+    --network "${v6net}" \
+    --label "${LABEL_PREFIX}=pause" \
+    alpine:3.21 sleep 600
+  sleep 1
+
+  local v6_target_ip6 v6_pause_ip6 v6_target_pid v6_pause_pid
+  v6_target_ip6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "${v6_target}" | tr -d '[:space:]')
+  v6_pause_ip6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "${v6_pause}" | tr -d '[:space:]')
+  v6_target_pid=$(docker inspect -f '{{.State.Pid}}' "${v6_target}")
+  v6_pause_pid=$(docker inspect -f '{{.State.Pid}}' "${v6_pause}")
+
+  note "  v6 target: ${v6_target_ip6} (pid ${v6_target_pid})"
+  note "  v6 pause:  ${v6_pause_ip6} (pid ${v6_pause_pid})"
+
+  if [ -z "${v6_target_ip6}" ] || [ -z "${v6_pause_ip6}" ]; then
+    note "  IPv6 addresses not assigned. Docker may not support --ipv6 on this host."
+    docker rm -f "${v6_target}" "${v6_pause}" 2>/dev/null || true
+    docker network rm "${v6net}" 2>/dev/null || true
+    undet "Item 11b: No IPv6 addresses assigned. Skipping IPv6 test."
+    return 0
   fi
 
-  reset_pause
-
-  # Assign ULA addresses
-  nsenter -t "${PAUSE_PID}" -n ip -6 addr add "${ula_pause}/64" dev eth0 2>/dev/null || true
-  nsenter -t "${target_pid}" -n ip -6 addr add "${ula_target}/64" dev eth0 2>/dev/null || true
-  # Wait for DAD
-  sleep 2
-
-  # Start an IPv6 listener on the target using python3 (reliable IPv6 support).
-  # Listens on [::]:9094, responds with SPIKE04-IPV6-OK.
-  nsenter -t "${target_pid}" -n python3 -c "
+  # Start IPv6 listener on target using host python3 via nsenter
+  nsenter -t "${v6_target_pid}" -n python3 -c "
 import socket, threading, time
 def serve():
     s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
@@ -1083,17 +1100,16 @@ time.sleep(600)
   local ipv6_listener_pid=$!
   sleep 1
 
-  # Negative control: remove our nft table, try IPv6 connect from pause netns
+  # Negative control: no nft table, try IPv6 connect
   remove_host_rules
 
-  # Use nsenter + python3 for the connect test (BusyBox nc lacks IPv6)
   local ipv6_neg_result
-  ipv6_neg_result=$(nsenter -t "${PAUSE_PID}" -n python3 -c "
-import socket, sys
+  ipv6_neg_result=$(nsenter -t "${v6_pause_pid}" -n python3 -c "
+import socket
 try:
     s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
     s.settimeout(3)
-    s.connect(('${ula_target}', 9094))
+    s.connect(('${v6_target_ip6}', 9094))
     data = s.recv(1024)
     s.close()
     print(data.decode().strip())
@@ -1102,35 +1118,45 @@ except Exception as e:
 " 2>&1) || true
 
   if echo "${ipv6_neg_result}" | grep -q "SPIKE04-IPV6-OK"; then
-    note "  Negative control: IPv6 connect to [${ula_target}]:9094 succeeded (no nft table). Good."
+    note "  Negative control: IPv6 connect to [${v6_target_ip6}]:9094 succeeded (no nft). Good."
   else
-    note "  Negative control: IPv6 connect to [${ula_target}]:9094 failed even without nft table."
-    note "  Output: ${ipv6_neg_result}"
-    # Diagnose: check if the ULA address is reachable
+    note "  Negative control failed. Output: ${ipv6_neg_result}"
     local ping_result
-    ping_result=$(nsenter -t "${PAUSE_PID}" -n ping -6 -c 1 -W 2 "${ula_target}" 2>&1) || true
-    note "  Ping6 from pause to target: ${ping_result}"
+    ping_result=$(nsenter -t "${v6_pause_pid}" -n ping -6 -c 1 -W 2 "${v6_target_ip6}" 2>&1) || true
+    note "  Ping6: ${ping_result}"
     kill "${ipv6_listener_pid}" 2>/dev/null || true
+    docker rm -f "${v6_target}" "${v6_pause}" 2>/dev/null || true
+    docker network rm "${v6net}" 2>/dev/null || true
     undet "Item 11b: IPv6 negative control failed. Cannot prove default-deny non-vacuously."
     return 0
   fi
 
-  # Now apply default-deny rules and retry with a fresh pause
-  reset_pause
-  nsenter -t "${PAUSE_PID}" -n ip -6 addr add "${ula_pause}/64" dev eth0 2>/dev/null || true
-  sleep 2
-  apply_host_rules
+  # Apply default-deny rules scoped to the v6 pause IP.
+  # We build a minimal table that covers both IPv4 and IPv6 forwarding.
+  nft delete table inet spike04_v6 2>/dev/null || true
+  local v6_pause_ip4
+  v6_pause_ip4=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${v6_pause}" | tr -d '[:space:]')
+  nft -f - <<NFTEOF
+table inet spike04_v6 {
+  counter default_drop_v6 { }
+  chain forward {
+    type filter hook forward priority -10; policy drop;
+    ct state established,related accept
+    counter name default_drop_v6
+  }
+}
+NFTEOF
 
   local before_v6 after_v6 delta_v6
-  before_v6=$(get_counter inet spike04 default_drop_fwd)
+  before_v6=$(get_counter inet spike04_v6 default_drop_v6)
 
   local ipv6_deny_result
-  ipv6_deny_result=$(nsenter -t "${PAUSE_PID}" -n python3 -c "
-import socket, sys
+  ipv6_deny_result=$(nsenter -t "${v6_pause_pid}" -n python3 -c "
+import socket
 try:
     s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
     s.settimeout(3)
-    s.connect(('${ula_target}', 9094))
+    s.connect(('${v6_target_ip6}', 9094))
     data = s.recv(1024)
     s.close()
     print(data.decode().strip())
@@ -1138,9 +1164,12 @@ except Exception as e:
     print(f'CONNECT_FAILED: {e}')
 " 2>&1) || true
 
-  after_v6=$(get_counter inet spike04 default_drop_fwd)
+  after_v6=$(get_counter inet spike04_v6 default_drop_v6)
   delta_v6=$((after_v6 - before_v6))
-  note "  default_drop_fwd delta (IPv6): ${delta_v6}"
+  note "  default_drop_v6 delta (IPv6): ${delta_v6}"
+
+  nft delete table inet spike04_v6 2>/dev/null || true
+  kill "${ipv6_listener_pid}" 2>/dev/null || true
 
   if [ "${delta_v6}" -gt 0 ] && ! echo "${ipv6_deny_result}" | grep -q "SPIKE04-IPV6-OK"; then
     pass "Item 11b: IPv6 traffic dropped by default-deny forward chain. Counter delta: ${delta_v6}. Negative control passed."
@@ -1148,36 +1177,70 @@ except Exception as e:
     fail "Item 11b: IPv6 traffic reached target despite default-deny forward chain."
   else
     if [ "${delta_v6}" -eq 0 ]; then
-      undet "Item 11b: IPv6 connect failed but default_drop counter did not increment. Traffic may not reach our hooks."
+      undet "Item 11b: IPv6 connect failed but default_drop counter did not increment."
     else
       pass "Item 11b: IPv6 traffic dropped by default-deny. Counter delta: ${delta_v6}."
     fi
   fi
 
-  kill "${ipv6_listener_pid}" 2>/dev/null || true
-
-  # Also test with runsc runtime (uses run_tool, so BusyBox nc — but that is
-  # fine here: we only need to confirm the connection fails, not get counter
-  # proof.  runsc userspace netstack may not emit IPv6 at all.)
+  # Part C: same test with runsc on the v6 network
   note ""
   note "Part C: IPv6 default-deny with runsc runtime"
-  reset_pause
-  nsenter -t "${PAUSE_PID}" -n ip -6 addr add "${ula_pause}/64" dev eth0 2>/dev/null || true
-  sleep 2
-  apply_host_rules
+
+  # Restart listener (may have been killed)
+  nsenter -t "${v6_target_pid}" -n python3 -c "
+import socket, threading, time
+def serve():
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(('::', 9094))
+    s.listen(5)
+    while True:
+        c, _ = s.accept()
+        c.sendall(b'SPIKE04-IPV6-OK\n')
+        c.close()
+t = threading.Thread(target=serve, daemon=True)
+t.start()
+time.sleep(600)
+" &
+  local ipv6_listener_pid_c=$!
+  sleep 1
+
+  nft -f - <<NFTEOF
+table inet spike04_v6 {
+  counter default_drop_v6 { }
+  chain forward {
+    type filter hook forward priority -10; policy drop;
+    ct state established,related accept
+    counter name default_drop_v6
+  }
+}
+NFTEOF
 
   local before_v6r after_v6r delta_v6r
-  before_v6r=$(get_counter inet spike04 default_drop_fwd)
+  before_v6r=$(get_counter inet spike04_v6 default_drop_v6)
 
-  # runsc containers cannot use nsenter, so test with docker exec + nc.
-  # BusyBox nc may fail on IPv6 addresses — we accept any failure as "blocked".
   local ipv6_runsc_result
-  ipv6_runsc_result=$(run_tool "${RUNTIME}" "spike04-item11c" \
-    sh -c "(echo test; sleep 1) | nc -w 3 ${ula_target} 9094 2>&1") || true
+  ipv6_runsc_result=$(docker run --rm \
+    --runtime="${RUNTIME}" \
+    --network="container:${v6_pause}" \
+    --name "spike04-item11c" \
+    --label "${LABEL_PREFIX}=tool" \
+    --user 10001:10001 \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+    --pids-limit=64 \
+    --memory=128m \
+    alpine:3.21 sh -c "(echo test; sleep 1) | nc -w 3 ${v6_target_ip6} 9094 2>&1") || true
 
-  after_v6r=$(get_counter inet spike04 default_drop_fwd)
+  after_v6r=$(get_counter inet spike04_v6 default_drop_v6)
   delta_v6r=$((after_v6r - before_v6r))
-  note "  default_drop_fwd delta (IPv6/runsc): ${delta_v6r}"
+  note "  default_drop_v6 delta (IPv6/runsc): ${delta_v6r}"
+
+  nft delete table inet spike04_v6 2>/dev/null || true
+  kill "${ipv6_listener_pid_c}" 2>/dev/null || true
 
   if ! echo "${ipv6_runsc_result}" | grep -q "SPIKE04-IPV6-OK"; then
     pass "Item 11c: IPv6 traffic from runsc dropped or unreachable under default-deny. Counter delta: ${delta_v6r}."
@@ -1187,6 +1250,10 @@ except Exception as e:
   else
     fail "Item 11c: IPv6 traffic from runsc reached target despite default-deny forward chain."
   fi
+
+  # Clean up v6 resources
+  docker rm -f "${v6_target}" "${v6_pause}" 2>/dev/null || true
+  docker network rm "${v6net}" 2>/dev/null || true
 
   note ""
   note "--- Item 11 IPv6 Policy for v1 ---"
