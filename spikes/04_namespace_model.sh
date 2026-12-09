@@ -23,6 +23,7 @@ LABEL_PREFIX="orionweave.spike04"
 PAUSE_NAME="spike04-pause"
 TARGET_NAME="spike04-target"
 SELF_TEST="${SELF_TEST:-false}"
+PROXY_UID=10080
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -272,8 +273,6 @@ get_gateway_ip() {
   fi
   echo "${gw}"
 }
-
-PROXY_UID=10080
 
 ###############################################################################
 # Apply host-side nft rules with named counters
