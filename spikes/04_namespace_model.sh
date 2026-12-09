@@ -1720,7 +1720,7 @@ table inet spike04 {
     iifname "${HOST_VETH}" ip saddr != ${PAUSE_IP} counter name antispoof_cnt drop
     iifname "${HOST_VETH}" ip daddr ${TARGET_IP} tcp dport 9090 counter name veth_iif_cnt
     iifname "docker0" ip daddr ${TARGET_IP} tcp dport 9090 counter name bridge_iif_cnt
-    iifname "veth_nonexistent" ip daddr ${TARGET_IP} tcp dport 9090 counter name other_veth_cnt
+    iifname "veth0000000000" ip daddr ${TARGET_IP} tcp dport 9090 counter name other_veth_cnt
   }
 }
 EOF
