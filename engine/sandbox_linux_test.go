@@ -884,7 +884,7 @@ func TestLinuxVAPTReapNftSurvivesContainerRemoveFailure(t *testing.T) {
 	ctrName := fmt.Sprintf("ow-vapt07-%d", time.Now().UnixNano())
 
 	// Seed an nft table with a drop chain.
-	nftRules := fmt.Sprintf("create table inet %s\ntable inet %s {\n  chain fwd {\n    type filter hook forward priority -10; policy accept;\n    drop\n  }\n}\n", table, table)
+	nftRules := fmt.Sprintf("create table inet %s\ntable inet %s {\n  chain forward_drop {\n    type filter hook forward priority -10; policy accept;\n    drop\n  }\n}\n", table, table)
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(nftRules)
 	if out, err := cmd.CombinedOutput(); err != nil {
