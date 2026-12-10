@@ -111,23 +111,22 @@ jobs:
           echo "$OUT3" | grep -q "expected empty conntrack"
 
           rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
-          REAP_CT_PATTERN='deleteConntrackFor(ctx, s.PauseIP)'
-          if ! grep -q "$REAP_CT_PATTERN" /tmp/ow-selftest/engine/sandbox_linux.go; then
-            echo "ERROR: Mutation 4 pre-check failed — deleteConntrackFor call not found in Reap!"
+          if ! grep -q '^func deleteConntrackFor' /tmp/ow-selftest/engine/sandbox_linux.go; then
+            echo "ERROR: Mutation 4 pre-check failed — deleteConntrackFor function not found!"
             exit 1
           fi
-          sed -i 's/deleteConntrackFor(ctx, s.PauseIP)/nil/' /tmp/ow-selftest/engine/sandbox_linux.go
-          if grep -q "$REAP_CT_PATTERN" /tmp/ow-selftest/engine/sandbox_linux.go; then
-            echo "ERROR: Mutation 4 sed did not change the file!"
+          sed -i '/^func deleteConntrackFor/a\\treturn nil' /tmp/ow-selftest/engine/sandbox_linux.go
+          if ! sed -n '/^func deleteConntrackFor/,+1p' /tmp/ow-selftest/engine/sandbox_linux.go | grep -q 'return nil'; then
+            echo "ERROR: Mutation 4 sed did not neuter the function!"
             exit 1
           fi
           if OUT4=$(cd /tmp/ow-selftest && sudo "$(which go)" test -v -count=1 ./engine -run '^TestLinuxDeleteConntrackForSeededEntry$' 2>&1); then
-            echo "ERROR: Mutation 4 (deleteConntrackFor removed) did not fail!"
+            echo "ERROR: Mutation 4 (deleteConntrackFor neutered) did not fail!"
             echo "$OUT4"
             rm -rf /tmp/ow-selftest
             exit 1
           fi
-          if ! echo "$OUT4" | grep -q '--- FAIL.*TestLinuxDeleteConntrackForSeededEntry'; then
+          if ! echo "$OUT4" | grep -qE 'FAIL.*TestLinuxDeleteConntrackForSeededEntry'; then
             echo "ERROR: Mutation 4 — test did not run (possible build error)!"
             echo "$OUT4"
             rm -rf /tmp/ow-selftest
