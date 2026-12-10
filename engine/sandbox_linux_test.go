@@ -527,6 +527,9 @@ func TestLinuxSandboxSIGKILLCrashRecovery(t *testing.T) {
 	).CombinedOutput(); err != nil {
 		t.Fatalf("seed external ESTABLISHED conntrack entry: %v (%s)", err, string(out))
 	}
+	if ct, _ := conntrackStdout("-L", "-s", defaultPauseIP); !strings.Contains(ct, "198.51.100.10") {
+		t.Fatalf("expected seeded 198.51.100.10 conntrack entry, got %q", ct)
+	}
 
 	// Clean any stray ow-target-* left by child (target had no orionweave.job label).
 	t.Cleanup(func() {
