@@ -40,6 +40,10 @@ type Sandbox interface {
 	// Teardown runs steps 2-4: kill containers, stop proxy, delete netns and pause container.
 	Teardown(ctx context.Context, jobID string) error
 
+	// ReleaseLock releases the per-job flock without tearing down nft tables
+	// or containers. Used by the taint path so Reap can acquire the lock.
+	ReleaseLock(jobID string) error
+
 	// VerifyClean checks for leaked netns, processes, mounts, containers.
 	// Returns an error describing any leaked resources.
 	VerifyClean(ctx context.Context, jobID string) error

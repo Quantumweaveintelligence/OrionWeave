@@ -44,13 +44,14 @@ type JobController struct {
 
 	exitFunc func(int)
 
-	mu         sync.Mutex
-	state      JobState
-	activeID   string
-	abortFn    context.CancelFunc
-	aborted    *sync.Once
-	reapErr    error
-	recovering bool
+	mu           sync.Mutex
+	state        JobState
+	activeID     string
+	abortFn      context.CancelFunc
+	aborted      *sync.Once
+	reapErr      error
+	recovering   bool
+	recoveryOnce sync.Once
 
 	// leakedJobs tracks jobs where VerifyClean failed.
 	// Controller refuses new jobs until the reaper clears them.
@@ -71,8 +72,8 @@ func NewJobController(sandbox Sandbox, runner ContainerRunner, loader *ManifestL
 	}
 }
 
-// Reap sweeps orphaned resources from a previous crash.
-// Must be called before the first RunJob.
+// Reap sweeps orphaned resources from a previous crash (single attempt).
+// Prefer ReapWithRetry for startup and recovery paths.
 func (c *JobController) Reap(ctx context.Context) ([]string, error) {
 	swept, err := c.sandbox.Reap(ctx, false)
 	c.mu.Lock()
@@ -104,6 +105,7 @@ func (c *JobController) ReapWithRetry(ctx context.Context) ([]string, error) {
 		if err == nil {
 			c.mu.Lock()
 			c.recovering = false
+			c.recoveryOnce = sync.Once{}
 			c.mu.Unlock()
 			return swept, nil
 		}
@@ -123,6 +125,10 @@ func (c *JobController) ReapWithRetry(ctx context.Context) ([]string, error) {
 			}
 		}
 	}
+
+	c.mu.Lock()
+	c.recovering = false
+	c.mu.Unlock()
 
 	c.exitFunc(1)
 	return nil, fmt.Errorf("reap failed after 3 attempts, exiting: %w", lastErr)
@@ -226,19 +232,35 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	}
 
 	// Ensure teardown + verify on any exit after netns creation.
-	// If container Remove failed, skip Teardown (which would delete the nft drop rules)
-	// and mark the job as leaked so the next Reap handles it.
+	// If container Remove failed: swap to drop-only abort ruleset (fail-closed),
+	// release flock so Reap can acquire it, kick off ReapWithRetry, and exit
+	// immediately if Abort itself fails.
 	removeFailed := false
 	defer func() {
 		c.setState(JobStateTeardown)
 		if removeFailed {
+			abortCtx, abortCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			abortErr := c.sandbox.Abort(abortCtx, job.JobID)
+			abortCancel()
+
 			c.mu.Lock()
 			c.leakedJobs = append(c.leakedJobs, VerifyCleanFailure{
 				JobID:    job.JobID,
 				LeakedAt: c.nowFn(),
-				Detail:   "container remove failed; nft drop rules preserved",
+				Detail:   "container remove failed; abort ruleset applied",
 			})
 			c.mu.Unlock()
+
+			if abortErr != nil {
+				c.exitFunc(1)
+				return
+			}
+
+			_ = c.sandbox.ReleaseLock(job.JobID)
+
+			c.recoveryOnce.Do(func() {
+				go c.ReapWithRetry(context.Background())
+			})
 			return
 		}
 		_ = c.sandbox.Teardown(context.Background(), job.JobID)

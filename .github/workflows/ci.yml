@@ -73,7 +73,7 @@ jobs:
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary'
+          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent'
 
       - name: Ruleset fail-closed self-test (must fail)
         timeout-minutes: 2
@@ -110,8 +110,31 @@ jobs:
           fi
           echo "$OUT3" | grep -q "expected empty conntrack"
 
+          rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
+          REAP_CT_PATTERN='deleteConntrackFor(ctx, s.PauseIP)'
+          if ! grep -q "$REAP_CT_PATTERN" /tmp/ow-selftest/engine/sandbox_linux.go; then
+            echo "ERROR: Mutation 4 pre-check failed — deleteConntrackFor call not found in Reap!"
+            exit 1
+          fi
+          sed -i 's/deleteConntrackFor(ctx, s.PauseIP)/nil/' /tmp/ow-selftest/engine/sandbox_linux.go
+          if grep -q "$REAP_CT_PATTERN" /tmp/ow-selftest/engine/sandbox_linux.go; then
+            echo "ERROR: Mutation 4 sed did not change the file!"
+            exit 1
+          fi
+          if OUT4=$(cd /tmp/ow-selftest && sudo "$(which go)" test -v -count=1 ./engine -run '^TestLinuxDeleteConntrackForSeededEntry$' 2>&1); then
+            echo "ERROR: Mutation 4 (deleteConntrackFor removed) did not fail!"
+            echo "$OUT4"
+            rm -rf /tmp/ow-selftest
+            exit 1
+          fi
+          if ! echo "$OUT4" | grep -q '--- FAIL.*TestLinuxDeleteConntrackForSeededEntry'; then
+            echo "ERROR: Mutation 4 — test did not run (possible build error)!"
+            echo "$OUT4"
+            rm -rf /tmp/ow-selftest
+            exit 1
+          fi
           rm -rf /tmp/ow-selftest
-          echo "OK: All 3 fail-closed self-tests failed with expected invariants."
+          echo "OK: All 4 fail-closed self-tests failed with expected invariants."
 
       - name: Independent cleanup check (always)
         if: always()

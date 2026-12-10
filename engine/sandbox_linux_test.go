@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -901,16 +902,17 @@ func TestLinuxVAPTReapNftSurvivesContainerRemoveFailure(t *testing.T) {
 	ctrID := strings.TrimSpace(string(out))
 	defer func() { _ = exec.Command("docker", "rm", "-f", ctrID).Run() }()
 
-	// Create a PATH shim: a docker wrapper that fails on "rm" subcommand.
+	// Create a PATH shim: a docker wrapper that fails when first arg is "rm".
+	// Reap calls "docker rm -f <cid>", so $1 == "rm". Other docker subcommands
+	// (ps, network) pass through to the real binary.
 	shimDir := t.TempDir()
 	realDocker, _ := exec.LookPath("docker")
-	shimScript := fmt.Sprintf("#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"rm\" ]; then\n    echo \"shim: docker rm blocked\" >&2\n    exit 1\n  fi\ndone\nexec %q \"$@\"\n", realDocker)
+	shimScript := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"rm\" ]; then\n  echo \"shim: docker rm blocked\" >&2\n  exit 1\nfi\nexec %q \"$@\"\n", realDocker)
 	shimPath := filepath.Join(shimDir, "docker")
 	if err := os.WriteFile(shimPath, []byte(shimScript), 0o755); err != nil {
 		t.Fatalf("write docker shim: %v", err)
 	}
 
-	// Build PATH with shim first, then original PATH minus the real docker dir.
 	origPath := os.Getenv("PATH")
 	t.Setenv("PATH", shimDir+":"+origPath)
 
@@ -920,6 +922,9 @@ func TestLinuxVAPTReapNftSurvivesContainerRemoveFailure(t *testing.T) {
 	_, reapErr := sb.Reap(context.Background(), false)
 	if reapErr == nil {
 		t.Fatal("expected Reap to return error when docker rm fails")
+	}
+	if !strings.Contains(reapErr.Error(), "container") {
+		t.Fatalf("expected error to mention container removal, got: %v", reapErr)
 	}
 
 	// Restore PATH for verification commands.
@@ -934,6 +939,25 @@ func TestLinuxVAPTReapNftSurvivesContainerRemoveFailure(t *testing.T) {
 	psOut, err := exec.Command("docker", "ps", "-aq", "--filter", "id="+ctrID).Output()
 	if err != nil || strings.TrimSpace(string(psOut)) == "" {
 		t.Fatalf("container %s was removed despite docker rm failure", ctrID)
+	}
+
+	// Positive control: restore PATH, run Reap again, assert it cleans everything.
+	sb2 := NewLinuxSandbox()
+	sb2.LockPath = filepath.Join(t.TempDir(), "vapt07-clean.lock")
+	_, cleanErr := sb2.Reap(context.Background(), false)
+	if cleanErr != nil {
+		t.Fatalf("positive control Reap with real PATH failed: %v", cleanErr)
+	}
+
+	// nft table must be gone.
+	if _, err := exec.Command("nft", "list", "table", "inet", table).CombinedOutput(); err == nil {
+		t.Fatalf("positive control: nft table %s should have been deleted by Reap", table)
+	}
+
+	// Container must be gone.
+	psOut2, _ := exec.Command("docker", "ps", "-aq", "--filter", "id="+ctrID).Output()
+	if strings.TrimSpace(string(psOut2)) != "" {
+		t.Fatalf("positive control: container %s should have been removed by Reap", ctrID)
 	}
 }
 
@@ -979,5 +1003,113 @@ func TestConntrackDeleteErrFilter(t *testing.T) {
 				t.Fatalf("expected nil error, got: %v", err)
 			}
 		})
+	}
+}
+
+// TestLinuxDeleteConntrackForSeededEntry seeds a conntrack entry with conntrack -I,
+// verifies it exists, calls deleteConntrackFor, and asserts it was deleted.
+func TestLinuxDeleteConntrackForSeededEntry(t *testing.T) {
+	requireRootUnshare(t)
+	if _, err := exec.LookPath("conntrack"); err != nil {
+		t.Skip("conntrack not found")
+	}
+
+	ip := netip.MustParseAddr("172.31.0.3")
+
+	// Seed a conntrack entry: TCP ESTABLISHED from PauseIP to an external address.
+	seedOut, seedErr := exec.Command("conntrack", "-I",
+		"-s", ip.String(), "-d", "1.2.3.4",
+		"-p", "tcp", "--sport", "12345", "--dport", "80",
+		"--state", "ESTABLISHED", "--timeout", "999").CombinedOutput()
+	if seedErr != nil {
+		t.Fatalf("conntrack -I failed (seed): %v (%s)", seedErr, seedOut)
+	}
+
+	// Verify the seeded entry exists before calling the function.
+	listOut, err := exec.Command("conntrack", "-L", "-s", ip.String()).CombinedOutput()
+	if err != nil || !strings.Contains(string(listOut), "1.2.3.4") {
+		t.Fatalf("seeded entry not visible in conntrack -L: err=%v out=%s", err, listOut)
+	}
+
+	// Call the extracted function.
+	if err := deleteConntrackFor(context.Background(), ip); err != nil {
+		t.Fatalf("deleteConntrackFor returned error: %v", err)
+	}
+
+	// Assert the entry is gone.
+	listOut2, _ := exec.Command("conntrack", "-L", "-s", ip.String()).CombinedOutput()
+	if strings.Contains(string(listOut2), "1.2.3.4") {
+		t.Fatalf("expected conntrack entry deleted, but still present: %s", listOut2)
+	}
+}
+
+// TestLinuxAbortIdempotent proves calling Abort twice on the same job returns nil
+// both times and leaves the drop-only ruleset in place. The window-timer race
+// in the controller depends on this property.
+func TestLinuxAbortIdempotent(t *testing.T) {
+	requireRootUnshare(t)
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not found")
+	}
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "abort-idem.lock")
+
+	pauseID, err := sb.CreateNetns(context.Background(), "abort-idem")
+	if err != nil {
+		t.Fatalf("CreateNetns: %v", err)
+	}
+	defer func() {
+		_ = sb.Teardown(context.Background(), "abort-idem")
+	}()
+	_ = pauseID
+
+	scope := contracts.ScopeRecord{
+		Version:      "1.0.0",
+		EngagementID: "eng-1",
+		InScope: contracts.InScope{
+			Hosts:          []string{"example.com"},
+			Ports:          []int{80, 443},
+			IPVersions:     []int{4},
+			WildcardPolicy: "queue_for_admin",
+		},
+		OutOfScope: contracts.OutOfScope{},
+		TiersAllowed: []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS: 10, MaxQueueDepth: 100, MaxWaitMS: 5000,
+			Window: contracts.ScopeWindow{TZ: "UTC", Start: "2026-12-09T00:00:00Z", End: "2026-12-09T23:59:59Z"},
+		},
+	}
+	if err := sb.SetupNftables(context.Background(), "abort-idem", scope, nil); err != nil {
+		t.Fatalf("SetupNftables: %v", err)
+	}
+
+	// First Abort: swap to drop-only.
+	if err := sb.Abort(context.Background(), "abort-idem"); err != nil {
+		t.Fatalf("first Abort: %v", err)
+	}
+
+	// Second Abort: must succeed (idempotent).
+	if err := sb.Abort(context.Background(), "abort-idem"); err != nil {
+		t.Fatalf("second Abort: %v", err)
+	}
+
+	// Verify drop-only ruleset is still in place.
+	_, table, _, _ := JobNetworkIDs("abort-idem")
+	out, err := exec.Command("nft", "list", "table", "inet", table).CombinedOutput()
+	if err != nil {
+		t.Fatalf("nft table missing after double Abort: %v (%s)", err, out)
+	}
+	rules := string(out)
+	if !strings.Contains(rules, "drop") {
+		t.Fatalf("expected drop rules after double Abort, got:\n%s", rules)
+	}
+	// Abort ruleset must not contain tool-specific accept/redirect rules.
+	// Chain "policy accept" is expected nft syntax; only explicit "accept" rules indicate a leak.
+	for _, line := range strings.Split(rules, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.Contains(trimmed, "accept") && !strings.Contains(trimmed, "policy accept") {
+			t.Fatalf("unexpected accept rule after double Abort: %s", trimmed)
+		}
 	}
 }

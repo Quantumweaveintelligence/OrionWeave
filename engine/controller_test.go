@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -27,8 +28,10 @@ type mockSandbox struct {
 	verifyCalled    atomic.Int32
 	abortOrder      []string
 	createCalled    bool
-	reapErrors      []error
-	reapCallCount   int
+	reapErrors          []error
+	reapCallCount       int
+	reapConcurrent      int32
+	reapMaxConcurrent   int32
 }
 
 func (m *mockSandbox) CreateNetns(_ context.Context, _ string) (string, error) {
@@ -45,6 +48,12 @@ func (m *mockSandbox) AddToolRules(_ context.Context, _ string, _ contracts.Tool
 }
 func (m *mockSandbox) RemoveToolRules(_ context.Context, _ string, _ string) error {
 	return m.removeToolErr
+}
+func (m *mockSandbox) ReleaseLock(_ string) error {
+	m.mu.Lock()
+	m.abortOrder = append(m.abortOrder, "releaseLock")
+	m.mu.Unlock()
+	return nil
 }
 func (m *mockSandbox) Abort(_ context.Context, _ string) error {
 	m.abortCalled.Add(1)
@@ -68,6 +77,15 @@ func (m *mockSandbox) VerifyClean(_ context.Context, _ string) error {
 	return m.verifyErr
 }
 func (m *mockSandbox) Reap(_ context.Context, _ bool) ([]string, error) {
+	cur := atomic.AddInt32(&m.reapConcurrent, 1)
+	defer atomic.AddInt32(&m.reapConcurrent, -1)
+	for {
+		old := atomic.LoadInt32(&m.reapMaxConcurrent)
+		if cur <= old || atomic.CompareAndSwapInt32(&m.reapMaxConcurrent, old, cur) {
+			break
+		}
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.reapCallCount < len(m.reapErrors) {
@@ -608,6 +626,63 @@ func TestReapWithRetryReturnsRecoveringDuringRetry(t *testing.T) {
 	if exitCode.Load() != 1 {
 		t.Fatalf("expected exitFunc(1), got %d", exitCode.Load())
 	}
+
+	// Post-exhaustion: recovering must be false, reapErr must be set permanently.
+	c.mu.Lock()
+	isRecovering := c.recovering
+	reapErr := c.reapErr
+	c.mu.Unlock()
+	if isRecovering {
+		t.Fatal("recovering must be false after exhaustion")
+	}
+	if reapErr == nil {
+		t.Fatal("reapErr must be set permanently after exhaustion")
+	}
+
+	// RunJob must be refused with permanent error, not ErrEngineRecovering.
+	_, jobErr2 := c.RunJob(context.Background(), testJob(), testScope(false))
+	if jobErr2 == nil {
+		t.Fatal("RunJob must be refused after exhaustion")
+	}
+	if errors.Is(jobErr2, ErrEngineRecovering) {
+		t.Fatal("post-exhaustion RunJob should return permanent reapErr, not ErrEngineRecovering")
+	}
+}
+
+func TestReapWithRetryConcurrentCallsNeverOverlap(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{
+		reapErrors: []error{
+			fmt.Errorf("fail1"), fmt.Errorf("fail2"), fmt.Errorf("fail3"),
+			fmt.Errorf("fail4"), fmt.Errorf("fail5"), fmt.Errorf("fail6"),
+		},
+	}
+	rn := &mockRunner{}
+	var exitCalls atomic.Int32
+	c := testController(sb, rn, nil)
+	c.exitFunc = func(_ int) { exitCalls.Add(1) }
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.ReapWithRetry(context.Background())
+		}()
+	}
+	wg.Wait()
+
+	maxConc := atomic.LoadInt32(&sb.reapMaxConcurrent)
+	if maxConc > 1 {
+		t.Fatalf("expected no concurrent Reap calls, got max %d concurrent", maxConc)
+	}
+
+	c.mu.Lock()
+	isRecovering := c.recovering
+	c.mu.Unlock()
+	if isRecovering {
+		t.Fatal("recovering must be false after all ReapWithRetry calls complete")
+	}
 }
 
 func TestRunJobTimeoutRemoveGetsLiveContext(t *testing.T) {
@@ -672,22 +747,83 @@ func TestRunJobRemoveFailureTaintsJob(t *testing.T) {
 
 	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
 
-	// Teardown should have been skipped (removeFailed) and job marked leaked.
+	// Wait briefly for the recovery goroutine to run Reap (mock Reap succeeds).
+	time.Sleep(200 * time.Millisecond)
+
+	// Abort must have been called; Teardown must not.
+	if sb.abortCalled.Load() < 1 {
+		t.Fatal("expected Abort to be called on taint path")
+	}
+	if sb.teardownCalled.Load() != 0 {
+		t.Fatalf("Teardown should not have been called when Remove failed, got %d calls", sb.teardownCalled.Load())
+	}
+
+	// Abort order: abort must precede releaseLock.
+	sb.mu.Lock()
+	order := append([]string{}, sb.abortOrder...)
+	sb.mu.Unlock()
+	abortIdx, lockIdx := -1, -1
+	for i, s := range order {
+		if s == "abort" && abortIdx == -1 {
+			abortIdx = i
+		}
+		if s == "releaseLock" && lockIdx == -1 {
+			lockIdx = i
+		}
+	}
+	if abortIdx == -1 || lockIdx == -1 || abortIdx > lockIdx {
+		t.Fatalf("expected abort before releaseLock, got order: %v", order)
+	}
+
+	// Recovery goroutine should have cleared leakedJobs via successful Reap.
 	c.mu.Lock()
 	leaked := len(c.leakedJobs)
-	teardownCount := sb.teardownCalled.Load()
 	c.mu.Unlock()
-
-	if leaked == 0 {
-		t.Fatal("expected job to be tainted (leakedJobs), got 0")
-	}
-	if teardownCount != 0 {
-		t.Fatalf("Teardown should not have been called when Remove failed, got %d calls", teardownCount)
+	if leaked != 0 {
+		t.Fatalf("expected leakedJobs cleared by recovery Reap, got %d", leaked)
 	}
 
-	// Next RunJob should be refused (leaked resources).
+	// RunJob should work again after recovery.
+	rn.mu.Lock()
+	rn.removeErr = nil
+	rn.mu.Unlock()
 	_, err := c.RunJob(context.Background(), testJob(), testScope(false))
-	if err == nil {
-		t.Fatal("expected RunJob to be refused after tainted job")
+	if err != nil {
+		t.Fatalf("RunJob should work after recovery, got: %v", err)
+	}
+}
+
+func TestRunJobRemoveFailureAbortFailsExitsImmediately(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{
+		abortErr: fmt.Errorf("nft hung"),
+	}
+	rn := &mockRunner{
+		removeErr:   fmt.Errorf("docker daemon hung"),
+		captureData: []byte("{}"),
+	}
+	var exitCode atomic.Int32
+	exitCode.Store(-1)
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+	c.exitFunc = func(code int) { exitCode.Store(int32(code)) }
+
+	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
+
+	if exitCode.Load() != 1 {
+		t.Fatalf("expected exitFunc(1) on Abort failure, got %d", exitCode.Load())
+	}
+	if sb.abortCalled.Load() < 1 {
+		t.Fatal("expected Abort to be called before exit")
+	}
+	if sb.teardownCalled.Load() != 0 {
+		t.Fatal("Teardown must not be called on taint path")
+	}
+
+	c.mu.Lock()
+	leaked := len(c.leakedJobs)
+	c.mu.Unlock()
+	if leaked == 0 {
+		t.Fatal("expected job tainted even when Abort fails")
 	}
 }

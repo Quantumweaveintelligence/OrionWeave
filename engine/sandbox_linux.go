@@ -372,6 +372,21 @@ func (s *LinuxSandbox) Abort(ctx context.Context, jobID string) error {
 	return nil
 }
 
+// ReleaseLock releases the per-job flock without tearing down containers or nft tables.
+// The job entry stays in the map so Abort and VerifyClean still work.
+func (s *LinuxSandbox) ReleaseLock(jobID string) error {
+	s.mu.Lock()
+	st, ok := s.jobs[jobID]
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	if st.lock != nil {
+		return st.lock.Release()
+	}
+	return nil
+}
+
 // Teardown kills job containers, stops the DNS stub, removes nft table, deletes conntrack,
 // removes the per-job Docker network, and releases the flock gate.
 func (s *LinuxSandbox) Teardown(ctx context.Context, jobID string) error {
@@ -563,17 +578,25 @@ func (s *LinuxSandbox) Reap(ctx context.Context, dryRun bool) ([]string, error) 
 	}
 
 	if !dryRun && s.PauseIP.IsValid() {
-		for _, flag := range []string{"-s", "-d"} {
-			var stderr bytes.Buffer
-			cmd := exec.CommandContext(ctx, "conntrack", "-D", flag, s.PauseIP.String())
-			cmd.Stderr = &stderr
-			if err := conntrackDeleteErr(cmd.Run(), stderr.String()); err != nil {
-				errs = append(errs, fmt.Errorf("reap conntrack -D %s %s: %w", flag, s.PauseIP, err))
-			}
+		if err := deleteConntrackFor(ctx, s.PauseIP); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
 	return swept, errors.Join(errs...)
+}
+
+func deleteConntrackFor(ctx context.Context, ip netip.Addr) error {
+	var errs []error
+	for _, flag := range []string{"-s", "-d"} {
+		var stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, "conntrack", "-D", flag, ip.String())
+		cmd.Stderr = &stderr
+		if err := conntrackDeleteErr(cmd.Run(), stderr.String()); err != nil {
+			errs = append(errs, fmt.Errorf("conntrack -D %s %s: %w", flag, ip, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func applyNft(ctx context.Context, rules string) error {
