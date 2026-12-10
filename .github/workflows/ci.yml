@@ -8,7 +8,7 @@ on:
 jobs:
   unit-and-security:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -21,6 +21,7 @@ jobs:
       - name: Go tests, vet, and OPA latency benchmark
         run: |
           go test -v -race ./...
+          go test -race -count=20 ./engine -run 'Reap|Start|Taint|VerifyClean'
           go test -bench=BenchmarkOPAEvaluationMeanLatency -benchmem ./proxy
           go vet ./...
 
@@ -145,6 +146,8 @@ jobs:
             rm -rf /tmp/ow-selftest
             exit 1
           fi
+          echo "$OUT5"
+          echo "$OUT5" | grep -q -- "--- FAIL: TestLinuxControllerTaintRecoveryWithRealFlock"
           echo "$OUT5" | grep -q "ReleaseLock missing"
           rm -rf /tmp/ow-selftest
           echo "OK: All 5 fail-closed self-tests failed with expected invariants."
