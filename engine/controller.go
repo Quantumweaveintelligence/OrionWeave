@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
@@ -50,9 +51,9 @@ type JobController struct {
 	abortFn      context.CancelFunc
 	aborted      *sync.Once
 	reapErr      error
-	recovering   bool
-	recoveryOnce sync.Once
-	reapMu       sync.Mutex
+	recovering      bool
+	recoveryLaunched atomic.Bool
+	reapMu          sync.Mutex
 
 	// leakedJobs tracks jobs where VerifyClean failed.
 	// Controller refuses new jobs until the reaper clears them.
@@ -109,8 +110,8 @@ func (c *JobController) ReapWithRetry(ctx context.Context) ([]string, error) {
 		if err == nil {
 			c.mu.Lock()
 			c.recovering = false
-			c.recoveryOnce = sync.Once{}
 			c.mu.Unlock()
+			c.recoveryLaunched.Store(false)
 			return swept, nil
 		}
 		lastErr = err
@@ -262,9 +263,9 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 
 			_ = c.sandbox.ReleaseLock(job.JobID)
 
-			c.recoveryOnce.Do(func() {
+			if c.recoveryLaunched.CompareAndSwap(false, true) {
 				go c.ReapWithRetry(context.Background())
-			})
+			}
 			return
 		}
 		_ = c.sandbox.Teardown(context.Background(), job.JobID)
