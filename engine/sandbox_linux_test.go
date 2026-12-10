@@ -338,21 +338,37 @@ func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 		t.Fatalf("AddToolRules: %v", err)
 	}
 
+	// Start one runsc tool container attached to the fresh pause container (1:1 per tool run).
+	toolName := fmt.Sprintf("ow-tool-%d", time.Now().UnixNano())
+	if out, err := exec.Command("docker", "run", "-d", "--rm", "--name", toolName,
+		"--runtime=runsc", "--network=container:"+pauseID,
+		"--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--user", "10001:10001",
+		"python:3.12-alpine", "sleep", "300",
+	).CombinedOutput(); err != nil {
+		t.Fatalf("start runsc tool container: %v (%s)", err, string(out))
+	}
+	stopTool := func() { _ = exec.Command("docker", "rm", "-f", toolName).Run() }
+	t.Cleanup(stopTool)
+	execTool := func(pyCode string) (string, error) {
+		out, err := exec.Command("docker", "exec", toolName, "python3", "-c", pyCode).CombinedOutput()
+		return string(out), err
+	}
+
 	// (a) Non-allowed port 9091 blocked + default_drop_fwd increments.
 	dropBefore := readNftCounter(t, table, "default_drop_fwd")
-	outA, errA := runInSandboxPause(pauseID, fmt.Sprintf(
+	outA, errA := execTool(fmt.Sprintf(
 		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9091))`, targetIP))
 	if errA == nil {
 		t.Fatalf("expected non-allowed port 9091 to fail, got success: %s", outA)
 	}
 	if got := readNftCounter(t, table, "default_drop_fwd"); got <= dropBefore {
 		tblOut, _ := exec.Command("nft", "list", "table", "inet", table).CombinedOutput()
-		t.Fatalf("expected default_drop_fwd > %d, got %d\nrunInSandboxPause err=%v out=%q\nnft:\n%s", dropBefore, got, errA, outA, string(tblOut))
+		t.Fatalf("expected default_drop_fwd > %d, got %d\nexecTool err=%v out=%q\nnft:\n%s", dropBefore, got, errA, outA, string(tblOut))
 	}
 
 	// (b) Allowed port 9090 redirects through proxy + redirect_cnt increments.
 	redirBefore := readNftCounter(t, table, "redirect_cnt")
-	out, err := runInSandboxPause(pauseID, fmt.Sprintf(
+	out, err := execTool(fmt.Sprintf(
 		`import socket; s=socket.socket(); s.settimeout(2.0); s.connect((%q, 9090)); print(s.recv(64).decode().strip())`, targetIP))
 	if err != nil || !strings.Contains(out, "PROXY_OK") {
 		tblOut, _ := exec.Command("nft", "list", "table", "inet", table).CombinedOutput()
@@ -370,7 +386,7 @@ func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 		t.Fatalf("flush prerouting: %v (%s)", err, string(flushOut))
 	}
 	dropBefore = readNftCounter(t, table, "default_drop_fwd")
-	if out, err := runInSandboxPause(pauseID, fmt.Sprintf(
+	if out, err := execTool(fmt.Sprintf(
 		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9090)); print(s.recv(64).decode())`, targetIP)); err == nil {
 		t.Fatalf("expected fail-closed after dnat removal, got direct connection: %s", out)
 	}
@@ -380,16 +396,17 @@ func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 
 	// (d) UDP and IPv6 are dropped.
 	udpBefore := readNftCounter(t, table, "udp_drop")
-	_, _ = runInSandboxPause(pauseID, fmt.Sprintf(
+	_, _ = execTool(fmt.Sprintf(
 		`import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b"hi", (%q, 9090))`, targetIP))
 	if got := readNftCounter(t, table, "udp_drop"); got <= udpBefore {
 		t.Fatalf("expected udp_drop > %d, got %d", udpBefore, got)
 	}
-	if out, err := runInSandboxPause(pauseID,
+	if out, err := execTool(
 		`import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_STREAM); s.settimeout(1.0); s.connect(("2001:db8::1", 80))`); err == nil {
 		t.Fatalf("expected IPv6 connect to fail, got success: %s", out)
 	}
 
+	stopTool()
 	stopTarget()
 	if err := sb.Teardown(ctx, jobID); err != nil {
 		t.Fatalf("Teardown: %v", err)
