@@ -98,8 +98,13 @@ jobs:
 
           rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
           sed -i 's/for _, flag := range \[\]string{"-s", "-d"}/for _, flag := range []string{}/' /tmp/ow-selftest/engine/sandbox_linux.go
-          if OUT3=$(cd /tmp/ow-selftest && sudo "$(which go)" test -count=1 ./engine -run TestLinuxSandboxSIGKILLCrashRecovery 2>&1); then
+          if grep -q '"-s", "-d"' /tmp/ow-selftest/engine/sandbox_linux.go; then
+            echo "ERROR: Mutation 3 sed did not match!"
+            exit 1
+          fi
+          if OUT3=$(cd /tmp/ow-selftest && sudo "$(which go)" test -v -count=1 ./engine -run '^TestLinuxSandboxSIGKILLCrashRecovery$' 2>&1); then
             echo "ERROR: Mutation 3 (Reap conntrack -D removed) did not fail!"
+            echo "$OUT3"
             rm -rf /tmp/ow-selftest
             exit 1
           fi
