@@ -1,0 +1,26 @@
+add table inet ow_job_3b1cd8fd
+delete table inet ow_job_3b1cd8fd
+table inet ow_job_3b1cd8fd {
+  counter default_drop_fwd { }
+  counter default_drop_input { }
+  counter default_drop_output { }
+
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "ow-br-3b1cd8fd" counter name default_drop_fwd drop
+  }
+
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "ow-br-3b1cd8fd" counter name default_drop_input drop
+  }
+
+  chain output {
+    type filter hook output priority -10; policy accept;
+    meta skuid 10080 counter name default_drop_output drop
+  }
+
+  chain prerouting {
+    type nat hook prerouting priority dstnat - 10; policy accept;
+  }
+}

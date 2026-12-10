@@ -1,0 +1,495 @@
+//go:build linux
+
+package engine
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	contracts "github.com/quantumweave/orionweave/contracts/go"
+	"github.com/quantumweave/orionweave/proxy"
+)
+
+const (
+	defaultLockPath   = "/run/orionweave/job.lock"
+	defaultJobSubnet  = "172.31.0.0/24"
+	defaultGatewayIP  = "172.31.0.1"
+	defaultPauseIP    = "172.31.0.3"
+	defaultPauseImage = "alpine:3.21"
+	defaultDNSStubPort = 5353
+	minProxyUID       = 10100
+	maxProxyUID       = 10999
+)
+
+type jobState struct {
+	jobID     string
+	netName   string
+	pauseID   string
+	pausePID  int
+	spec      NftRuleSpec
+	dnsStub   *proxy.PinnedDNSStub
+	lock      *JobLock
+}
+
+// LinuxSandbox implements Sandbox using dedicated per-job Docker bridges,
+// host-netns inet nftables, pinned pause containers, and flock single-job locking.
+type LinuxSandbox struct {
+	LockPath      string
+	JobSubnet     string
+	GatewayIP     netip.Addr
+	PauseIP       netip.Addr
+	PauseImage    string
+	RequireGVisor bool
+
+	mu   sync.Mutex
+	jobs map[string]*jobState
+}
+
+// NewLinuxSandbox constructs a LinuxSandbox with safe defaults.
+func NewLinuxSandbox() *LinuxSandbox {
+	return &LinuxSandbox{
+		LockPath:      defaultLockPath,
+		JobSubnet:     defaultJobSubnet,
+		GatewayIP:     netip.MustParseAddr(defaultGatewayIP),
+		PauseIP:       netip.MustParseAddr(defaultPauseIP),
+		PauseImage:    defaultPauseImage,
+		RequireGVisor: true,
+		jobs:          make(map[string]*jobState),
+	}
+}
+
+func (s *LinuxSandbox) preflightDeps() PreflightDeps {
+	return PreflightDeps{
+		KernelRelease: func() (string, error) {
+			out, err := exec.Command("uname", "-r").Output()
+			return strings.TrimSpace(string(out)), err
+		},
+		RunscVersion: func() (string, error) {
+			out, err := exec.Command("runsc", "--version").Output()
+			return strings.TrimSpace(string(out)), err
+		},
+		ReadSysctl: func(key string) (string, error) {
+			p := filepath.Join("/proc/sys", strings.ReplaceAll(key, ".", "/"))
+			b, err := os.ReadFile(p)
+			return strings.TrimSpace(string(b)), err
+		},
+		WriteSysctl: func(key, val string) error {
+			p := filepath.Join("/proc/sys", strings.ReplaceAll(key, ".", "/"))
+			return os.WriteFile(p, []byte(val+"\n"), 0o644)
+		},
+		Modprobe: func(mod string) error {
+			return exec.Command("modprobe", mod).Run()
+		},
+		HasStaleFlows: func(_ string) (bool, error) {
+			out, _ := exec.Command("conntrack", "-L", "-s", s.PauseIP.String()).Output()
+			if strings.TrimSpace(string(out)) != "" {
+				return true, nil
+			}
+			out2, _ := exec.Command("conntrack", "-L", "-d", s.PauseIP.String()).Output()
+			return strings.TrimSpace(string(out2)) != "", nil
+		},
+		ExpectedRunsc: ExpectedRunscVersion,
+		JobSubnet:     s.JobSubnet,
+		RequireGVisor: s.RequireGVisor,
+	}
+}
+
+func allocateProxyUID(jobMark uint32) uint32 {
+	span := uint32(maxProxyUID - minProxyUID + 1)
+	uid := uint32(minProxyUID) + (jobMark % span)
+	// Avoid collision with /etc/passwd UIDs if present.
+	if b, err := os.ReadFile("/etc/passwd"); err == nil {
+		used := make(map[uint32]bool)
+		for _, line := range strings.Split(string(b), "\n") {
+			fields := strings.Split(line, ":")
+			if len(fields) >= 3 {
+				if v, err := strconv.ParseUint(fields[2], 10, 32); err == nil {
+					used[uint32(v)] = true
+				}
+			}
+		}
+		for i := uint32(0); i < span; i++ {
+			cand := uint32(minProxyUID) + ((uid - uint32(minProxyUID) + i) % span)
+			if !used[cand] {
+				return cand
+			}
+		}
+	}
+	return uid
+}
+
+// CreateNetns runs preflight, acquires the single-job flock, creates the dedicated
+// per-job Docker bridge, disables IPv6 on the bridge, and starts the pinned pause container.
+func (s *LinuxSandbox) CreateNetns(ctx context.Context, jobID string) (string, error) {
+	if err := Preflight(s.preflightDeps()); err != nil {
+		return "", err
+	}
+	lock, err := AcquireJobLock(s.LockPath, jobID)
+	if err != nil {
+		return "", err
+	}
+
+	bridge, table, mark, err := JobNetworkIDs(jobID)
+	if err != nil {
+		_ = lock.Release()
+		return "", err
+	}
+	netName := "ow-net-" + strings.TrimPrefix(bridge, "ow-br-")
+	proxyUID := allocateProxyUID(mark)
+
+	if out, err := exec.CommandContext(ctx, "docker", "network", "create",
+		"--driver", "bridge",
+		"-o", "com.docker.network.bridge.name="+bridge,
+		"--subnet", s.JobSubnet,
+		netName,
+	).CombinedOutput(); err != nil {
+		_ = lock.Release()
+		return "", fmt.Errorf("create job network %s: %w (%s)", netName, err, strings.TrimSpace(string(out)))
+	}
+
+	// Disable IPv6 on the job bridge.
+	_ = os.WriteFile(filepath.Join("/proc/sys/net/ipv6/conf", bridge, "disable_ipv6"), []byte("1\n"), 0o644)
+
+	// Start pinned pause container with explicit IPv4 (--ip) on the dedicated job bridge.
+	pauseName := "ow-pause-" + strings.TrimPrefix(bridge, "ow-br-")
+	out, err := exec.CommandContext(ctx, "docker", "run", "-d", "--rm",
+		"--name", pauseName,
+		"--network", netName,
+		"--ip", s.PauseIP.String(),
+		"--label", "orionweave.job="+jobID,
+		"--label", "orionweave.role=pause",
+		s.PauseImage, "sleep", "3600",
+	).CombinedOutput()
+	if err != nil {
+		_ = exec.Command("docker", "network", "rm", netName).Run()
+		_ = lock.Release()
+		return "", fmt.Errorf("start pause container: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	pauseID := strings.TrimSpace(string(out))
+
+	pidOut, err := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Pid}}", pauseID).Output()
+	pausePID := 0
+	if err == nil {
+		pausePID, _ = strconv.Atoi(strings.TrimSpace(string(pidOut)))
+	}
+
+	// Disable IPv6 inside pause netns and on its host-side veth.
+	if pausePID > 0 {
+		_ = exec.CommandContext(ctx, "nsenter", "-t", strconv.Itoa(pausePID), "-n",
+			"sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=1").Run()
+		if linkOut, err := exec.CommandContext(ctx, "nsenter", "-t", strconv.Itoa(pausePID), "-n",
+			"ip", "-o", "link", "show", "eth0").Output(); err == nil {
+			if idx := parseIfIndex(string(linkOut)); idx != "" {
+				if veth := findHostVeth(idx); veth != "" {
+					_ = os.WriteFile(filepath.Join("/proc/sys/net/ipv6/conf", veth, "disable_ipv6"), []byte("1\n"), 0o644)
+				}
+			}
+		}
+	}
+
+	s.mu.Lock()
+	s.jobs[jobID] = &jobState{
+		jobID:    jobID,
+		netName:  netName,
+		pauseID:  pauseID,
+		pausePID: pausePID,
+		lock:     lock,
+		spec: NftRuleSpec{
+			JobID:       jobID,
+			BridgeName:  bridge,
+			TableName:   table,
+			PauseIP:     s.PauseIP,
+			GatewayIP:   s.GatewayIP,
+			ProxyUID:    proxyUID,
+			JobMark:     mark,
+			DNSStubIP:   s.GatewayIP,
+			DNSStubPort: defaultDNSStubPort,
+		},
+	}
+	s.mu.Unlock()
+	return pauseID, nil
+}
+
+// SetupNftables starts the gateway-bound PinnedDNSStub, flushes any stale conntrack
+// for PauseIP, and atomically loads the baseline nftables ruleset.
+func (s *LinuxSandbox) SetupNftables(ctx context.Context, jobID string, scope contracts.ScopeRecord, pinnedIPs map[string][]string) error {
+	s.mu.Lock()
+	st, ok := s.jobs[jobID]
+	s.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("unknown job %q", jobID)
+	}
+
+	stub := proxy.NewPinnedDNSStub(pinnedIPs)
+	// Bind explicitly to GatewayIP:5353, never 0.0.0.0:5353.
+	if _, err := stub.Start(netip.AddrPortFrom(s.GatewayIP, defaultDNSStubPort).String()); err != nil {
+		return fmt.Errorf("start pinned dns stub on %s:%d: %w", s.GatewayIP, defaultDNSStubPort, err)
+	}
+	st.dnsStub = stub
+
+	st.spec.AllowedDests = buildAllowedDests(pinnedIPs, scope.InScope.Ports)
+	st.spec.AllowIPv6 = false
+
+	// Flush stale conntrack for PauseIP before loading ruleset.
+	_ = exec.CommandContext(ctx, "conntrack", "-D", "-s", st.spec.PauseIP.String()).Run()
+	_ = exec.CommandContext(ctx, "conntrack", "-D", "-d", st.spec.PauseIP.String()).Run()
+
+	rules, err := RenderSetupRuleset(st.spec)
+	if err != nil {
+		return err
+	}
+	if err := applyNft(ctx, rules); err != nil {
+		return err
+	}
+	if out, err := exec.CommandContext(ctx, "nft", "list", "table", "inet", st.spec.TableName).CombinedOutput(); err != nil {
+		return fmt.Errorf("verify nft table %s: %w (%s)", st.spec.TableName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// AddToolRules updates the job's nftables table for a specific tool's SpeaksHTTP/passthrough/rate settings.
+func (s *LinuxSandbox) AddToolRules(ctx context.Context, jobID string, manifest contracts.ToolManifest, proxyPort int, ratePerSec int) error {
+	s.mu.Lock()
+	st, ok := s.jobs[jobID]
+	s.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("unknown job %q", jobID)
+	}
+	st.spec.SpeaksHTTP = manifest.SpeaksHTTP
+	st.spec.NeedsTLSPassthrough = manifest.NeedsTLSPassthrough
+	st.spec.ProxyPort = proxyPort
+	st.spec.RateLimitPerSec = ratePerSec
+
+	// Delete previous tool table then atomically load via `create table`.
+	_ = exec.CommandContext(ctx, "nft", "delete", "table", "inet", st.spec.TableName).Run()
+	rules, err := RenderSetupRuleset(st.spec)
+	if err != nil {
+		return err
+	}
+	return applyNft(ctx, rules)
+}
+
+// RemoveToolRules deletes the per-tool-run nftables table.
+func (s *LinuxSandbox) RemoveToolRules(ctx context.Context, jobID string, _ string) error {
+	s.mu.Lock()
+	st, ok := s.jobs[jobID]
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	_ = exec.CommandContext(ctx, "nft", "delete", "table", "inet", st.spec.TableName).Run()
+	return nil
+}
+
+// Abort atomically swaps all 4 chains to drop-only (even if setup table was half torn down)
+// and deletes conntrack entries by PauseIP and JobMark (never global -F).
+func (s *LinuxSandbox) Abort(ctx context.Context, jobID string) error {
+	s.mu.Lock()
+	st, ok := s.jobs[jobID]
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	rules, err := RenderAbortRuleset(st.spec)
+	if err != nil {
+		return err
+	}
+	if err := applyNft(ctx, rules); err != nil {
+		return err
+	}
+	delArgs, err := ConntrackDeleteArgs(st.spec.PauseIP, st.spec.JobMark)
+	if err != nil {
+		return err
+	}
+	for _, args := range delArgs {
+		_ = exec.CommandContext(ctx, "conntrack", args...).Run()
+	}
+	return nil
+}
+
+// Teardown kills job containers, stops the DNS stub, removes nft table, deletes conntrack,
+// removes the per-job Docker network, and releases the flock gate.
+func (s *LinuxSandbox) Teardown(ctx context.Context, jobID string) error {
+	s.mu.Lock()
+	st, ok := s.jobs[jobID]
+	if ok {
+		delete(s.jobs, jobID)
+	}
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+
+	if cidsOut, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=orionweave.job="+jobID).Output(); err == nil {
+		for _, cid := range strings.Fields(string(cidsOut)) {
+			_ = exec.CommandContext(ctx, "docker", "rm", "-f", cid).Run()
+		}
+	}
+	if st.dnsStub != nil {
+		_ = st.dnsStub.Close()
+	}
+	_ = exec.CommandContext(ctx, "nft", "delete", "table", "inet", st.spec.TableName).Run()
+	if delArgs, err := ConntrackDeleteArgs(st.spec.PauseIP, st.spec.JobMark); err == nil {
+		for _, args := range delArgs {
+			_ = exec.CommandContext(ctx, "conntrack", args...).Run()
+		}
+	}
+	_ = exec.CommandContext(ctx, "docker", "network", "rm", st.netName).Run()
+	if st.lock != nil {
+		_ = st.lock.Release()
+	}
+	return nil
+}
+
+// VerifyClean checks for leftover containers, nft tables, Docker networks, bridge interfaces,
+// iptables MASQUERADE/FORWARD rules referencing ow-br-* or job subnet, and conntrack entries.
+func (s *LinuxSandbox) VerifyClean(ctx context.Context, jobID string) error {
+	bridge, table, mark, err := JobNetworkIDs(jobID)
+	if err != nil {
+		return err
+	}
+	netName := "ow-net-" + strings.TrimPrefix(bridge, "ow-br-")
+
+	if out, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=orionweave.job="+jobID).Output(); err == nil {
+		if strings.TrimSpace(string(out)) != "" {
+			return fmt.Errorf("leftover containers for job %s: %s", jobID, strings.TrimSpace(string(out)))
+		}
+	}
+	if err := exec.CommandContext(ctx, "nft", "list", "table", "inet", table).Run(); err == nil {
+		return fmt.Errorf("leftover nft table inet %s", table)
+	}
+	if out, err := exec.CommandContext(ctx, "docker", "network", "ls", "--format", "{{.Name}}").Output(); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.TrimSpace(line) == netName {
+				return fmt.Errorf("leftover docker network %s", netName)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join("/sys/class/net", bridge)); err == nil {
+		return fmt.Errorf("leftover bridge interface %s", bridge)
+	}
+	for _, tbl := range []string{"nat", "filter"} {
+		if out, err := exec.CommandContext(ctx, "iptables", "-t", tbl, "-S").Output(); err == nil {
+			txt := string(out)
+			if strings.Contains(txt, bridge) || strings.Contains(txt, s.JobSubnet) {
+				return fmt.Errorf("leftover iptables %s rule referencing %s or %s", tbl, bridge, s.JobSubnet)
+			}
+		}
+	}
+	if out, _ := exec.CommandContext(ctx, "conntrack", "-L", "-m", fmt.Sprintf("0x%08x", mark)).Output(); strings.TrimSpace(string(out)) != "" {
+		return fmt.Errorf("leftover conntrack entries for mark 0x%08x", mark)
+	}
+	return nil
+}
+
+// Reap sweeps stale orionweave.job=* containers, ow_job_* nft tables, ow-net-* networks,
+// and unheld flock files. If dryRun is true, returns targets without removing them.
+func (s *LinuxSandbox) Reap(ctx context.Context, dryRun bool) ([]string, error) {
+	var swept []string
+	if out, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=orionweave.job").Output(); err == nil {
+		for _, cid := range strings.Fields(string(out)) {
+			swept = append(swept, "container:"+cid)
+			if !dryRun {
+				_ = exec.CommandContext(ctx, "docker", "rm", "-f", cid).Run()
+			}
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "nft", "list", "tables").Output(); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && strings.HasPrefix(fields[2], "ow_job_") {
+				swept = append(swept, "nft:"+fields[2])
+				if !dryRun {
+					_ = exec.CommandContext(ctx, "nft", "delete", "table", "inet", fields[2]).Run()
+				}
+			}
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "docker", "network", "ls", "--format", "{{.Name}}").Output(); err == nil {
+		for _, name := range strings.Split(string(out), "\n") {
+			name = strings.TrimSpace(name)
+			if strings.HasPrefix(name, "ow-net-") {
+				swept = append(swept, "network:"+name)
+				if !dryRun {
+					_ = exec.CommandContext(ctx, "docker", "network", "rm", name).Run()
+				}
+			}
+		}
+	}
+	if reaped, err := ReapStaleLock(s.LockPath, dryRun); err == nil && reaped {
+		swept = append(swept, "lock:"+s.LockPath)
+	}
+	return swept, nil
+}
+
+func applyNft(ctx context.Context, rules string) error {
+	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(rules)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("nft -f -: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func buildAllowedDests(pinnedIPs map[string][]string, ports []int) []AllowedDest {
+	seen := make(map[netip.Addr]struct{})
+	var out []AllowedDest
+	for _, ips := range pinnedIPs {
+		for _, raw := range ips {
+			addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+			if err != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			if !addr.Is4() {
+				continue
+			}
+			if _, ok := seen[addr]; ok {
+				continue
+			}
+			seen[addr] = struct{}{}
+			out = append(out, AllowedDest{IP: addr, Ports: ports})
+		}
+	}
+	return out
+}
+
+func parseIfIndex(ipLinkLine string) string {
+	idx := strings.Index(ipLinkLine, "eth0@if")
+	if idx < 0 {
+		return ""
+	}
+	rest := ipLinkLine[idx+len("eth0@if"):]
+	for i, ch := range rest {
+		if ch < '0' || ch > '9' {
+			return rest[:i]
+		}
+	}
+	return rest
+}
+
+func findHostVeth(ifIndex string) string {
+	out, err := exec.Command("ip", "-o", "link").Output()
+	if err != nil {
+		return ""
+	}
+	prefix := ifIndex + ": "
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, prefix) {
+			rest := strings.TrimPrefix(line, prefix)
+			name := strings.SplitN(rest, ":", 2)[0]
+			return strings.SplitN(name, "@", 2)[0]
+		}
+	}
+	return ""
+}

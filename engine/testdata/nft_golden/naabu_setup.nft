@@ -1,0 +1,55 @@
+create table inet ow_job_3b1cd8fd
+table inet ow_job_3b1cd8fd {
+  counter allow_fwd { }
+  counter antispoof_drop { }
+  counter udp_drop { }
+  counter default_drop_v6 { }
+  counter default_drop_fwd { }
+  counter allow_proxy_in { }
+  counter allow_dns_in { }
+  counter default_drop_input { }
+  counter allow_output { }
+  counter default_drop_output { }
+  counter redirect_cnt { }
+  set job_rate {
+    type ipv4_addr
+    flags dynamic
+    size 1
+  }
+
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    ct state established,related accept
+    iifname "ow-br-3b1cd8fd" meta nfproto ipv6 counter name default_drop_v6 drop
+    iifname "ow-br-3b1cd8fd" ip saddr != 172.31.0.3 counter name antispoof_drop drop
+    iifname "ow-br-3b1cd8fd" ct mark set 0x18a86a88
+    iifname "ow-br-3b1cd8fd" meta l4proto udp counter name udp_drop drop
+    iifname "ow-br-3b1cd8fd" ip saddr 172.31.0.3 ip daddr 93.184.216.34 tcp dport { 22, 80, 443 } ct state new update @job_rate { ip saddr limit rate 12/second burst 12 packets } counter name allow_fwd accept
+    iifname "ow-br-3b1cd8fd" ip saddr 172.31.0.3 ip daddr 93.184.216.35 tcp dport 443 ct state new update @job_rate { ip saddr limit rate 12/second burst 12 packets } counter name allow_fwd accept
+    iifname "ow-br-3b1cd8fd" counter name default_drop_fwd drop
+  }
+
+  chain input {
+    type filter hook input priority -10; policy accept;
+    ct state established,related accept
+    iifname "ow-br-3b1cd8fd" meta nfproto ipv6 counter name default_drop_v6 drop
+    iifname "ow-br-3b1cd8fd" ip saddr != 172.31.0.3 counter name antispoof_drop drop
+    iifname "ow-br-3b1cd8fd" ct mark set 0x18a86a88
+    iifname "ow-br-3b1cd8fd" ip saddr 172.31.0.3 ip daddr 172.31.0.1 udp dport 5353 counter name allow_dns_in accept
+    iifname "ow-br-3b1cd8fd" ip saddr 172.31.0.3 ip daddr 172.31.0.1 tcp dport 5353 counter name allow_dns_in accept
+    iifname "ow-br-3b1cd8fd" counter name default_drop_input drop
+  }
+
+  chain output {
+    type filter hook output priority -10; policy accept;
+    ct state established,related accept
+    meta skuid 10080 ct mark set 0x18a86a88
+    meta skuid 10080 ip daddr 93.184.216.34 tcp dport { 22, 80, 443 } counter name allow_output accept
+    meta skuid 10080 ip daddr 93.184.216.35 tcp dport 443 counter name allow_output accept
+    meta skuid 10080 counter name default_drop_output drop
+  }
+
+  chain prerouting {
+    type nat hook prerouting priority dstnat - 10; policy accept;
+  }
+}
