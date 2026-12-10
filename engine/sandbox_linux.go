@@ -274,7 +274,13 @@ func (s *LinuxSandbox) AddToolRules(ctx context.Context, jobID string, manifest 
 	if err != nil {
 		return err
 	}
-	return applyNft(ctx, rules)
+	if err := applyNft(ctx, rules); err != nil {
+		return err
+	}
+	if out, err := exec.CommandContext(ctx, "nft", "list", "table", "inet", st.spec.TableName).CombinedOutput(); err != nil {
+		return fmt.Errorf("verify nft table %s: %w (%s)", st.spec.TableName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // RemoveToolRules deletes the per-tool-run nftables table.
@@ -358,33 +364,57 @@ func (s *LinuxSandbox) VerifyClean(ctx context.Context, jobID string) error {
 	}
 	netName := "ow-net-" + strings.TrimPrefix(bridge, "ow-br-")
 
-	if out, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=orionweave.job="+jobID).Output(); err == nil {
-		if strings.TrimSpace(string(out)) != "" {
-			return fmt.Errorf("leftover containers for job %s: %s", jobID, strings.TrimSpace(string(out)))
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=orionweave.job="+jobID).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("verify clean docker ps: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if strings.TrimSpace(string(out)) != "" {
+		return fmt.Errorf("leftover containers for job %s: %s", jobID, strings.TrimSpace(string(out)))
+	}
+
+	nftOut, err := exec.CommandContext(ctx, "nft", "list", "tables").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("verify clean nft list tables: %w (%s)", err, strings.TrimSpace(string(nftOut)))
+	}
+	for _, line := range strings.Split(string(nftOut), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && fields[2] == table {
+			return fmt.Errorf("leftover nft table inet %s", table)
 		}
 	}
-	if err := exec.CommandContext(ctx, "nft", "list", "table", "inet", table).Run(); err == nil {
-		return fmt.Errorf("leftover nft table inet %s", table)
+
+	netOut, err := exec.CommandContext(ctx, "docker", "network", "ls", "--format", "{{.Name}}").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("verify clean docker network ls: %w (%s)", err, strings.TrimSpace(string(netOut)))
 	}
-	if out, err := exec.CommandContext(ctx, "docker", "network", "ls", "--format", "{{.Name}}").Output(); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.TrimSpace(line) == netName {
-				return fmt.Errorf("leftover docker network %s", netName)
-			}
+	for _, line := range strings.Split(string(netOut), "\n") {
+		if strings.TrimSpace(line) == netName {
+			return fmt.Errorf("leftover docker network %s", netName)
 		}
 	}
+
 	if _, err := os.Stat(filepath.Join("/sys/class/net", bridge)); err == nil {
 		return fmt.Errorf("leftover bridge interface %s", bridge)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("verify clean stat bridge %s: %w", bridge, err)
 	}
+
 	for _, tbl := range []string{"nat", "filter"} {
-		if out, err := exec.CommandContext(ctx, "iptables", "-t", tbl, "-S").Output(); err == nil {
-			txt := string(out)
-			if strings.Contains(txt, bridge) || strings.Contains(txt, s.JobSubnet) {
-				return fmt.Errorf("leftover iptables %s rule referencing %s or %s", tbl, bridge, s.JobSubnet)
-			}
+		iptOut, err := exec.CommandContext(ctx, "iptables", "-t", tbl, "-S").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("verify clean iptables %s: %w (%s)", tbl, err, strings.TrimSpace(string(iptOut)))
+		}
+		txt := string(iptOut)
+		if strings.Contains(txt, bridge) || strings.Contains(txt, s.JobSubnet) {
+			return fmt.Errorf("leftover iptables %s rule referencing %s or %s", tbl, bridge, s.JobSubnet)
 		}
 	}
-	if out, _ := exec.CommandContext(ctx, "conntrack", "-L", "-m", fmt.Sprintf("0x%08x", mark)).Output(); strings.TrimSpace(string(out)) != "" {
+
+	ctOut, err := exec.CommandContext(ctx, "conntrack", "-L", "-m", fmt.Sprintf("0x%08x", mark)).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("verify clean conntrack: %w (%s)", err, strings.TrimSpace(string(ctOut)))
+	}
+	if strings.TrimSpace(string(ctOut)) != "" {
 		return fmt.Errorf("leftover conntrack entries for mark 0x%08x", mark)
 	}
 	return nil

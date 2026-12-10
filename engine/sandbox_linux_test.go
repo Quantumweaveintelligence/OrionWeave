@@ -3,8 +3,10 @@
 package engine
 
 import (
+	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -101,5 +103,69 @@ func TestLinuxToolContainerCannotOpenRawSocket(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "PermissionError") && !strings.Contains(string(out), "Operation not permitted") {
 		t.Logf("raw socket failed as expected: %s", string(out))
+	}
+}
+
+// TestLinuxVerifyCleanFailsClosedOnCommandError verifies VerifyClean returns an error
+// when inspection binaries are unavailable rather than treating empty output as clean.
+func TestLinuxVerifyCleanFailsClosedOnCommandError(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	sb := NewLinuxSandbox()
+	if err := sb.VerifyClean(context.Background(), "verify-fail-closed"); err == nil {
+		t.Fatal("expected VerifyClean to fail closed when commands are unavailable")
+	}
+}
+
+// TestLinuxVerifyCleanAndReap verifies VerifyClean detects leftover resources and Reap cleans them.
+func TestLinuxVerifyCleanAndReap(t *testing.T) {
+	requireRootUnshare(t)
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not found")
+	}
+	if _, err := exec.LookPath("iptables"); err != nil {
+		t.Skip("iptables not found")
+	}
+	if _, err := exec.LookPath("conntrack"); err != nil {
+		t.Skip("conntrack not found")
+	}
+
+	ctx := context.Background()
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "reap.lock")
+	jobID := "reap-test-01"
+	bridge, table, _, err := JobNetworkIDs(jobID)
+	if err != nil {
+		t.Fatalf("JobNetworkIDs: %v", err)
+	}
+	netName := "ow-net-" + strings.TrimPrefix(bridge, "ow-br-")
+
+	if out, err := exec.Command("nft", "add", "table", "inet", table).CombinedOutput(); err != nil {
+		t.Fatalf("create leftover table: %v (%s)", err, string(out))
+	}
+	if out, err := exec.Command("docker", "network", "create", "--driver", "bridge",
+		"-o", "com.docker.network.bridge.name="+bridge,
+		"--subnet", "172.31.99.0/24", netName).CombinedOutput(); err != nil {
+		_ = exec.Command("nft", "delete", "table", "inet", table).Run()
+		t.Fatalf("create leftover network: %v (%s)", err, string(out))
+	}
+	if err := os.WriteFile(sb.LockPath, []byte("stale\n"), 0o600); err != nil {
+		t.Fatalf("write stale lock: %v", err)
+	}
+
+	if err := sb.VerifyClean(ctx, jobID); err == nil {
+		t.Fatal("expected VerifyClean to fail on leftover table/network")
+	}
+	dry, err := sb.Reap(ctx, true)
+	if err != nil {
+		t.Fatalf("Reap(dryRun=true): %v", err)
+	}
+	if len(dry) < 3 {
+		t.Fatalf("expected >=3 reap targets in dryRun, got %v", dry)
+	}
+	if _, err := sb.Reap(ctx, false); err != nil {
+		t.Fatalf("Reap(dryRun=false): %v", err)
+	}
+	if err := sb.VerifyClean(ctx, jobID); err != nil {
+		t.Fatalf("VerifyClean after Reap: %v", err)
 	}
 }

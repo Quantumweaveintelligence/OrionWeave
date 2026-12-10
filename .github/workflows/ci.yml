@@ -70,7 +70,25 @@ jobs:
         timeout-minutes: 5
         run: |
           nft --version
-          sudo "$(which go)" test -v ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket'
+          uname -r
+          docker version --format '{{.Server.Version}}'
+          sudo id -u
+          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap'
+
+      - name: Independent cleanup check (always)
+        if: always()
+        run: |
+          set -e
+          NFT_OUT=$(sudo nft list tables || true)
+          NET_OUT=$(docker network ls --format '{{.Name}}' || true)
+          NAT_OUT=$(sudo iptables -t nat -S || true)
+          echo "$NFT_OUT"
+          echo "$NET_OUT"
+          echo "$NAT_OUT"
+          if echo "$NFT_OUT" | grep -q 'ow_job_'; then echo "LEFTOVER nft ow_job_*"; exit 1; fi
+          if echo "$NET_OUT" | grep -qE '^ow-(br|net)-'; then echo "LEFTOVER docker network ow-*"; exit 1; fi
+          if echo "$NAT_OUT" | grep -q 'ow-br-'; then echo "LEFTOVER iptables nat ow-br-*"; exit 1; fi
+          echo "CLEANUP_CHECK_OK"
 
       - name: Upload spike 04 findings
         if: always()
