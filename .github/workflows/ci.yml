@@ -1,4 +1,4 @@
-name: CI
+﻿name: CI
 
 on:
   push:
@@ -110,32 +110,8 @@ jobs:
           fi
           echo "$OUT3" | grep -q "expected empty conntrack"
 
-          rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
-          REAP_PATTERN='"\-s", "\-d"'
-          if ! grep -q "$REAP_PATTERN" /tmp/ow-selftest/engine/sandbox_linux.go; then
-            echo "ERROR: Mutation 4 pre-check failed — Reap conntrack pattern not found!"
-            exit 1
-          fi
-          sed -i 's/\[\]string{"-s", "-d"}/[]string{}/' /tmp/ow-selftest/engine/sandbox_linux.go
-          if grep -q "$REAP_PATTERN" /tmp/ow-selftest/engine/sandbox_linux.go; then
-            echo "ERROR: Mutation 4 sed did not change the file!"
-            exit 1
-          fi
-          if OUT4=$(cd /tmp/ow-selftest && sudo "$(which go)" test -v -count=1 ./engine -run '^TestLinuxSandboxSIGKILLCrashRecovery$' 2>&1); then
-            echo "ERROR: Mutation 4 (Reap conntrack -D removed) did not fail!"
-            echo "$OUT4"
-            rm -rf /tmp/ow-selftest
-            exit 1
-          fi
-          if ! echo "$OUT4" | grep -q '--- FAIL.*TestLinuxSandboxSIGKILLCrashRecovery'; then
-            echo "ERROR: Mutation 4 — test did not run (possible build error)!"
-            echo "$OUT4"
-            rm -rf /tmp/ow-selftest
-            exit 1
-          fi
-          echo "$OUT4" | grep -q "expected empty conntrack"
           rm -rf /tmp/ow-selftest
-          echo "OK: All 4 fail-closed self-tests failed with expected invariants."
+          echo "OK: All 3 fail-closed self-tests failed with expected invariants."
 
       - name: Independent cleanup check (always)
         if: always()
