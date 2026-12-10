@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -10,6 +11,9 @@ import (
 
 // TestNftRulesSyntaxCheckWithNft validates every rendered ruleset against real `nft -c -f -`.
 func TestNftRulesSyntaxCheckWithNft(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root (nft -c initializes netlink cache)")
+	}
 	if _, err := exec.LookPath("nft"); err != nil {
 		t.Skip("nft binary not found")
 	}
