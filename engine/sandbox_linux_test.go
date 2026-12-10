@@ -355,7 +355,8 @@ func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 	out, err := runInSandboxPause(pauseID, fmt.Sprintf(
 		`import socket; s=socket.socket(); s.settimeout(2.0); s.connect((%q, 9090)); print(s.recv(64).decode().strip())`, targetIP))
 	if err != nil || !strings.Contains(out, "PROXY_OK") {
-		t.Fatalf("expected PROXY_OK via redirect, err=%v out=%q", err, out)
+		tblOut, _ := exec.Command("nft", "list", "table", "inet", table).CombinedOutput()
+		t.Fatalf("expected PROXY_OK via redirect, err=%v out=%q proxyHits=%d\nnft:\n%s", err, out, proxyHits.Load(), string(tblOut))
 	}
 	if proxyHits.Load() < 1 {
 		t.Fatal("proxy listener received 0 connections")
