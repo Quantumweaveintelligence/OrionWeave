@@ -10,15 +10,16 @@ const ExpectedRunscVersion = "release-20261207.2"
 
 // PreflightDeps abstracts host OS checks so Preflight is unit-testable on any platform.
 type PreflightDeps struct {
-	KernelRelease  func() (string, error)
-	RunscVersion   func() (string, error)
-	ReadSysctl     func(key string) (string, error)
-	WriteSysctl    func(key, val string) error
-	Modprobe       func(module string) error
-	HasStaleFlows  func(subnet string) (bool, error)
-	ExpectedRunsc  string
-	JobSubnet      string
-	RequireGVisor  bool
+	KernelRelease         func() (string, error)
+	RunscVersion          func() (string, error)
+	DockerFirewallBackend func() (string, error)
+	ReadSysctl            func(key string) (string, error)
+	WriteSysctl           func(key, val string) error
+	Modprobe              func(module string) error
+	HasStaleFlows         func(subnet string) (bool, error)
+	ExpectedRunsc         string
+	JobSubnet             string
+	RequireGVisor         bool
 }
 
 // ParseKernelMajorMinor extracts major and minor version numbers from uname -r (e.g. "7.0.0-1020-azure").
@@ -105,6 +106,19 @@ func Preflight(d PreflightDeps) error {
 	if val, err := d.ReadSysctl("net.netfilter.nf_conntrack_helper"); err == nil && strings.TrimSpace(val) != "0" {
 		if err := d.WriteSysctl("net.netfilter.nf_conntrack_helper", "0"); err != nil {
 			return fmt.Errorf("disable net.netfilter.nf_conntrack_helper: %w", err)
+		}
+	}
+
+	if d.DockerFirewallBackend != nil {
+		backend, err := d.DockerFirewallBackend()
+		if err != nil {
+			return fmt.Errorf("preflight docker firewall backend: %w", err)
+		}
+		b := strings.ToLower(strings.TrimSpace(backend))
+		switch b {
+		case "iptables", "iptables-nft", "iptables-legacy":
+		default:
+			return fmt.Errorf("untested docker firewall backend %q (only iptables supported)", strings.TrimSpace(backend))
 		}
 	}
 

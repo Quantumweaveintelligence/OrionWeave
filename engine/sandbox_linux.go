@@ -76,6 +76,10 @@ func (s *LinuxSandbox) preflightDeps() PreflightDeps {
 			out, err := exec.Command("runsc", "--version").Output()
 			return strings.TrimSpace(string(out)), err
 		},
+		DockerFirewallBackend: func() (string, error) {
+			out, err := exec.Command("docker", "info", "--format", "{{if .FirewallBackend}}{{.FirewallBackend.Driver}}{{else}}iptables{{end}}").Output()
+			return strings.TrimSpace(string(out)), err
+		},
 		ReadSysctl: func(key string) (string, error) {
 			p := filepath.Join("/proc/sys", strings.ReplaceAll(key, ".", "/"))
 			b, err := os.ReadFile(p)
@@ -459,6 +463,10 @@ func (s *LinuxSandbox) Reap(ctx context.Context, dryRun bool) ([]string, error) 
 	}
 	if reaped, err := ReapStaleLock(s.LockPath, dryRun); err == nil && reaped {
 		swept = append(swept, "lock:"+s.LockPath)
+	}
+	if !dryRun && s.PauseIP.IsValid() {
+		_ = exec.CommandContext(ctx, "conntrack", "-D", "-s", s.PauseIP.String()).Run()
+		_ = exec.CommandContext(ctx, "conntrack", "-D", "-d", s.PauseIP.String()).Run()
 	}
 	return swept, nil
 }

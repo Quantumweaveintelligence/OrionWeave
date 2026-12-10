@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -416,6 +418,268 @@ func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 	}
 }
 
+// TestLinuxSandboxSIGKILLCrashRecovery proves that after SIGKILLing the engine mid-job
+// with an active flow, a fresh LinuxSandbox.Reap + CreateNetns/SetupNftables removes the
+// orphaned table, stops orphaned containers, and leaves conntrack empty for 172.31.0.3.
+func TestLinuxSandboxSIGKILLCrashRecovery(t *testing.T) {
+	if os.Getenv("OW_CRASH_CHILD") == "1" {
+		ctx := context.Background()
+		sb := NewLinuxSandbox()
+		sb.LockPath = os.Getenv("OW_CRASH_LOCK")
+		jobID := os.Getenv("OW_CRASH_JOB")
+		pauseID, err := sb.CreateNetns(ctx, jobID)
+		if err != nil {
+			t.Fatalf("child CreateNetns: %v", err)
+		}
+		targetIP, _ := startTestTargetOnJobNet(t, jobID)
+		// Label target with jobID too so Reap sweeps it as part of the crashed job.
+		if err := sb.SetupNftables(ctx, jobID, contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9092}}}, map[string][]string{"target.test": {targetIP}}); err != nil {
+			t.Fatalf("child SetupNftables: %v", err)
+		}
+		if err := sb.AddToolRules(ctx, jobID, contracts.ToolManifest{SpeaksHTTP: false}, 0, 12); err != nil {
+			t.Fatalf("child AddToolRules: %v", err)
+		}
+		holderName := fmt.Sprintf("ow-crash-holder-%d", time.Now().UnixNano())
+		if out, err := exec.Command("docker", "run", "-d", "--rm", "--name", holderName,
+			"--label", "orionweave.job="+jobID,
+			"--runtime=runsc", "--network=container:"+pauseID, "--cap-drop=ALL", "--user", "10001:10001",
+			"python:3.12-alpine", "python3", "-c",
+			fmt.Sprintf(`import socket, time; s=socket.socket(); s.connect((%q, 9092)); time.sleep(120)`, targetIP),
+		).CombinedOutput(); err != nil {
+			t.Fatalf("child start holder: %v (%s)", err, string(out))
+		}
+		for i := 0; i < 40; i++ {
+			if ct, _ := conntrackStdout("-L", "-s", sb.PauseIP.String()); ct != "" {
+				fmt.Println("CRASH_CHILD_READY")
+				select {}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatal("child never saw conntrack entry")
+		return
+	}
+
+	requireRealSandboxDeps(t)
+	ctx := context.Background()
+	lockPath := filepath.Join(t.TempDir(), "crash.lock")
+	crashJob := "crash-rec-01"
+	_, crashTable, _, err := JobNetworkIDs(crashJob)
+	if err != nil {
+		t.Fatalf("JobNetworkIDs: %v", err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLinuxSandboxSIGKILLCrashRecovery$")
+	cmd.Env = append(os.Environ(),
+		"OW_CRASH_CHILD=1",
+		"OW_CRASH_LOCK="+lockPath,
+		"OW_CRASH_JOB="+crashJob,
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start crash child: %v", err)
+	}
+
+	ready := false
+	scanner := bufio.NewScanner(stdout)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for scanner.Scan() {
+			if strings.Contains(scanner.Text(), "CRASH_CHILD_READY") {
+				ready = true
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("timed out waiting for CRASH_CHILD_READY")
+	}
+	if !ready {
+		_ = cmd.Process.Kill()
+		t.Fatal("crash child exited before CRASH_CHILD_READY")
+	}
+
+	// Simulate hard SIGKILL crash mid-job.
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("SIGKILL child: %v", err)
+	}
+	_ = cmd.Wait()
+
+	// Confirm crash left orphaned table, conntrack entry, and container before Reap.
+	if tbls, _ := exec.Command("nft", "list", "tables").CombinedOutput(); !strings.Contains(string(tbls), crashTable) {
+		t.Fatalf("expected orphaned nft table %s after SIGKILL", crashTable)
+	}
+	if ct, _ := conntrackStdout("-L", "-s", defaultPauseIP); ct == "" {
+		t.Fatalf("expected live conntrack entry for %s after SIGKILL", defaultPauseIP)
+	}
+
+	// Clean any stray ow-target-* left by child (target had no orionweave.job label).
+	t.Cleanup(func() {
+		if out, err := exec.Command("docker", "ps", "-aq", "--filter", "name=ow-target-").Output(); err == nil {
+			for _, cid := range strings.Fields(string(out)) {
+				_ = exec.Command("docker", "rm", "-f", cid).Run()
+			}
+		}
+	})
+
+	sb2 := NewLinuxSandbox()
+	sb2.LockPath = lockPath
+	// Remove unlabelled target first if attached to ow-net so network rm succeeds cleanly.
+	if out, err := exec.Command("docker", "ps", "-aq", "--filter", "name=ow-target-").Output(); err == nil {
+		for _, cid := range strings.Fields(string(out)) {
+			_ = exec.Command("docker", "rm", "-f", cid).Run()
+		}
+	}
+	swept, err := sb2.Reap(ctx, false)
+	if err != nil {
+		t.Fatalf("Reap after SIGKILL: %v", err)
+	}
+	if len(swept) < 2 {
+		t.Fatalf("expected Reap to sweep orphaned resources, got %v", swept)
+	}
+
+	if tbls, _ := exec.Command("nft", "list", "tables").CombinedOutput(); strings.Contains(string(tbls), crashTable) {
+		t.Fatalf("old nft table %s still present after Reap", crashTable)
+	}
+	if ct, err := conntrackStdout("-L", "-s", defaultPauseIP); err != nil || ct != "" {
+		t.Fatalf("expected empty conntrack for %s after Reap, err=%v out=%q", defaultPauseIP, err, ct)
+	}
+	if cids, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=orionweave.job="+crashJob).Output(); strings.TrimSpace(string(cids)) != "" {
+		t.Fatalf("expected orphaned containers stopped after Reap, got %q", string(cids))
+	}
+
+	// Start a fresh job on 172.31.0.3 after crash recovery.
+	job2 := "crash-rec-02"
+	t.Cleanup(func() { _ = sb2.Teardown(ctx, job2) })
+	if _, err := sb2.CreateNetns(ctx, job2); err != nil {
+		t.Fatalf("fresh CreateNetns after crash: %v", err)
+	}
+	if err := sb2.SetupNftables(ctx, job2, contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9099}}}, map[string][]string{"target.test": {"172.31.0.2"}}); err != nil {
+		t.Fatalf("fresh SetupNftables after crash: %v", err)
+	}
+	if err := sb2.Teardown(ctx, job2); err != nil {
+		t.Fatalf("Teardown job2: %v", err)
+	}
+	if err := sb2.VerifyClean(ctx, job2); err != nil {
+		t.Fatalf("VerifyClean job2: %v", err)
+	}
+}
+
+// TestLinuxSandboxOutputDropDNSRefusedAndInputDrop covers:
+// (a) default_drop_output for the per-job proxy UID,
+// (b) PinnedDNSStub returning REFUSED (RCODE=5) for out-of-scope names and NOERROR for pinned names,
+// (c) default_drop_input when sandbox connects to host on a non-proxy/non-DNS port.
+func TestLinuxSandboxOutputDropDNSRefusedAndInputDrop(t *testing.T) {
+	requireRealSandboxDeps(t)
+	ctx := context.Background()
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "enfdns.lock")
+	jobID := "enfdns-01"
+	_, table, _, err := JobNetworkIDs(jobID)
+	if err != nil {
+		t.Fatalf("JobNetworkIDs: %v", err)
+	}
+	t.Cleanup(func() { _ = sb.Teardown(ctx, jobID) })
+
+	pauseID, err := sb.CreateNetns(ctx, jobID)
+	if err != nil {
+		t.Fatalf("CreateNetns: %v", err)
+	}
+	targetIP, stopTarget := startTestTargetOnJobNet(t, jobID)
+
+	// Start a non-proxy host listener on GatewayIP:0 to test default_drop_input.
+	hostLn, err := net.Listen("tcp", net.JoinHostPort(sb.GatewayIP.String(), "0"))
+	if err != nil {
+		t.Fatalf("listen host port: %v", err)
+	}
+	t.Cleanup(func() { _ = hostLn.Close() })
+	nonProxyHostPort := hostLn.Addr().(*net.TCPAddr).Port
+
+	scope := contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9090}}}
+	if err := sb.SetupNftables(ctx, jobID, scope, map[string][]string{"target.test": {targetIP}}); err != nil {
+		t.Fatalf("SetupNftables: %v", err)
+	}
+	if err := sb.AddToolRules(ctx, jobID, contracts.ToolManifest{SpeaksHTTP: true}, 18080, 12); err != nil {
+		t.Fatalf("AddToolRules: %v", err)
+	}
+
+	// (a) Proxy UID blocked by default_drop_output when reaching disallowed targetIP:9091.
+	sb.mu.Lock()
+	proxyUID := sb.jobs[jobID].spec.ProxyUID
+	sb.mu.Unlock()
+	outBefore := readNftCounter(t, table, "default_drop_output")
+	uidCmd := exec.Command("python3", "-c", fmt.Sprintf(
+		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9091))`, targetIP))
+	uidCmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{Uid: proxyUID, Gid: proxyUID},
+	}
+	if out, err := uidCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected proxy UID connect to 9091 to fail, got success: %s", string(out))
+	}
+	if got := readNftCounter(t, table, "default_drop_output"); got <= outBefore {
+		t.Fatalf("expected default_drop_output > %d, got %d", outBefore, got)
+	}
+
+	// Start one runsc tool container on pauseID for DNS and input-drop checks.
+	toolName := fmt.Sprintf("ow-tool-dns-%d", time.Now().UnixNano())
+	if out, err := exec.Command("docker", "run", "-d", "--rm", "--name", toolName,
+		"--runtime=runsc", "--network=container:"+pauseID,
+		"--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--user", "10001:10001",
+		"python:3.12-alpine", "sleep", "300",
+	).CombinedOutput(); err != nil {
+		t.Fatalf("start tool container: %v (%s)", err, string(out))
+	}
+	stopTool := func() { _ = exec.Command("docker", "rm", "-f", toolName).Run() }
+	t.Cleanup(stopTool)
+
+	// (b) DNS REFUSED for out-of-scope domain, NOERROR for pinned target.test.
+	dnsOut, err := exec.Command("docker", "exec", toolName, "python3", "-c", fmt.Sprintf(`import socket, struct
+def query(name):
+    hdr = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+    q = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00" + struct.pack("!HH", 1, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(2.0)
+    s.sendto(hdr + q, (%q, 5353))
+    resp, _ = s.recvfrom(512)
+    s.close()
+    return resp[3] & 0x0f
+r_evil = query("evil.example.com")
+r_ok = query("target.test")
+print(f"RCODES:{r_evil}:{r_ok}")
+assert r_evil == 5, f"expected REFUSED (5), got {r_evil}"
+assert r_ok == 0, f"expected NOERROR (0), got {r_ok}"`, sb.GatewayIP.String())).CombinedOutput()
+	if err != nil {
+		t.Fatalf("DNS check failed: %v (%s)", err, string(dnsOut))
+	}
+
+	// (c) Sandbox-to-host on non-proxy/non-DNS port increments default_drop_input.
+	inBefore := readNftCounter(t, table, "default_drop_input")
+	if out, err := exec.Command("docker", "exec", toolName, "python3", "-c", fmt.Sprintf(
+		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, %d))`,
+		sb.GatewayIP.String(), nonProxyHostPort)).CombinedOutput(); err == nil {
+		t.Fatalf("expected connect to non-proxy host port %d to fail, got success: %s", nonProxyHostPort, string(out))
+	}
+	if got := readNftCounter(t, table, "default_drop_input"); got <= inBefore {
+		t.Fatalf("expected default_drop_input > %d, got %d", inBefore, got)
+	}
+
+	stopTool()
+	stopTarget()
+	if err := sb.Teardown(ctx, jobID); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+	if err := sb.VerifyClean(ctx, jobID); err != nil {
+		t.Fatalf("VerifyClean: %v", err)
+	}
+}
+
 // TestLinuxSandboxConntrackAbortAndNoStaleReuse verifies Abort deletes conntrack entries
 // for PauseIP and JobMark, and a subsequent job with the same PauseIP cannot reuse a stale flow.
 func TestLinuxSandboxConntrackAbortAndNoStaleReuse(t *testing.T) {
@@ -564,7 +828,7 @@ for i in range(30):
 
 	allowed := readNftCounter(t, table, "allow_fwd")
 	dropped := readNftCounter(t, table, "default_drop_fwd")
-	if allowed == 0 || allowed > 15 {
+	if allowed < 1 || allowed > 15 {
 		t.Fatalf("expected shared bucket to allow 1..15 packets in burst (12/s burst 12), got allow_fwd=%d default_drop_fwd=%d (err=%v out=%q)", allowed, dropped, burstErr, burstOut)
 	}
 	if dropped == 0 {

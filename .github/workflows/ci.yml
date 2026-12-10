@@ -73,20 +73,30 @@ jobs:
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket'
+          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop'
 
       - name: Ruleset fail-closed self-test (must fail)
         timeout-minutes: 2
         run: |
           rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
           sed -i 's/default_drop_fwd drop/default_drop_fwd_REMOVED accept/' /tmp/ow-selftest/engine/nft_rules.go
-          if (cd /tmp/ow-selftest && go test ./engine -run TestNftRulesSecurityInvariants); then
-            echo "ERROR: TestNftRulesSecurityInvariants did not fail when default_drop_fwd was removed!"
+          if OUT1=$(cd /tmp/ow-selftest && go test ./engine -run TestNftRulesSecurityInvariants 2>&1); then
+            echo "ERROR: Mutation 1 (default_drop_fwd) did not fail!"
             rm -rf /tmp/ow-selftest
             exit 1
           fi
+          echo "$OUT1" | grep -q "unexpected accept rule in httpx forward chain"
+
+          rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
+          sed -i '/antispoof_drop drop/d' /tmp/ow-selftest/engine/nft_rules.go
+          if OUT2=$(cd /tmp/ow-selftest && go test ./engine -run TestNftRulesSecurityInvariants 2>&1); then
+            echo "ERROR: Mutation 2 (antispoof_drop) did not fail!"
+            rm -rf /tmp/ow-selftest
+            exit 1
+          fi
+          echo "$OUT2" | grep -q "missing expected rules in naabu setup ruleset"
           rm -rf /tmp/ow-selftest
-          echo "OK: Ruleset fail-closed self-test failed as expected."
+          echo "OK: Both ruleset fail-closed self-tests failed with expected invariants."
 
       - name: Independent cleanup check (always)
         if: always()

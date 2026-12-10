@@ -23,9 +23,10 @@ func healthyPreflightDeps(sysctls map[string]string) PreflightDeps {
 		},
 		Modprobe:      func(string) error { return nil },
 		HasStaleFlows: func(string) (bool, error) { return false, nil },
-		ExpectedRunsc: ExpectedRunscVersion,
-		JobSubnet:     "172.31.0.0/24",
-		RequireGVisor: true,
+		ExpectedRunsc:         ExpectedRunscVersion,
+		DockerFirewallBackend: func() (string, error) { return "iptables", nil },
+		JobSubnet:             "172.31.0.0/24",
+		RequireGVisor:         true,
 	}
 }
 
@@ -106,6 +107,17 @@ func TestPreflightFailsClosed(t *testing.T) {
 		d.HasStaleFlows = func(string) (bool, error) { return true, nil }
 		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "stale conntrack") {
 			t.Fatalf("expected stale conntrack error, got %v", err)
+		}
+	})
+
+	t.Run("untested_docker_firewall_backend", func(t *testing.T) {
+		d := healthyPreflightDeps(map[string]string{
+			"net.bridge.bridge-nf-call-iptables":  "1",
+			"net.bridge.bridge-nf-call-ip6tables": "1",
+		})
+		d.DockerFirewallBackend = func() (string, error) { return "nftables", nil }
+		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "untested docker firewall backend") {
+			t.Fatalf("expected untested docker firewall backend error, got %v", err)
 		}
 	})
 }

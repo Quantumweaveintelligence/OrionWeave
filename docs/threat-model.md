@@ -1,0 +1,20 @@
+# OrionWeave Sandbox Threat Model & Crash-Window Policy
+
+## Trust Boundaries & Controls
+
+| Asset | Threat / Attacker | Boundary | Control |
+|---|---|---|---|
+| Client target & third-party hosts | Compromised or hostile tool container / target JS | `ow-br-<job>` bridge <-> host netns | Host-netns `inet` `nftables` (`priority -10` ahead of Docker), `runsc` gVisor, `--cap-drop=ALL`, `--read-only`, no Docker socket |
+| IP/port scope & anti-spoof | Raw-socket IP spoofing from tool container | `ow-br-<job>` `forward` / `input` | `iifname "ow-br-<job>" ip saddr != <PauseIP> drop` ahead of allow rules + `--cap-drop=ALL` |
+| HTTP method/path/GraphQL/SSRF | Tool ignoring `HTTP_PROXY`, SSRF to metadata/private IPs | `prerouting` DNAT -> Go transparent proxy | `speaks_http` DNAT all allowed TCP ports to `172.31.0.1:<proxyPort>`; missing DNAT fails closed (`default_drop_fwd`); OPA embedded + SSRF denylist + pinned DNS |
+| DNS exfiltration / rebinding | Tool querying external resolvers | `ow-br-<job>` UDP/TCP 53 | Only `172.31.0.1:5353` `PinnedDNSStub` allowed (`allow_dns_in`); out-of-scope names return `REFUSED` (`RCODE=5`); all other UDP dropped |
+| Concurrent job isolation | Shared UID/bridge cross-job interference | Host lock & netns | Kernel `flock` with `O_CLOEXEC` + `LOCK_NB` single-job gate; per-job bridge `ow-br-<8hex>`; preflight checks kernel `>= 5.2`, pinned `runsc`, `br_netfilter`, and Docker `iptables` firewall backend |
+| Abort / crash cleanup | Stale `ct state established,related` reuse or orphaned containers | Host `conntrack` + Docker | `Abort` atomically replaces table with drop-only chains and deletes conntrack by `PauseIP` and `JobMark`; `Reap` sweeps orphaned containers, `ow_job_*` tables, `ow-net-*` networks, stale locks, and `PauseIP` conntrack |
+
+## Crash-Window Policy (SIGKILL / Unclean Engine Exit)
+
+If the OrionWeave engine process is terminated with `SIGKILL`, the kernel immediately closes its `flock` file descriptor (`O_CLOEXEC` ensures child processes cannot inherit and hold the lock). Until cleanup runs, any already-running workload container retains access *only* to the job's previously allowed destinations under the existing `ow_job_*` setup ruleset.
+
+**Policy & Maximum Window:**
+1. **Supervisor Watchdog (`<= 5 seconds`):** Production deployments run the engine under a supervisor (`systemd` with `Restart=always`, `RestartSec=2s`, and `ExecStartPre` running startup `Reap()`). Because `flock` is released immediately on `SIGKILL`, `Reap()` sweeps orphaned containers, `ow_job_*` tables, `ow-net-*` networks, and `PauseIP` conntrack entries within **at most 5 seconds** of engine death.
+2. **In-Container Hard Deadline (`<= ToolTimeoutSeconds`, max `600s` fallback):** Every workload container runs with an internal `timeout -k 5 <ToolTimeoutSeconds>` wrapper and `JobController` hard-stop timer, bounding orphaned execution even if the supervisor itself is stopped.
