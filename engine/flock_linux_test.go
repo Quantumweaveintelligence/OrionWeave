@@ -5,7 +5,10 @@ package engine
 import (
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestFlockSingleJobGateAndStaleReap(t *testing.T) {
@@ -64,4 +67,76 @@ func TestFlockSingleJobGateAndStaleReap(t *testing.T) {
 		t.Fatal("expected concurrent racer AcquireJobLock to fail")
 	}
 	_ = l2.Release()
+}
+
+func TestFlockNeverTwoHoldersUnderContention(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "job.lock")
+
+	var holders, maxHolders atomic.Int32
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	enter := func() {
+		n := holders.Add(1)
+		for {
+			m := maxHolders.Load()
+			if n <= m || maxHolders.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(time.Millisecond)
+		holders.Add(-1)
+	}
+
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				l, err := AcquireJobLock(path, "job-"+string(rune('0'+id)))
+				if err != nil {
+					continue
+				}
+				enter()
+				_ = l.Release()
+			}
+		}(i)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_, _ = ReapStaleLock(path, false)
+		}
+	}()
+
+	fi0, _ := os.Stat(path)
+	time.Sleep(2 * time.Second)
+	close(stop)
+	wg.Wait()
+
+	if got := maxHolders.Load(); got > 1 {
+		t.Fatalf("lock held by %d holders at once", got)
+	}
+	if fi0 != nil {
+		fi1, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("lockfile removed: %v", err)
+		}
+		if !os.SameFile(fi0, fi1) {
+			t.Fatal("lockfile inode changed — someone reintroduced os.Remove")
+		}
+	}
 }

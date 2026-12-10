@@ -2,13 +2,18 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"sync"
 	"time"
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
+
+// ErrEngineRecovering is returned by RunJob while ReapWithRetry is retrying.
+var ErrEngineRecovering = errors.New("engine recovering: reap in progress")
 
 var validJobID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
@@ -37,12 +42,15 @@ type JobController struct {
 	gracePeriod time.Duration
 	timerFn     func(d time.Duration, f func()) *time.Timer
 
-	mu       sync.Mutex
-	state    JobState
-	activeID string
-	abortFn  context.CancelFunc
-	aborted  *sync.Once
-	reapErr  error
+	exitFunc func(int)
+
+	mu         sync.Mutex
+	state      JobState
+	activeID   string
+	abortFn    context.CancelFunc
+	aborted    *sync.Once
+	reapErr    error
+	recovering bool
 
 	// leakedJobs tracks jobs where VerifyClean failed.
 	// Controller refuses new jobs until the reaper clears them.
@@ -59,6 +67,7 @@ func NewJobController(sandbox Sandbox, runner ContainerRunner, loader *ManifestL
 		gracePeriod: defaultGracePeriod,
 		timerFn:     time.AfterFunc,
 		state:       JobStateDone,
+		exitFunc:    os.Exit,
 	}
 }
 
@@ -78,6 +87,45 @@ func (c *JobController) Reap(ctx context.Context) ([]string, error) {
 // ReapDryRun returns what Reap would clean without acting.
 func (c *JobController) ReapDryRun(ctx context.Context) ([]string, error) {
 	return c.sandbox.Reap(ctx, true)
+}
+
+// ReapWithRetry attempts Reap up to 3 times with backoff (1s, 5s between attempts).
+// Each attempt has a 15s deadline. During retries, RunJob returns ErrEngineRecovering.
+// If all attempts fail, calls exitFunc(1) so systemd can restart the process.
+// Worst case wall time: ~51s (3×15s attempts + 1s + 5s sleeps).
+func (c *JobController) ReapWithRetry(ctx context.Context) ([]string, error) {
+	delays := []time.Duration{1 * time.Second, 5 * time.Second}
+	var lastErr error
+
+	for attempt := 0; attempt < 3; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		swept, err := c.Reap(attemptCtx)
+		cancel()
+		if err == nil {
+			c.mu.Lock()
+			c.recovering = false
+			c.mu.Unlock()
+			return swept, nil
+		}
+		lastErr = err
+
+		if attempt < 2 {
+			c.mu.Lock()
+			c.recovering = true
+			c.mu.Unlock()
+
+			timer := time.NewTimer(delays[attempt])
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+
+	c.exitFunc(1)
+	return nil, fmt.Errorf("reap failed after 3 attempts, exiting: %w", lastErr)
 }
 
 // RunJob executes a scan job end-to-end. Returns observations and final status.
@@ -177,14 +225,23 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		return nil, fmt.Errorf("create netns: %w", err)
 	}
 
-	// Ensure teardown + verify on any exit after netns creation
-	var teardownErr error
+	// Ensure teardown + verify on any exit after netns creation.
+	// If container Remove failed, skip Teardown (which would delete the nft drop rules)
+	// and mark the job as leaked so the next Reap handles it.
+	removeFailed := false
 	defer func() {
 		c.setState(JobStateTeardown)
-		tErr := c.sandbox.Teardown(context.Background(), job.JobID)
-		if tErr != nil {
-			teardownErr = tErr
+		if removeFailed {
+			c.mu.Lock()
+			c.leakedJobs = append(c.leakedJobs, VerifyCleanFailure{
+				JobID:    job.JobID,
+				LeakedAt: c.nowFn(),
+				Detail:   "container remove failed; nft drop rules preserved",
+			})
+			c.mu.Unlock()
+			return
 		}
+		_ = c.sandbox.Teardown(context.Background(), job.JobID)
 		vErr := c.sandbox.VerifyClean(context.Background(), job.JobID)
 		if vErr != nil {
 			c.mu.Lock()
@@ -195,7 +252,6 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 			})
 			c.mu.Unlock()
 		}
-		_ = teardownErr
 	}()
 
 	// Step 2: Set up nftables
@@ -242,15 +298,25 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		return nil, fmt.Errorf("create container: %w", err)
 	}
 
+	removeContainer := func() error {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer rmCancel()
+		return c.runner.Remove(rmCtx, containerID)
+	}
+
 	if err := c.runner.Start(runCtx, containerID); err != nil {
-		_ = c.runner.Remove(context.Background(), containerID)
+		if rmErr := removeContainer(); rmErr != nil {
+			removeFailed = true
+		}
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("start container: %w", err)
 	}
 
 	result, err := c.runner.Wait(runCtx, containerID)
 	if err != nil {
-		_ = c.runner.Remove(context.Background(), containerID)
+		if rmErr := removeContainer(); rmErr != nil {
+			removeFailed = true
+		}
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("wait container: %w", err)
 	}
@@ -258,12 +324,16 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	const maxStdoutBytes = 50 * 1024 * 1024 // 50 MiB cap
 	stdout, err := c.runner.CaptureStdout(runCtx, containerID, maxStdoutBytes)
 	if err != nil {
-		_ = c.runner.Remove(context.Background(), containerID)
+		if rmErr := removeContainer(); rmErr != nil {
+			removeFailed = true
+		}
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("capture stdout: %w", err)
 	}
 
-	_ = c.runner.Remove(context.Background(), containerID)
+	if rmErr := removeContainer(); rmErr != nil {
+		removeFailed = true
+	}
 
 	if err := c.sandbox.RemoveToolRules(jobCtx, job.JobID, manifest.Name); err != nil {
 		c.setState(JobStateFailed)
@@ -325,6 +395,9 @@ func (c *JobController) acquire(jobID string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.recovering {
+		return ErrEngineRecovering
+	}
 	if c.reapErr != nil {
 		return fmt.Errorf("reap failed; refusing new job: %w", c.reapErr)
 	}

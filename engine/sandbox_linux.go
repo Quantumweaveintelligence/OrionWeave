@@ -474,6 +474,19 @@ func (s *LinuxSandbox) VerifyClean(ctx context.Context, jobID string) error {
 	return nil
 }
 
+// conntrackDeleteErr returns nil when a conntrack -D command succeeded or exited 1
+// with "0 flow entries have been deleted" (no matching flows — normal on clean start).
+// Any other error is returned as-is.
+func conntrackDeleteErr(runErr error, stderr string) error {
+	if runErr == nil {
+		return nil
+	}
+	if strings.Contains(stderr, "0 flow entries have been deleted") {
+		return nil
+	}
+	return fmt.Errorf("%w (%s)", runErr, strings.TrimSpace(stderr))
+}
+
 // Reap sweeps stale orionweave.job=* containers, ow_job_* nft tables, ow-net-* networks,
 // unheld flock files, and PauseIP conntrack entries. Fails closed on errors and holds the
 // job lock during non-dry-run sweeps so concurrent restarts cannot destroy a live job.
@@ -554,8 +567,8 @@ func (s *LinuxSandbox) Reap(ctx context.Context, dryRun bool) ([]string, error) 
 			var stderr bytes.Buffer
 			cmd := exec.CommandContext(ctx, "conntrack", "-D", flag, s.PauseIP.String())
 			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil && !strings.Contains(stderr.String(), "0 flow entries have been deleted") {
-				errs = append(errs, fmt.Errorf("reap conntrack -D %s %s: %w (%s)", flag, s.PauseIP, err, strings.TrimSpace(stderr.String())))
+			if err := conntrackDeleteErr(cmd.Run(), stderr.String()); err != nil {
+				errs = append(errs, fmt.Errorf("reap conntrack -D %s %s: %w", flag, s.PauseIP, err))
 			}
 		}
 	}

@@ -27,6 +27,8 @@ type mockSandbox struct {
 	verifyCalled    atomic.Int32
 	abortOrder      []string
 	createCalled    bool
+	reapErrors      []error
+	reapCallCount   int
 }
 
 func (m *mockSandbox) CreateNetns(_ context.Context, _ string) (string, error) {
@@ -66,22 +68,31 @@ func (m *mockSandbox) VerifyClean(_ context.Context, _ string) error {
 	return m.verifyErr
 }
 func (m *mockSandbox) Reap(_ context.Context, _ bool) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.reapCallCount < len(m.reapErrors) {
+		err := m.reapErrors[m.reapCallCount]
+		m.reapCallCount++
+		return nil, err
+	}
+	m.reapCallCount++
 	return nil, nil
 }
 
 // --- Mock Runner ---
 
 type mockRunner struct {
-	mu            sync.Mutex
-	createErr     error
-	startErr      error
-	waitResult    ContainerResult
-	waitErr       error
-	waitDelay     time.Duration
-	captureData   []byte
-	captureErr    error
-	removeErr     error
-	removeCalled  atomic.Int32
+	mu              sync.Mutex
+	createErr       error
+	startErr        error
+	waitResult      ContainerResult
+	waitErr         error
+	waitDelay       time.Duration
+	captureData     []byte
+	captureErr      error
+	removeErr       error
+	removeCalled    atomic.Int32
+	removeCtxErr    error
 }
 
 func (m *mockRunner) Create(_ context.Context, _ ContainerSpec) (string, error) {
@@ -103,8 +114,11 @@ func (m *mockRunner) Wait(ctx context.Context, _ string) (ContainerResult, error
 func (m *mockRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, error) {
 	return m.captureData, m.captureErr
 }
-func (m *mockRunner) Remove(_ context.Context, _ string) error {
+func (m *mockRunner) Remove(ctx context.Context, _ string) error {
 	m.removeCalled.Add(1)
+	m.mu.Lock()
+	m.removeCtxErr = ctx.Err()
+	m.mu.Unlock()
 	return m.removeErr
 }
 
@@ -531,5 +545,149 @@ func TestStartupReaperCleansOrphans(t *testing.T) {
 	// Mock returns nil, nil — no orphans
 	if cleaned != nil {
 		t.Errorf("expected nil cleaned, got %v", cleaned)
+	}
+}
+
+func TestReapWithRetrySucceedsOnThirdAttempt(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{
+		reapErrors: []error{fmt.Errorf("docker down"), fmt.Errorf("docker down")},
+	}
+	rn := &mockRunner{captureData: []byte("{}")}
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+
+	swept, err := c.ReapWithRetry(context.Background())
+	if err != nil {
+		t.Fatalf("expected ReapWithRetry to succeed on attempt 3, got: %v", err)
+	}
+	_ = swept
+
+	sb.mu.Lock()
+	count := sb.reapCallCount
+	sb.mu.Unlock()
+	if count != 3 {
+		t.Fatalf("expected 3 Reap attempts, got %d", count)
+	}
+
+	// RunJob should work after recovery.
+	_, jobErr := c.RunJob(context.Background(), testJob(), testScope(false))
+	if jobErr != nil {
+		t.Fatalf("RunJob after successful retry should work, got: %v", jobErr)
+	}
+}
+
+func TestReapWithRetryReturnsRecoveringDuringRetry(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{
+		reapErrors: []error{fmt.Errorf("fail1"), fmt.Errorf("fail2"), fmt.Errorf("fail3")},
+	}
+	rn := &mockRunner{}
+	var exitCode atomic.Int32
+	exitCode.Store(-1)
+	c := testController(sb, rn, nil)
+	c.exitFunc = func(code int) { exitCode.Store(int32(code)) }
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.ReapWithRetry(context.Background())
+		done <- err
+	}()
+
+	// Wait briefly for first attempt to fail and recovering flag to be set.
+	time.Sleep(200 * time.Millisecond)
+	_, jobErr := c.RunJob(context.Background(), testJob(), testScope(false))
+	if jobErr != ErrEngineRecovering {
+		t.Fatalf("expected ErrEngineRecovering during retry, got: %v", jobErr)
+	}
+
+	err := <-done
+	if err == nil {
+		t.Fatal("expected error from ReapWithRetry after exhaustion")
+	}
+	if exitCode.Load() != 1 {
+		t.Fatalf("expected exitFunc(1), got %d", exitCode.Load())
+	}
+}
+
+func TestRunJobTimeoutRemoveGetsLiveContext(t *testing.T) {
+	dir := t.TempDir()
+	writeManifest(t, dir, "httpx", `name: httpx
+version: "1.6.10"
+image: "projectdiscovery/httpx"
+image_digest: "sha256:2d5b7a7d8bb4e590da4ad1a1674f9b95db5ab6f69b605d123df7e210ea91a64b"
+command_template: ["-l", "/work/targets.txt", "-json"]
+input_type: urls
+timeout_sec: 1
+cpu_limit: "1.0"
+mem_limit: "512m"
+output_format: jsonl
+tier: safe-active
+engine_family: projectdiscovery-httpx
+speaks_http: true
+needs_tls_passthrough: false
+licence: MIT
+`)
+	sb := &mockSandbox{}
+	rn := &mockRunner{
+		waitDelay:   10 * time.Second,
+		captureData: []byte("{}"),
+	}
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	loader := NewManifestLoader(dir)
+	c := NewJobController(sb, rn, loader, 8080)
+	c.gracePeriod = 50 * time.Millisecond
+	c.nowFn = func() time.Time { return now }
+
+	start := time.Now()
+	_, err := c.RunJob(context.Background(), testJob(), testScope(false))
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected RunJob to fail on timeout")
+	}
+
+	if elapsed > 5*time.Second {
+		t.Fatalf("RunJob took %v; expected return within ~1s timeout", elapsed)
+	}
+	if rn.removeCalled.Load() < 1 {
+		t.Fatal("Remove was not called after timeout")
+	}
+	rn.mu.Lock()
+	ctxErr := rn.removeCtxErr
+	rn.mu.Unlock()
+	if ctxErr != nil {
+		t.Fatalf("Remove received cancelled context (err=%v), expected live context", ctxErr)
+	}
+}
+
+func TestRunJobRemoveFailureTaintsJob(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{}
+	rn := &mockRunner{
+		removeErr:   fmt.Errorf("docker daemon hung"),
+		captureData: []byte("{}"),
+	}
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+
+	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
+
+	// Teardown should have been skipped (removeFailed) and job marked leaked.
+	c.mu.Lock()
+	leaked := len(c.leakedJobs)
+	teardownCount := sb.teardownCalled.Load()
+	c.mu.Unlock()
+
+	if leaked == 0 {
+		t.Fatal("expected job to be tainted (leakedJobs), got 0")
+	}
+	if teardownCount != 0 {
+		t.Fatalf("Teardown should not have been called when Remove failed, got %d calls", teardownCount)
+	}
+
+	// Next RunJob should be refused (leaked resources).
+	_, err := c.RunJob(context.Background(), testJob(), testScope(false))
+	if err == nil {
+		t.Fatal("expected RunJob to be refused after tainted job")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -867,5 +868,116 @@ func TestLinuxVAPTReapFailsClosedOnMissingBinary(t *testing.T) {
 	sb.LockPath = filepath.Join(t.TempDir(), "reap-fail.lock")
 	if _, err := sb.Reap(context.Background(), false); err == nil {
 		t.Fatal("expected Reap to fail closed when docker/nft/conntrack are unavailable")
+	}
+}
+
+// TestLinuxVAPTReapNftSurvivesContainerRemoveFailure proves that when docker rm -f
+// fails during Reap, the nft table is NOT deleted (fail-closed: drop rules stay).
+func TestLinuxVAPTReapNftSurvivesContainerRemoveFailure(t *testing.T) {
+	requireRootUnshare(t)
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not found")
+	}
+
+	table := "ow_job_vapt07test"
+	ctrName := fmt.Sprintf("ow-vapt07-%d", time.Now().UnixNano())
+
+	// Seed an nft table with a drop chain.
+	nftRules := fmt.Sprintf("create table inet %s\ntable inet %s {\n  chain fwd {\n    type filter hook forward priority -10; policy accept;\n    drop\n  }\n}\n", table, table)
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(nftRules)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed nft table: %v (%s)", err, out)
+	}
+	defer func() { _ = exec.Command("nft", "delete", "table", "inet", table).Run() }()
+
+	// Seed a labeled container that Reap will find.
+	out, err := exec.Command("docker", "run", "-d", "--name", ctrName,
+		"--label", "orionweave.job=vapt07test",
+		"alpine:latest", "sleep", "300").CombinedOutput()
+	if err != nil {
+		t.Fatalf("seed container: %v (%s)", err, out)
+	}
+	ctrID := strings.TrimSpace(string(out))
+	defer func() { _ = exec.Command("docker", "rm", "-f", ctrID).Run() }()
+
+	// Create a PATH shim: a docker wrapper that fails on "rm" subcommand.
+	shimDir := t.TempDir()
+	realDocker, _ := exec.LookPath("docker")
+	shimScript := fmt.Sprintf("#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"rm\" ]; then\n    echo \"shim: docker rm blocked\" >&2\n    exit 1\n  fi\ndone\nexec %q \"$@\"\n", realDocker)
+	shimPath := filepath.Join(shimDir, "docker")
+	if err := os.WriteFile(shimPath, []byte(shimScript), 0o755); err != nil {
+		t.Fatalf("write docker shim: %v", err)
+	}
+
+	// Build PATH with shim first, then original PATH minus the real docker dir.
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", shimDir+":"+origPath)
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "vapt07.lock")
+
+	_, reapErr := sb.Reap(context.Background(), false)
+	if reapErr == nil {
+		t.Fatal("expected Reap to return error when docker rm fails")
+	}
+
+	// Restore PATH for verification commands.
+	t.Setenv("PATH", origPath)
+
+	// Assert nft table survived (drop rules still in place).
+	if out, err := exec.Command("nft", "list", "table", "inet", table).CombinedOutput(); err != nil {
+		t.Fatalf("nft table %s was deleted despite container removal failure: %v (%s)", table, err, out)
+	}
+
+	// Assert container is still present.
+	psOut, err := exec.Command("docker", "ps", "-aq", "--filter", "id="+ctrID).Output()
+	if err != nil || strings.TrimSpace(string(psOut)) == "" {
+		t.Fatalf("container %s was removed despite docker rm failure", ctrID)
+	}
+}
+
+// TestLinuxVAPTReapConntrackCleanStartNoError proves that Reap on a clean system
+// (no stale conntrack entries) returns nil, not an error from conntrack -D exit code 1.
+func TestLinuxVAPTReapConntrackCleanStartNoError(t *testing.T) {
+	requireRootUnshare(t)
+	if _, err := exec.LookPath("conntrack"); err != nil {
+		t.Skip("conntrack not found")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not found")
+	}
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "clean-reap.lock")
+	_, err := sb.Reap(context.Background(), false)
+	if err != nil {
+		t.Fatalf("Reap on clean system should return nil error, got: %v", err)
+	}
+}
+
+func TestConntrackDeleteErrFilter(t *testing.T) {
+	cases := []struct {
+		name    string
+		runErr  error
+		stderr  string
+		wantErr bool
+	}{
+		{"exit-0 success", nil, "", false},
+		{"zero-entries exit-1", errors.New("exit status 1"), "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.", false},
+		{"real-error exit-1", errors.New("exit status 1"), "conntrack v1.4.8 (conntrack-tools): Operation failed: Permission denied", true},
+		{"module-missing", errors.New("exit status 1"), "conntrack v1.4.8: Can't open netfilter socket: Protocol not supported", true},
+		{"empty-stderr", errors.New("exit status 1"), "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := conntrackDeleteErr(tc.runErr, tc.stderr)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("expected nil error, got: %v", err)
+			}
+		})
 	}
 }
