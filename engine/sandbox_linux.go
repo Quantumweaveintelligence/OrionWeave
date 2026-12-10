@@ -374,15 +374,19 @@ func (s *LinuxSandbox) Abort(ctx context.Context, jobID string) error {
 
 // ReleaseLock releases the per-job flock without tearing down containers or nft tables.
 // The job entry stays in the map so Abort and VerifyClean still work.
+// Idempotent: safe to call after Teardown or after a previous ReleaseLock.
 func (s *LinuxSandbox) ReleaseLock(jobID string) error {
 	s.mu.Lock()
 	st, ok := s.jobs[jobID]
-	s.mu.Unlock()
 	if !ok {
+		s.mu.Unlock()
 		return nil
 	}
-	if st.lock != nil {
-		return st.lock.Release()
+	lock := st.lock
+	st.lock = nil
+	s.mu.Unlock()
+	if lock != nil {
+		return lock.Release()
 	}
 	return nil
 }
@@ -392,13 +396,14 @@ func (s *LinuxSandbox) ReleaseLock(jobID string) error {
 func (s *LinuxSandbox) Teardown(ctx context.Context, jobID string) error {
 	s.mu.Lock()
 	st, ok := s.jobs[jobID]
-	if ok {
-		delete(s.jobs, jobID)
-	}
-	s.mu.Unlock()
 	if !ok {
+		s.mu.Unlock()
 		return nil
 	}
+	delete(s.jobs, jobID)
+	lock := st.lock
+	st.lock = nil
+	s.mu.Unlock()
 
 	if cidsOut, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=orionweave.job="+jobID).Output(); err == nil {
 		for _, cid := range strings.Fields(string(cidsOut)) {
@@ -415,8 +420,8 @@ func (s *LinuxSandbox) Teardown(ctx context.Context, jobID string) error {
 		}
 	}
 	_ = exec.CommandContext(ctx, "docker", "network", "rm", st.netName).Run()
-	if st.lock != nil {
-		_ = st.lock.Release()
+	if lock != nil {
+		_ = lock.Release()
 	}
 	return nil
 }

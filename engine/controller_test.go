@@ -1,9 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,9 +33,12 @@ type mockSandbox struct {
 	abortOrder      []string
 	createCalled    bool
 	reapErrors          []error
+	reapSwept           []string
 	reapCallCount       int
 	reapConcurrent      int32
 	reapMaxConcurrent   int32
+	abortHook       func()
+	verifyHook      func()
 }
 
 func (m *mockSandbox) CreateNetns(_ context.Context, _ string) (string, error) {
@@ -59,7 +66,11 @@ func (m *mockSandbox) Abort(_ context.Context, _ string) error {
 	m.abortCalled.Add(1)
 	m.mu.Lock()
 	m.abortOrder = append(m.abortOrder, "abort")
+	hook := m.abortHook
 	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return m.abortErr
 }
 func (m *mockSandbox) Teardown(_ context.Context, _ string) error {
@@ -73,7 +84,11 @@ func (m *mockSandbox) VerifyClean(_ context.Context, _ string) error {
 	m.verifyCalled.Add(1)
 	m.mu.Lock()
 	m.abortOrder = append(m.abortOrder, "verify")
+	hook := m.verifyHook
 	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return m.verifyErr
 }
 func (m *mockSandbox) Reap(_ context.Context, _ bool) ([]string, error) {
@@ -94,7 +109,7 @@ func (m *mockSandbox) Reap(_ context.Context, _ bool) ([]string, error) {
 		return nil, err
 	}
 	m.reapCallCount++
-	return nil, nil
+	return m.reapSwept, nil
 }
 
 // --- Mock Runner ---
@@ -190,39 +205,189 @@ func testController(sb *mockSandbox, rn *mockRunner, nowFn func() time.Time) *Jo
 	loader := NewManifestLoader("testdata")
 	c := NewJobController(sb, rn, loader, 8080)
 	c.gracePeriod = 50 * time.Millisecond // fast for tests
+	c.exitFunc = func(_ int) {}           // prevent os.Exit in tests
 	if nowFn != nil {
 		c.nowFn = nowFn
 	}
 	return c
 }
 
+func startTestController(t *testing.T, c *JobController) {
+	t.Helper()
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+}
+
 func setupTestManifest(t *testing.T) {
 	t.Helper()
-	writeManifest(t, "testdata", "httpx", validManifestYAML)
-	t.Cleanup(func() {
-		_ = removeAll("testdata")
-	})
+	if _, err := os.Stat("testdata/httpx/manifest.yaml"); err == nil {
+		return
+	}
+	dir := t.TempDir()
+	writeManifest(t, dir, "httpx", validManifestYAML)
 }
 
-func removeAll(path string) error {
-	return fmt.Errorf("not removed: %s", path) // placeholder; os.RemoveAll in real code
+// --- Engine State Machine Tests ---
+
+func TestRunJobBeforeStartRefused(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{}
+	rn := &mockRunner{}
+	c := testController(sb, rn, nil)
+
+	_, err := c.RunJob(context.Background(), testJob(), testScope(false))
+	if !errors.Is(err, ErrEngineNotStarted) {
+		t.Fatalf("expected ErrEngineNotStarted, got: %v", err)
+	}
 }
 
-// --- Tests ---
+func TestStartWithFailingReapRefusesJobs(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{
+		reapErrors: []error{fmt.Errorf("fail1"), fmt.Errorf("fail2"), fmt.Errorf("fail3")},
+	}
+	rn := &mockRunner{}
+	var exitCode atomic.Int32
+	exitCode.Store(-1)
+	c := testController(sb, rn, nil)
+	c.exitFunc = func(code int) { exitCode.Store(int32(code)) }
+
+	err := c.Start(context.Background())
+	if err == nil {
+		t.Fatal("expected Start to fail")
+	}
+	if exitCode.Load() != 1 {
+		t.Fatalf("expected exitFunc(1), got %d", exitCode.Load())
+	}
+	if c.GetEngineState() != EngineTainted {
+		t.Fatalf("expected EngineTainted after failed Start, got %v", c.GetEngineState())
+	}
+	_, jobErr := c.RunJob(context.Background(), testJob(), testScope(false))
+	if jobErr == nil {
+		t.Fatal("RunJob must be refused after failed Start")
+	}
+	if errors.Is(jobErr, ErrEngineNotStarted) {
+		t.Fatal("should be tainted error, not ErrEngineNotStarted")
+	}
+}
+
+func TestStartIdempotent(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	sb := &mockSandbox{reapSwept: []string{"container:orphan-1", "nft:ow_job_deadbeef"}}
+	rn := &mockRunner{}
+	c := testController(sb, rn, nil)
+
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "container:orphan-1") || !strings.Contains(logBuf.String(), "nft:ow_job_deadbeef") {
+		t.Fatalf("expected Start log to include swept orphan IDs, got %q", logBuf.String())
+	}
+	if c.GetEngineState() != EngineReady {
+		t.Fatalf("expected EngineReady, got %v", c.GetEngineState())
+	}
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatalf("second Start: %v", err)
+	}
+	if c.GetEngineState() != EngineReady {
+		t.Fatalf("expected EngineReady after double Start, got %v", c.GetEngineState())
+	}
+
+	sb.mu.Lock()
+	count := sb.reapCallCount
+	sb.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("expected 1 Reap call (from first Start), got %d", count)
+	}
+}
+
+func TestStartCancelRevertsToUnstarted(t *testing.T) {
+	sb := &mockSandbox{
+		reapErrors: []error{fmt.Errorf("fail1")},
+	}
+	rn := &mockRunner{}
+	var exitCalled atomic.Int32
+	c := testController(sb, rn, nil)
+	c.exitFunc = func(_ int) { exitCalled.Add(1) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel during the 1-second backoff after first attempt.
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+
+	err := c.Start(ctx)
+	if err == nil {
+		t.Fatal("expected error from cancelled Start")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+	if exitCalled.Load() != 0 {
+		t.Fatal("exitFunc must not be called on cancel")
+	}
+	if c.GetEngineState() != EngineUnstarted {
+		t.Fatalf("expected EngineUnstarted after cancel, got %v", c.GetEngineState())
+	}
+
+	// Second Start with live context should reach Ready.
+	sb.mu.Lock()
+	sb.reapErrors = nil
+	sb.reapCallCount = 0
+	sb.mu.Unlock()
+
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatalf("second Start should succeed: %v", err)
+	}
+	if c.GetEngineState() != EngineReady {
+		t.Fatalf("expected EngineReady after retry, got %v", c.GetEngineState())
+	}
+}
+
+func TestReapWithRetryAlreadyReadyNoReapCalls(t *testing.T) {
+	sb := &mockSandbox{}
+	rn := &mockRunner{}
+	c := testController(sb, rn, nil)
+	startTestController(t, c)
+
+	sb.mu.Lock()
+	countBefore := sb.reapCallCount
+	sb.mu.Unlock()
+
+	swept, err := c.ReapWithRetry(context.Background())
+	if err != nil {
+		t.Fatalf("expected nil error for Ready engine, got: %v", err)
+	}
+	if swept != nil {
+		t.Fatalf("expected nil swept, got: %v", swept)
+	}
+
+	sb.mu.Lock()
+	countAfter := sb.reapCallCount
+	sb.mu.Unlock()
+	if countAfter != countBefore {
+		t.Fatalf("expected no additional Reap calls, got %d more", countAfter-countBefore)
+	}
+}
+
+// --- Existing Tests Adapted ---
 
 func TestHardStopTrueAborts(t *testing.T) {
 	setupTestManifest(t)
 	sb := &mockSandbox{}
 	rn := &mockRunner{waitDelay: 5 * time.Second}
 
-	now := time.Date(2026, 12, 9, 23, 59, 59, 0, time.UTC)
-	c := testController(sb, rn, func() time.Time { return now })
+	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
+	startTestController(t, c)
 
-	// Window ends in 100ms from "now", but time.AfterFunc uses real clock.
-	// Set window end to 100ms from real now.
 	scope := testScope(true)
 	scope.Limits.Window.End = time.Now().Add(100 * time.Millisecond).UTC().Format(time.RFC3339Nano)
-	c.nowFn = func() time.Time { return time.Now().UTC() }
 
 	_, err := c.RunJob(context.Background(), testJob(), scope)
 	if err == nil {
@@ -242,32 +407,29 @@ func TestHardStopFalseDrainsFirst(t *testing.T) {
 	scope.Limits.Window.End = time.Now().Add(100 * time.Millisecond).UTC().Format(time.RFC3339Nano)
 
 	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
+	startTestController(t, c)
 
 	_, err := c.RunJob(context.Background(), testJob(), scope)
 	if err == nil {
 		t.Fatal("expected error after drain+abort")
 	}
-
-	// Should have entered draining state before aborting.
-	// Abort happens after grace period.
 	if sb.abortCalled.Load() == 0 {
 		t.Error("abort was not called after grace period")
 	}
 }
 
 func TestHardStopMissingDefaultsFalse(t *testing.T) {
-	// Go bool zero value is false. Schema requires hard_stop, but if
-	// unmarshaled from JSON without it, bool defaults false = drain mode.
-	// The controller does not override this to true; the schema is the gate.
 	setupTestManifest(t)
 	sb := &mockSandbox{}
 	rn := &mockRunner{captureData: []byte(`{}`)}
 
 	scope := testScope(false)
-	scope.Limits.HardStop = false // explicit
+	scope.Limits.HardStop = false
 	scope.Limits.Window.End = time.Now().Add(10 * time.Second).UTC().Format(time.RFC3339Nano)
 
 	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
+	startTestController(t, c)
+
 	_, err := c.RunJob(context.Background(), testJob(), scope)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -280,9 +442,11 @@ func TestToolTierRejected(t *testing.T) {
 	rn := &mockRunner{}
 
 	scope := testScope(true)
-	scope.TiersAllowed = []contracts.Tier{contracts.TierPassive} // only passive
+	scope.TiersAllowed = []contracts.Tier{contracts.TierPassive}
 
 	c := testController(sb, rn, nil)
+	startTestController(t, c)
+
 	_, err := c.RunJob(context.Background(), testJob(), scope)
 	if err == nil {
 		t.Fatal("expected error for disallowed tier")
@@ -310,6 +474,10 @@ needs_tls_passthrough: false
 	rn := &mockRunner{}
 	loader := NewManifestLoader(dir)
 	c := NewJobController(sb, rn, loader, 8080)
+	c.exitFunc = func(_ int) {}
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
 
 	job := testJob()
 	job.Tool = "nodigest"
@@ -332,6 +500,8 @@ func TestToolTimeoutKillsContainer(t *testing.T) {
 	scope.Limits.Window.End = time.Now().Add(200 * time.Millisecond).UTC().Format(time.RFC3339Nano)
 
 	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
+	startTestController(t, c)
+
 	_, err := c.RunJob(context.Background(), testJob(), scope)
 	if err == nil {
 		t.Fatal("expected error from timeout")
@@ -345,7 +515,7 @@ func TestTeardownAfterCrash(t *testing.T) {
 	setupTestManifest(t)
 	sb := &mockSandbox{}
 	rn := &mockRunner{
-		waitResult: ContainerResult{ExitCode: 137}, // OOM killed
+		waitResult:  ContainerResult{ExitCode: 137},
 		captureData: []byte(""),
 	}
 
@@ -353,6 +523,8 @@ func TestTeardownAfterCrash(t *testing.T) {
 	scope.Limits.Window.End = time.Now().Add(10 * time.Second).UTC().Format(time.RFC3339Nano)
 
 	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
+	startTestController(t, c)
+
 	_, err := c.RunJob(context.Background(), testJob(), scope)
 	if err == nil {
 		t.Fatal("expected error from non-zero exit")
@@ -365,21 +537,44 @@ func TestTeardownAfterCrash(t *testing.T) {
 	}
 }
 
-func TestLeakDetection(t *testing.T) {
+func TestVerifyCleanFailureRefusesNextJob(t *testing.T) {
 	setupTestManifest(t)
-	sb := &mockSandbox{verifyErr: fmt.Errorf("netns ow-test-job-1 still exists")}
+	sb := &mockSandbox{
+		verifyErr: fmt.Errorf("netns ow-test-job-1 still exists"),
+	}
 	rn := &mockRunner{captureData: []byte(`{}`)}
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+	startTestController(t, c)
 
-	scope := testScope(true)
-	scope.Limits.Window.End = time.Now().Add(10 * time.Second).UTC().Format(time.RFC3339Nano)
+	// After Start, reset mock so recovery attempt 1 fails (adds delay) and attempt 2 succeeds.
+	sb.mu.Lock()
+	sb.reapErrors = []error{fmt.Errorf("docker slow")}
+	sb.reapCallCount = 0
+	sb.mu.Unlock()
 
-	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
-	_, _ = c.RunJob(context.Background(), testJob(), scope)
+	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
 
-	// Now try to run another job — should be rejected due to leaked resources
-	_, err := c.RunJob(context.Background(), testJob(), scope)
-	if err == nil {
-		t.Fatal("expected error: controller should refuse jobs after leak")
+	// During recovery, RunJob should be refused.
+	time.Sleep(200 * time.Millisecond)
+	_, jobErr := c.RunJob(context.Background(), testJob(), testScope(false))
+	if !errors.Is(jobErr, ErrEngineRecovering) {
+		t.Fatalf("expected ErrEngineRecovering during recovery, got: %v", jobErr)
+	}
+
+	c.Wait()
+
+	if c.GetEngineState() != EngineReady {
+		t.Fatalf("expected EngineReady after recovery, got %v", c.GetEngineState())
+	}
+
+	// After recovery, RunJob should work.
+	sb.mu.Lock()
+	sb.verifyErr = nil
+	sb.mu.Unlock()
+	_, err := c.RunJob(context.Background(), testJob(), testScope(false))
+	if err != nil {
+		t.Fatalf("RunJob after recovery should work, got: %v", err)
 	}
 }
 
@@ -392,11 +587,9 @@ func TestHTTPToolGetsProxyRedirect(t *testing.T) {
 	scope.Limits.Window.End = time.Now().Add(10 * time.Second).UTC().Format(time.RFC3339Nano)
 
 	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
-	_, _ = c.RunJob(context.Background(), testJob(), scope)
+	startTestController(t, c)
 
-	// The AddToolRules call receives the manifest with speaks_http=true.
-	// The mock doesn't check this, but the real implementation will add redirect rules.
-	// Verified by integration tests on Linux.
+	_, _ = c.RunJob(context.Background(), testJob(), scope)
 }
 
 func TestConcurrentAbortSafe(t *testing.T) {
@@ -408,6 +601,7 @@ func TestConcurrentAbortSafe(t *testing.T) {
 	scope.Limits.Window.End = time.Now().Add(50 * time.Millisecond).UTC().Format(time.RFC3339Nano)
 
 	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
+	startTestController(t, c)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -416,11 +610,8 @@ func TestConcurrentAbortSafe(t *testing.T) {
 		_, _ = c.RunJob(context.Background(), testJob(), scope)
 	}()
 
-	// Wait for job to start, then try concurrent abort via context cancel
 	time.Sleep(20 * time.Millisecond)
-
 	wg.Wait()
-	// sync.Once prevents double abort. No panic means pass.
 	if sb.abortCalled.Load() > 1 {
 		t.Error("abort should not be called more than once")
 	}
@@ -432,6 +623,7 @@ func TestJobIDValidation(t *testing.T) {
 		sb := &mockSandbox{}
 		rn := &mockRunner{}
 		c := testController(sb, rn, nil)
+		startTestController(t, c)
 
 		job := testJob()
 		job.JobID = id
@@ -452,6 +644,7 @@ func TestConcurrentJobRejected(t *testing.T) {
 	scope.Limits.Window.End = time.Now().Add(10 * time.Second).UTC().Format(time.RFC3339Nano)
 
 	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
+	startTestController(t, c)
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
@@ -463,7 +656,7 @@ func TestConcurrentJobRejected(t *testing.T) {
 		errs <- err
 	}()
 
-	time.Sleep(50 * time.Millisecond) // let first job start
+	time.Sleep(50 * time.Millisecond)
 
 	go func() {
 		defer wg.Done()
@@ -482,7 +675,6 @@ func TestConcurrentJobRejected(t *testing.T) {
 			rejections++
 		}
 	}
-	// At least one should fail (the concurrent one, possibly both due to timing)
 	if rejections == 0 {
 		t.Error("expected at least one concurrent job to be rejected")
 	}
@@ -494,16 +686,17 @@ func TestAbortSequenceOrder(t *testing.T) {
 	rn := &mockRunner{waitDelay: 5 * time.Second}
 
 	scope := testScope(true)
-	scope.Limits.Window.End = time.Now().Add(50 * time.Millisecond).UTC().Format(time.RFC3339Nano)
+	scope.Limits.Window.End = time.Now().Add(200 * time.Millisecond).UTC().Format(time.RFC3339Nano)
 
 	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
+	startTestController(t, c)
+
 	_, _ = c.RunJob(context.Background(), testJob(), scope)
 
 	sb.mu.Lock()
 	order := sb.abortOrder
 	sb.mu.Unlock()
 
-	// Expected: abort (step 1), then teardown (steps 2-4), then verify (step 5)
 	if len(order) < 3 {
 		t.Fatalf("expected at least 3 operations, got %v", order)
 	}
@@ -542,27 +735,14 @@ func TestWindowAlreadyEnded(t *testing.T) {
 	rn := &mockRunner{}
 
 	scope := testScope(true)
-	scope.Limits.Window.End = "2020-01-01T00:00:00Z" // past
+	scope.Limits.Window.End = "2020-01-01T00:00:00Z"
 
 	c := testController(sb, rn, func() time.Time { return time.Now().UTC() })
+	startTestController(t, c)
+
 	_, err := c.RunJob(context.Background(), testJob(), scope)
 	if err == nil {
 		t.Fatal("expected error for expired window")
-	}
-}
-
-func TestStartupReaperCleansOrphans(t *testing.T) {
-	sb := &mockSandbox{}
-	rn := &mockRunner{}
-	c := testController(sb, rn, nil)
-
-	cleaned, err := c.Reap(context.Background())
-	if err != nil {
-		t.Fatalf("reap failed: %v", err)
-	}
-	// Mock returns nil, nil — no orphans
-	if cleaned != nil {
-		t.Errorf("expected nil cleaned, got %v", cleaned)
 	}
 }
 
@@ -586,6 +766,10 @@ func TestReapWithRetrySucceedsOnThirdAttempt(t *testing.T) {
 	sb.mu.Unlock()
 	if count != 3 {
 		t.Fatalf("expected 3 Reap attempts, got %d", count)
+	}
+
+	if c.GetEngineState() != EngineReady {
+		t.Fatalf("expected EngineReady after successful recovery, got %v", c.GetEngineState())
 	}
 
 	// RunJob should work after recovery.
@@ -612,7 +796,7 @@ func TestReapWithRetryReturnsRecoveringDuringRetry(t *testing.T) {
 		done <- err
 	}()
 
-	// Wait briefly for first attempt to fail and recovering flag to be set.
+	// Wait briefly for first attempt to fail and recovering state to be set.
 	time.Sleep(200 * time.Millisecond)
 	_, jobErr := c.RunJob(context.Background(), testJob(), testScope(false))
 	if jobErr != ErrEngineRecovering {
@@ -627,25 +811,24 @@ func TestReapWithRetryReturnsRecoveringDuringRetry(t *testing.T) {
 		t.Fatalf("expected exitFunc(1), got %d", exitCode.Load())
 	}
 
-	// Post-exhaustion: recovering must be false, reapErr must be set permanently.
 	c.mu.Lock()
-	isRecovering := c.recovering
+	es := c.engineState
 	reapErr := c.reapErr
 	c.mu.Unlock()
-	if isRecovering {
-		t.Fatal("recovering must be false after exhaustion")
+	if es != EngineTainted {
+		t.Fatalf("expected EngineTainted after exhaustion, got %v", es)
 	}
 	if reapErr == nil {
 		t.Fatal("reapErr must be set permanently after exhaustion")
 	}
 
-	// RunJob must be refused with permanent error, not ErrEngineRecovering.
+	// RunJob must be refused with tainted error, not ErrEngineRecovering.
 	_, jobErr2 := c.RunJob(context.Background(), testJob(), testScope(false))
 	if jobErr2 == nil {
 		t.Fatal("RunJob must be refused after exhaustion")
 	}
 	if errors.Is(jobErr2, ErrEngineRecovering) {
-		t.Fatal("post-exhaustion RunJob should return permanent reapErr, not ErrEngineRecovering")
+		t.Fatal("post-exhaustion RunJob should return tainted error, not ErrEngineRecovering")
 	}
 }
 
@@ -678,10 +861,10 @@ func TestReapWithRetryConcurrentCallsNeverOverlap(t *testing.T) {
 	}
 
 	c.mu.Lock()
-	isRecovering := c.recovering
+	es := c.engineState
 	c.mu.Unlock()
-	if isRecovering {
-		t.Fatal("recovering must be false after all ReapWithRetry calls complete")
+	if es == EngineRecovering {
+		t.Fatal("engine must not be Recovering after all ReapWithRetry calls complete")
 	}
 }
 
@@ -712,7 +895,9 @@ licence: MIT
 	loader := NewManifestLoader(dir)
 	c := NewJobController(sb, rn, loader, 8080)
 	c.gracePeriod = 50 * time.Millisecond
+	c.exitFunc = func(_ int) {}
 	c.nowFn = func() time.Time { return now }
+	startTestController(t, c)
 
 	start := time.Now()
 	_, err := c.RunJob(context.Background(), testJob(), testScope(false))
@@ -744,13 +929,12 @@ func TestRunJobRemoveFailureTaintsJob(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
 	c := testController(sb, rn, func() time.Time { return now })
+	startTestController(t, c)
 
 	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
 
-	// Wait briefly for the recovery goroutine to run Reap (mock Reap succeeds).
-	time.Sleep(200 * time.Millisecond)
+	c.Wait()
 
-	// Abort must have been called; Teardown must not.
 	if sb.abortCalled.Load() < 1 {
 		t.Fatal("expected Abort to be called on taint path")
 	}
@@ -758,7 +942,6 @@ func TestRunJobRemoveFailureTaintsJob(t *testing.T) {
 		t.Fatalf("Teardown should not have been called when Remove failed, got %d calls", sb.teardownCalled.Load())
 	}
 
-	// Abort order: abort must precede releaseLock.
 	sb.mu.Lock()
 	order := append([]string{}, sb.abortOrder...)
 	sb.mu.Unlock()
@@ -775,15 +958,17 @@ func TestRunJobRemoveFailureTaintsJob(t *testing.T) {
 		t.Fatalf("expected abort before releaseLock, got order: %v", order)
 	}
 
-	// Recovery goroutine should have cleared leakedJobs via successful Reap.
 	c.mu.Lock()
 	leaked := len(c.leakedJobs)
+	es := c.engineState
 	c.mu.Unlock()
 	if leaked != 0 {
 		t.Fatalf("expected leakedJobs cleared by recovery Reap, got %d", leaked)
 	}
+	if es != EngineReady {
+		t.Fatalf("expected EngineReady after recovery, got %v", es)
+	}
 
-	// RunJob should work again after recovery.
 	rn.mu.Lock()
 	rn.removeErr = nil
 	rn.mu.Unlock()
@@ -806,9 +991,12 @@ func TestRunJobRemoveFailureAbortFailsExitsImmediately(t *testing.T) {
 	exitCode.Store(-1)
 	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
 	c := testController(sb, rn, func() time.Time { return now })
+	startTestController(t, c)
 	c.exitFunc = func(code int) { exitCode.Store(int32(code)) }
 
 	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
+
+	c.Wait()
 
 	if exitCode.Load() != 1 {
 		t.Fatalf("expected exitFunc(1) on Abort failure, got %d", exitCode.Load())
@@ -822,8 +1010,150 @@ func TestRunJobRemoveFailureAbortFailsExitsImmediately(t *testing.T) {
 
 	c.mu.Lock()
 	leaked := len(c.leakedJobs)
+	es := c.engineState
 	c.mu.Unlock()
 	if leaked == 0 {
 		t.Fatal("expected job tainted even when Abort fails")
+	}
+	if es != EngineTainted {
+		t.Fatalf("expected EngineTainted, got %v", es)
+	}
+
+	// No reapOnce calls beyond the initial Start.
+	sb.mu.Lock()
+	reapCalls := sb.reapCallCount
+	sb.mu.Unlock()
+	if reapCalls != 1 {
+		t.Fatalf("expected 1 reapOnce call (from Start), got %d", reapCalls)
+	}
+}
+
+// --- Taint Recovery Tests ---
+
+func TestTaintRecoveryWithActiveIDStillSet(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{}
+	rn := &mockRunner{
+		removeErr:   fmt.Errorf("docker daemon hung"),
+		captureData: []byte("{}"),
+	}
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+	startTestController(t, c)
+
+	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
+	c.Wait()
+
+	if c.GetEngineState() != EngineReady {
+		t.Fatalf("expected EngineReady after taint recovery, got %v (wedged on activeID?)", c.GetEngineState())
+	}
+}
+
+func TestTaintRecoveryExhaustsAndExits(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{}
+	rn := &mockRunner{
+		removeErr:   fmt.Errorf("docker daemon hung"),
+		captureData: []byte("{}"),
+	}
+	var exitCode atomic.Int32
+	exitCode.Store(-1)
+	var stateAtExit atomic.Int32
+	stateAtExit.Store(-1)
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+	startTestController(t, c)
+	c.exitFunc = func(code int) {
+		stateAtExit.Store(int32(c.GetEngineState()))
+		exitCode.Store(int32(code))
+	}
+
+	// After Start, set all future Reap calls to fail.
+	sb.mu.Lock()
+	sb.reapErrors = []error{fmt.Errorf("fail1"), fmt.Errorf("fail2"), fmt.Errorf("fail3")}
+	sb.reapCallCount = 0
+	sb.mu.Unlock()
+
+	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
+	c.Wait()
+
+	if exitCode.Load() != 1 {
+		t.Fatalf("expected exitFunc(1) after recovery exhaustion, got %d", exitCode.Load())
+	}
+	if EngineState(stateAtExit.Load()) != EngineTainted || c.GetEngineState() != EngineTainted {
+		t.Fatalf("expected EngineTainted at and after exit, got atExit=%v final=%v", EngineState(stateAtExit.Load()), c.GetEngineState())
+	}
+}
+
+func TestUnexpectedStateDuringTaintExits(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{}
+	rn := &mockRunner{
+		removeErr:   fmt.Errorf("docker daemon hung"),
+		captureData: []byte("{}"),
+	}
+	var exitCode atomic.Int32
+	exitCode.Store(-1)
+	var stateAtExit atomic.Int32
+	stateAtExit.Store(-1)
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+	startTestController(t, c)
+	c.exitFunc = func(code int) {
+		stateAtExit.Store(int32(c.GetEngineState()))
+		exitCode.Store(int32(code))
+	}
+
+	// During Abort, corrupt engineState to simulate a concurrent state change.
+	sb.abortHook = func() {
+		c.mu.Lock()
+		c.engineState = EngineRecovering
+		c.mu.Unlock()
+	}
+
+	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
+	c.Wait()
+
+	if exitCode.Load() != 1 {
+		t.Fatalf("expected exitFunc(1) on unexpected state, got %d", exitCode.Load())
+	}
+	if EngineState(stateAtExit.Load()) != EngineTainted || c.GetEngineState() != EngineTainted {
+		t.Fatalf("expected EngineTainted at and after exit, got atExit=%v final=%v", EngineState(stateAtExit.Load()), c.GetEngineState())
+	}
+}
+
+func TestUnexpectedStateDuringVerifyCleanExits(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{
+		verifyErr: fmt.Errorf("netns still exists"),
+	}
+	rn := &mockRunner{captureData: []byte(`{}`)}
+	var exitCode atomic.Int32
+	exitCode.Store(-1)
+	var stateAtExit atomic.Int32
+	stateAtExit.Store(-1)
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+	startTestController(t, c)
+	c.exitFunc = func(code int) {
+		stateAtExit.Store(int32(c.GetEngineState()))
+		exitCode.Store(int32(code))
+	}
+
+	// During VerifyClean, corrupt engineState.
+	sb.verifyHook = func() {
+		c.mu.Lock()
+		c.engineState = EngineRecovering
+		c.mu.Unlock()
+	}
+
+	_, _ = c.RunJob(context.Background(), testJob(), testScope(false))
+	c.Wait()
+
+	if exitCode.Load() != 1 {
+		t.Fatalf("expected exitFunc(1) on unexpected state during VerifyClean, got %d", exitCode.Load())
+	}
+	if EngineState(stateAtExit.Load()) != EngineTainted || c.GetEngineState() != EngineTainted {
+		t.Fatalf("expected EngineTainted at and after exit, got atExit=%v final=%v", EngineState(stateAtExit.Load()), c.GetEngineState())
 	}
 }

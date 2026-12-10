@@ -1080,8 +1080,11 @@ func TestLinuxAbortIdempotent(t *testing.T) {
 			Window: contracts.ScopeWindow{TZ: "UTC", Start: "2026-12-09T00:00:00Z", End: "2026-12-09T23:59:59Z"},
 		},
 	}
-	if err := sb.SetupNftables(context.Background(), "abort-idem", scope, nil); err != nil {
+	if err := sb.SetupNftables(context.Background(), "abort-idem", scope, map[string][]string{"example.com": {"93.184.216.34"}}); err != nil {
 		t.Fatalf("SetupNftables: %v", err)
+	}
+	if err := sb.AddToolRules(context.Background(), "abort-idem", contracts.ToolManifest{SpeaksHTTP: true}, 18080, 10); err != nil {
+		t.Fatalf("AddToolRules: %v", err)
 	}
 
 	// First Abort: swap to drop-only.
@@ -1111,5 +1114,164 @@ func TestLinuxAbortIdempotent(t *testing.T) {
 		if strings.Contains(trimmed, "accept") && !strings.Contains(trimmed, "policy accept") {
 			t.Fatalf("unexpected accept rule after double Abort: %s", trimmed)
 		}
+	}
+}
+
+type noopLinuxRunner struct {
+	removeErr error
+}
+
+func (r *noopLinuxRunner) Create(_ context.Context, _ ContainerSpec) (string, error) {
+	return "cid-noop-1", nil
+}
+func (r *noopLinuxRunner) Start(_ context.Context, _ string) error { return nil }
+func (r *noopLinuxRunner) Wait(_ context.Context, _ string) (ContainerResult, error) {
+	return ContainerResult{ExitCode: 0}, nil
+}
+func (r *noopLinuxRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, error) {
+	return []byte("{}"), nil
+}
+func (r *noopLinuxRunner) Remove(_ context.Context, _ string) error { return r.removeErr }
+
+type verifyOnceFailSandbox struct {
+	*LinuxSandbox
+	failed atomic.Bool
+}
+
+func (v *verifyOnceFailSandbox) VerifyClean(ctx context.Context, jobID string) error {
+	if !v.failed.Swap(true) {
+		return fmt.Errorf("simulated VerifyClean failure after Teardown")
+	}
+	return v.LinuxSandbox.VerifyClean(ctx, jobID)
+}
+
+func linuxControllerTestJobAndScope() (contracts.ScanJob, contracts.ScopeRecord) {
+	job := contracts.ScanJob{
+		JobID:     "flock-ctrl-01",
+		Tool:      "httpx",
+		Targets:   []string{"https://93.184.216.34"},
+		PinnedDNS: map[string][]string{"93.184.216.34": {"93.184.216.34"}},
+	}
+	scope := contracts.ScopeRecord{
+		Version:      "1.0.0",
+		EngagementID: "eng-flock",
+		InScope: contracts.InScope{
+			Hosts:          []string{"93.184.216.34"},
+			Ports:          []int{443},
+			IPVersions:     []int{4},
+			WildcardPolicy: "queue_for_admin",
+		},
+		TiersAllowed: []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS: 10, MaxQueueDepth: 10, MaxWaitMS: 1000, HardStop: true,
+			Window: contracts.ScopeWindow{
+				TZ:    "UTC",
+				Start: time.Now().UTC().Add(-time.Minute).Format(time.RFC3339),
+				End:   time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339),
+			},
+		},
+	}
+	return job, scope
+}
+
+// TestLinuxSandboxReleaseLockThenTeardown proves ReleaseLock frees the flock immediately
+// and subsequent Teardown + VerifyClean succeed idempotently.
+func TestLinuxSandboxReleaseLockThenTeardown(t *testing.T) {
+	requireRealSandboxDeps(t)
+	ctx := context.Background()
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "rel-td.lock")
+	jobID := "rel-td-01"
+	t.Cleanup(func() { _ = sb.Teardown(ctx, jobID) })
+
+	if _, err := sb.CreateNetns(ctx, jobID); err != nil {
+		t.Fatalf("CreateNetns: %v", err)
+	}
+	if err := sb.ReleaseLock(jobID); err != nil {
+		t.Fatalf("ReleaseLock: %v", err)
+	}
+	// Idempotent second ReleaseLock and immediate lock acquisition by another caller.
+	if err := sb.ReleaseLock(jobID); err != nil {
+		t.Fatalf("second ReleaseLock: %v", err)
+	}
+	l, err := AcquireJobLock(sb.LockPath, "probe")
+	if err != nil {
+		t.Fatalf("expected flock free after ReleaseLock: %v", err)
+	}
+	_ = l.Release()
+
+	if err := sb.Teardown(ctx, jobID); err != nil {
+		t.Fatalf("Teardown after ReleaseLock: %v", err)
+	}
+	if err := sb.VerifyClean(ctx, jobID); err != nil {
+		t.Fatalf("VerifyClean after ReleaseLock+Teardown: %v", err)
+	}
+}
+
+// TestLinuxControllerTaintRecoveryWithRealFlock exercises JobController taint recovery
+// against real LinuxSandbox + real flock (proves ReleaseLock allows Reap to acquire the lock).
+func TestLinuxControllerTaintRecoveryWithRealFlock(t *testing.T) {
+	requireRealSandboxDeps(t)
+	ctx := context.Background()
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "taint-flock.lock")
+	rn := &noopLinuxRunner{removeErr: fmt.Errorf("simulated container remove hang")}
+	c := NewJobController(sb, rn, NewManifestLoader("testdata"), 18080)
+	var exitCode atomic.Int32
+	exitCode.Store(-1)
+	c.exitFunc = func(code int) { exitCode.Store(int32(code)) }
+
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	job, scope := linuxControllerTestJobAndScope()
+	t.Cleanup(func() { _, _ = sb.Reap(context.Background(), false) })
+
+	_, _ = c.RunJob(ctx, job, scope)
+	c.Wait()
+
+	if exitCode.Load() != -1 {
+		t.Fatalf("expected taint recovery to succeed without exitFunc, got exit(%d) (ReleaseLock missing?)", exitCode.Load())
+	}
+	if c.GetEngineState() != EngineReady {
+		t.Fatalf("expected EngineReady after real-flock taint recovery, got %v", c.GetEngineState())
+	}
+	if err := sb.VerifyClean(ctx, job.JobID); err != nil {
+		t.Fatalf("VerifyClean after real-flock taint recovery: %v", err)
+	}
+}
+
+// TestLinuxControllerVerifyCleanRecoveryWithRealFlock proves that on VerifyClean failure,
+// Teardown has released the real flock so background recoverLoop's Reap succeeds and reaches EngineReady.
+func TestLinuxControllerVerifyCleanRecoveryWithRealFlock(t *testing.T) {
+	requireRealSandboxDeps(t)
+	ctx := context.Background()
+	base := NewLinuxSandbox()
+	base.LockPath = filepath.Join(t.TempDir(), "vc-flock.lock")
+	sb := &verifyOnceFailSandbox{LinuxSandbox: base}
+	rn := &noopLinuxRunner{}
+	c := NewJobController(sb, rn, NewManifestLoader("testdata"), 18080)
+	var exitCode atomic.Int32
+	exitCode.Store(-1)
+	c.exitFunc = func(code int) { exitCode.Store(int32(code)) }
+
+	if err := c.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	job, scope := linuxControllerTestJobAndScope()
+	job.JobID = "flock-vc-01"
+	t.Cleanup(func() { _, _ = base.Reap(context.Background(), false) })
+
+	_, _ = c.RunJob(ctx, job, scope)
+	c.Wait()
+
+	if exitCode.Load() != -1 {
+		t.Fatalf("expected VerifyClean recovery to succeed without exitFunc, got exit(%d)", exitCode.Load())
+	}
+	if c.GetEngineState() != EngineReady {
+		t.Fatalf("expected EngineReady after real-flock VerifyClean recovery, got %v", c.GetEngineState())
+	}
+	if err := base.VerifyClean(ctx, job.JobID); err != nil {
+		t.Fatalf("VerifyClean after recovery: %v", err)
 	}
 }

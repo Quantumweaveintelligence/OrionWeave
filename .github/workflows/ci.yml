@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -73,10 +73,10 @@ jobs:
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent'
+          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock'
 
       - name: Ruleset fail-closed self-test (must fail)
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: |
           rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
           sed -i 's/default_drop_fwd drop/default_drop_fwd_REMOVED accept/' /tmp/ow-selftest/engine/nft_rules.go
@@ -132,8 +132,22 @@ jobs:
             rm -rf /tmp/ow-selftest
             exit 1
           fi
+
+          rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
+          sed -i '/_ = c\.sandbox\.ReleaseLock(job\.JobID)/d' /tmp/ow-selftest/engine/controller.go
+          if grep -q 'ReleaseLock(job\.JobID)' /tmp/ow-selftest/engine/controller.go; then
+            echo "ERROR: Mutation 5 sed did not match!"
+            exit 1
+          fi
+          if OUT5=$(cd /tmp/ow-selftest && sudo "$(which go)" test -v -count=1 ./engine -run '^TestLinuxControllerTaintRecoveryWithRealFlock$' 2>&1); then
+            echo "ERROR: Mutation 5 (ReleaseLock removed) did not fail!"
+            echo "$OUT5"
+            rm -rf /tmp/ow-selftest
+            exit 1
+          fi
+          echo "$OUT5" | grep -q "ReleaseLock missing"
           rm -rf /tmp/ow-selftest
-          echo "OK: All 4 fail-closed self-tests failed with expected invariants."
+          echo "OK: All 5 fail-closed self-tests failed with expected invariants."
 
       - name: Independent cleanup check (always)
         if: always()

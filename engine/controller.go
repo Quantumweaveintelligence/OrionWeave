@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"regexp"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
@@ -15,6 +15,34 @@ import (
 
 // ErrEngineRecovering is returned by RunJob while ReapWithRetry is retrying.
 var ErrEngineRecovering = errors.New("engine recovering: reap in progress")
+
+// ErrEngineNotStarted is returned by RunJob before Start() succeeds.
+var ErrEngineNotStarted = errors.New("engine not started")
+
+// EngineState tracks whether the engine can accept new jobs.
+type EngineState int
+
+const (
+	EngineUnstarted  EngineState = iota // initial; Start() not yet called
+	EngineReady                         // Start() succeeded; jobs accepted
+	EngineRecovering                    // ReapWithRetry or recoverLoop in progress
+	EngineTainted                       // exitFunc called or imminent
+)
+
+func (s EngineState) String() string {
+	switch s {
+	case EngineUnstarted:
+		return "unstarted"
+	case EngineReady:
+		return "ready"
+	case EngineRecovering:
+		return "recovering"
+	case EngineTainted:
+		return "tainted"
+	default:
+		return fmt.Sprintf("unknown(%d)", int(s))
+	}
+}
 
 var validJobID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
@@ -45,19 +73,20 @@ type JobController struct {
 
 	exitFunc func(int)
 
-	mu           sync.Mutex
-	state        JobState
-	activeID     string
-	abortFn      context.CancelFunc
-	aborted      *sync.Once
-	reapErr      error
-	recovering      bool
-	recoveryLaunched atomic.Bool
-	reapMu          sync.Mutex
+	mu          sync.Mutex
+	state       JobState
+	engineState EngineState
+	activeID    string
+	abortFn     context.CancelFunc
+	aborted     *sync.Once
+	reapErr     error
+	reapMu      sync.Mutex
 
-	// leakedJobs tracks jobs where VerifyClean failed.
-	// Controller refuses new jobs until the reaper clears them.
+	// leakedJobs tracks jobs where VerifyClean failed. Audit record.
 	leakedJobs []VerifyCleanFailure
+
+	// wg tracks background recovery goroutines for clean shutdown and testing.
+	wg sync.WaitGroup
 }
 
 func NewJobController(sandbox Sandbox, runner ContainerRunner, loader *ManifestLoader, proxyPort int) *JobController {
@@ -70,21 +99,14 @@ func NewJobController(sandbox Sandbox, runner ContainerRunner, loader *ManifestL
 		gracePeriod: defaultGracePeriod,
 		timerFn:     time.AfterFunc,
 		state:       JobStateDone,
+		engineState: EngineUnstarted,
 		exitFunc:    os.Exit,
 	}
 }
 
-// Reap sweeps orphaned resources from a previous crash (single attempt).
-// Prefer ReapWithRetry for startup and recovery paths.
-func (c *JobController) Reap(ctx context.Context) ([]string, error) {
-	swept, err := c.sandbox.Reap(ctx, false)
-	c.mu.Lock()
-	c.reapErr = err
-	if err == nil {
-		c.leakedJobs = nil
-	}
-	c.mu.Unlock()
-	return swept, err
+// reapOnce runs a single Reap attempt via the sandbox.
+func (c *JobController) reapOnce(ctx context.Context) ([]string, error) {
+	return c.sandbox.Reap(ctx, false)
 }
 
 // ReapDryRun returns what Reap would clean without acting.
@@ -96,31 +118,71 @@ func (c *JobController) ReapDryRun(ctx context.Context) ([]string, error) {
 // Each attempt has a 15s deadline. During retries, RunJob returns ErrEngineRecovering.
 // If all attempts fail, calls exitFunc(1) so systemd can restart the process.
 // Worst case wall time: ~51s (3×15s attempts + 1s + 5s sleeps).
+//
+// Callers arriving while another goroutine holds reapMu (e.g. during taint recovery)
+// block for up to ~51s, then see Ready and return nil. This is correct: the caller
+// waited for recovery to finish. If that is too slow, check GetEngineState() first.
 func (c *JobController) ReapWithRetry(ctx context.Context) ([]string, error) {
 	c.reapMu.Lock()
 	defer c.reapMu.Unlock()
 
+	c.mu.Lock()
+	switch c.engineState {
+	case EngineReady:
+		c.mu.Unlock()
+		return nil, nil
+	case EngineRecovering:
+		c.mu.Unlock()
+		return nil, ErrEngineRecovering
+	}
+	prev := c.engineState
+	c.engineState = EngineRecovering
+	c.mu.Unlock()
+
+	return c.recoverLoop(ctx, prev)
+}
+
+// recoverLoop runs up to 3 Reap attempts with backoff. Called by ReapWithRetry
+// (which holds reapMu and sets Recovering) and directly by taint/VerifyClean
+// goroutines (which also hold reapMu and have set Recovering).
+func (c *JobController) recoverLoop(ctx context.Context, prev EngineState) ([]string, error) {
 	delays := []time.Duration{1 * time.Second, 5 * time.Second}
 	var lastErr error
+	succeeded := false
+
+	defer func() {
+		c.mu.Lock()
+		if succeeded {
+			for _, lj := range c.leakedJobs {
+				log.Printf("clearing leaked job: %s at %s: %s", lj.JobID, lj.LeakedAt, lj.Detail)
+			}
+			c.engineState = EngineReady
+			c.reapErr = nil
+			c.leakedJobs = nil
+		} else if ctx.Err() != nil {
+			c.engineState = prev
+		} else {
+			c.engineState = EngineTainted
+			c.reapErr = lastErr
+		}
+		c.mu.Unlock()
+
+		if !succeeded && ctx.Err() == nil {
+			c.exitFunc(1)
+		}
+	}()
 
 	for attempt := 0; attempt < 3; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		swept, err := c.Reap(attemptCtx)
+		swept, err := c.reapOnce(attemptCtx)
 		cancel()
 		if err == nil {
-			c.mu.Lock()
-			c.recovering = false
-			c.mu.Unlock()
-			c.recoveryLaunched.Store(false)
+			succeeded = true
 			return swept, nil
 		}
 		lastErr = err
 
 		if attempt < 2 {
-			c.mu.Lock()
-			c.recovering = true
-			c.mu.Unlock()
-
 			timer := time.NewTimer(delays[attempt])
 			select {
 			case <-ctx.Done():
@@ -131,12 +193,40 @@ func (c *JobController) ReapWithRetry(ctx context.Context) ([]string, error) {
 		}
 	}
 
+	return nil, fmt.Errorf("reap failed after 3 attempts, exiting: %w", lastErr)
+}
+
+// Start runs ReapWithRetry to clean up stale resources and transition to Ready.
+// Idempotent: returns nil if already Ready. Failure reverts to Unstarted.
+func (c *JobController) Start(ctx context.Context) error {
 	c.mu.Lock()
-	c.recovering = false
+	if c.engineState == EngineReady {
+		c.mu.Unlock()
+		return nil
+	}
+	if c.engineState != EngineUnstarted {
+		c.mu.Unlock()
+		return fmt.Errorf("cannot start from state %v", c.engineState)
+	}
 	c.mu.Unlock()
 
-	c.exitFunc(1)
-	return nil, fmt.Errorf("reap failed after 3 attempts, exiting: %w", lastErr)
+	swept, err := c.ReapWithRetry(ctx)
+	if err == nil && len(swept) > 0 {
+		log.Printf("startup reap cleaned %d orphan(s): %v", len(swept), swept)
+	}
+	return err
+}
+
+// Wait blocks until all background recovery goroutines complete.
+func (c *JobController) Wait() {
+	c.wg.Wait()
+}
+
+// GetEngineState returns the current engine state. For testing and monitoring.
+func (c *JobController) GetEngineState() EngineState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.engineState
 }
 
 // RunJob executes a scan job end-to-end. Returns observations and final status.
@@ -238,7 +328,7 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 
 	// Ensure teardown + verify on any exit after netns creation.
 	// If container Remove failed: swap to drop-only abort ruleset (fail-closed),
-	// release flock so Reap can acquire it, kick off ReapWithRetry, and exit
+	// release flock so Reap can acquire it, kick off recoverLoop, and exit
 	// immediately if Abort itself fails.
 	removeFailed := false
 	defer func() {
@@ -254,18 +344,34 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 				LeakedAt: c.nowFn(),
 				Detail:   "container remove failed; abort ruleset applied",
 			})
-			c.mu.Unlock()
 
 			if abortErr != nil {
+				c.engineState = EngineTainted
+				c.reapErr = fmt.Errorf("abort failed: %w", abortErr)
+				c.mu.Unlock()
 				c.exitFunc(1)
 				return
 			}
 
+			if c.engineState != EngineReady {
+				c.engineState = EngineTainted
+				c.reapErr = fmt.Errorf("unexpected engine state %v during taint recovery", c.engineState)
+				c.mu.Unlock()
+				c.exitFunc(1)
+				return
+			}
+			c.engineState = EngineRecovering
+			c.mu.Unlock()
+
 			_ = c.sandbox.ReleaseLock(job.JobID)
 
-			if c.recoveryLaunched.CompareAndSwap(false, true) {
-				go c.ReapWithRetry(context.Background())
-			}
+			c.wg.Add(1)
+			go func() {
+				defer c.wg.Done()
+				c.reapMu.Lock()
+				defer c.reapMu.Unlock()
+				c.recoverLoop(context.Background(), EngineReady)
+			}()
 			return
 		}
 		_ = c.sandbox.Teardown(context.Background(), job.JobID)
@@ -277,7 +383,24 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 				LeakedAt: c.nowFn(),
 				Detail:   vErr.Error(),
 			})
+
+			if c.engineState != EngineReady {
+				c.engineState = EngineTainted
+				c.reapErr = fmt.Errorf("unexpected engine state %v during VerifyClean failure", c.engineState)
+				c.mu.Unlock()
+				c.exitFunc(1)
+				return
+			}
+			c.engineState = EngineRecovering
 			c.mu.Unlock()
+
+			c.wg.Add(1)
+			go func() {
+				defer c.wg.Done()
+				c.reapMu.Lock()
+				defer c.reapMu.Unlock()
+				c.recoverLoop(context.Background(), EngineReady)
+			}()
 		}
 	}()
 
@@ -295,21 +418,21 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 
 	// Step 4: Start tool container
 	spec := ContainerSpec{
-		Image:      ImageRef(manifest),
-		Command:    argv,
-		Env:        buildEnv(manifest),
+		Image:       ImageRef(manifest),
+		Command:     argv,
+		Env:         buildEnv(manifest),
 		NetworkMode: fmt.Sprintf("container:%s", pauseID),
-		Runtime:    "runsc",
-		User:       "10001:10001",
-		ReadOnly:   true,
-		CapDrop:    []string{"ALL"},
-		NoNewPrivs: true,
-		MemLimit:   parseMemLimit(manifest.MemLimit),
-		CPULimit:   parseCPULimit(manifest.CPULimit),
-		PidsLimit:  256,
-		TmpfsSize:  "64m",
-		Timeout:    time.Duration(manifest.TimeoutSec) * time.Second,
-		Labels:     map[string]string{"orionweave.job": job.JobID, "orionweave.tool": manifest.Name},
+		Runtime:     "runsc",
+		User:        "10001:10001",
+		ReadOnly:    true,
+		CapDrop:     []string{"ALL"},
+		NoNewPrivs:  true,
+		MemLimit:    parseMemLimit(manifest.MemLimit),
+		CPULimit:    parseCPULimit(manifest.CPULimit),
+		PidsLimit:   256,
+		TmpfsSize:   "64m",
+		Timeout:     time.Duration(manifest.TimeoutSec) * time.Second,
+		Labels:      map[string]string{"orionweave.job": job.JobID, "orionweave.tool": manifest.Name},
 	}
 
 	runCtx := jobCtx
@@ -422,20 +545,18 @@ func (c *JobController) acquire(jobID string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.recovering {
+	switch c.engineState {
+	case EngineUnstarted:
+		return ErrEngineNotStarted
+	case EngineRecovering:
 		return ErrEngineRecovering
+	case EngineTainted:
+		return fmt.Errorf("engine tainted: %w", c.reapErr)
 	}
-	if c.reapErr != nil {
-		return fmt.Errorf("reap failed; refusing new job: %w", c.reapErr)
-	}
-	if len(c.leakedJobs) > 0 {
-		return fmt.Errorf("controller has leaked resources from previous jobs; run Reap first: %v", c.leakedJobs)
-	}
-
+	// EngineReady: check job slot
 	if c.state != JobStateDone && c.state != JobStateFailed {
-		return fmt.Errorf("concurrent job rejected: job %s is in state %s", c.activeID, c.state)
+		return fmt.Errorf("concurrent job rejected: %s in %s", c.activeID, c.state)
 	}
-
 	c.activeID = jobID
 	c.state = JobStateCreated
 	c.aborted = &sync.Once{}
