@@ -340,12 +340,14 @@ func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 
 	// (a) Non-allowed port 9091 blocked + default_drop_fwd increments.
 	dropBefore := readNftCounter(t, table, "default_drop_fwd")
-	if out, err := runInSandboxPause(pauseID, fmt.Sprintf(
-		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9091))`, targetIP)); err == nil {
-		t.Fatalf("expected non-allowed port 9091 to fail, got success: %s", out)
+	outA, errA := runInSandboxPause(pauseID, fmt.Sprintf(
+		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9091))`, targetIP))
+	if errA == nil {
+		t.Fatalf("expected non-allowed port 9091 to fail, got success: %s", outA)
 	}
 	if got := readNftCounter(t, table, "default_drop_fwd"); got <= dropBefore {
-		t.Fatalf("expected default_drop_fwd > %d, got %d", dropBefore, got)
+		tblOut, _ := exec.Command("nft", "list", "table", "inet", table).CombinedOutput()
+		t.Fatalf("expected default_drop_fwd > %d, got %d\nrunInSandboxPause err=%v out=%q\nnft:\n%s", dropBefore, got, errA, outA, string(tblOut))
 	}
 
 	// (b) Allowed port 9090 redirects through proxy + redirect_cnt increments.
@@ -405,7 +407,7 @@ func TestLinuxSandboxConntrackAbortAndNoStaleReuse(t *testing.T) {
 	sb := NewLinuxSandbox()
 	sb.LockPath = filepath.Join(t.TempDir(), "ct-abort.lock")
 	job1 := "ct-abort-01"
-	_, _, mark1, err := JobNetworkIDs(job1)
+	_, table1, mark1, err := JobNetworkIDs(job1)
 	if err != nil {
 		t.Fatalf("JobNetworkIDs: %v", err)
 	}
@@ -444,7 +446,11 @@ func TestLinuxSandboxConntrackAbortAndNoStaleReuse(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	if !foundCT {
-		t.Fatalf("expected conntrack entry for %s before abort", sb.PauseIP)
+		hLogs, _ := exec.Command("docker", "logs", holderName).CombinedOutput()
+		hState, _ := exec.Command("docker", "inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}} err={{.State.Error}}", holderName).CombinedOutput()
+		tblOut, _ := exec.Command("nft", "list", "table", "inet", table1).CombinedOutput()
+		t.Fatalf("expected conntrack entry for %s before abort (state=%q logs=%q)\nnft:\n%s",
+			sb.PauseIP, strings.TrimSpace(string(hState)), strings.TrimSpace(string(hLogs)), string(tblOut))
 	}
 
 	if err := sb.Abort(ctx, job1); err != nil {
@@ -522,7 +528,7 @@ func TestLinuxSandboxNaabuSharedRateBucket(t *testing.T) {
 	}
 
 	// Fire 30 rapid non-blocking SYN attempts split across ports 9090 and 9091.
-	_, _ = runInSandboxPause(pauseID, fmt.Sprintf(`import socket, struct
+	burstOut, burstErr := runInSandboxPause(pauseID, fmt.Sprintf(`import socket, struct
 for i in range(30):
     port = 9090 if i %% 2 == 0 else 9091
     s = socket.socket()
@@ -537,7 +543,7 @@ for i in range(30):
 	allowed := readNftCounter(t, table, "allow_fwd")
 	dropped := readNftCounter(t, table, "default_drop_fwd")
 	if allowed == 0 || allowed > 15 {
-		t.Fatalf("expected shared bucket to allow 1..15 packets in burst (12/s burst 12), got allow_fwd=%d default_drop_fwd=%d", allowed, dropped)
+		t.Fatalf("expected shared bucket to allow 1..15 packets in burst (12/s burst 12), got allow_fwd=%d default_drop_fwd=%d (err=%v out=%q)", allowed, dropped, burstErr, burstOut)
 	}
 	if dropped == 0 {
 		t.Fatalf("expected excess burst packets to hit default_drop_fwd, got 0 (allow_fwd=%d)", allowed)

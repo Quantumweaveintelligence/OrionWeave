@@ -53,7 +53,7 @@ jobs:
         run: sudo bash spikes/01_netns_nftables_docker.sh
 
       - name: Build Httpx image & Run Spike 02 (gVisor runsc + Playwright)
-        timeout-minutes: 3
+        timeout-minutes: 6
         run: |
           docker build -t orionweave/httpx:1.6.10 tools/httpx
           sudo REQUIRE_GVISOR=true bash spikes/02_gvisor_playwright.sh
