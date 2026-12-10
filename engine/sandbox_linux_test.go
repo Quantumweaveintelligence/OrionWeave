@@ -518,6 +518,15 @@ func TestLinuxSandboxSIGKILLCrashRecovery(t *testing.T) {
 	if ct, _ := conntrackStdout("-L", "-s", defaultPauseIP); ct == "" {
 		t.Fatalf("expected live conntrack entry for %s after SIGKILL", defaultPauseIP)
 	}
+	// Also ensure an external-target ESTABLISHED conntrack entry (which docker rm -f won't close)
+	// is only cleared by Reap's conntrack -D calls.
+	if out, err := exec.Command("conntrack", "-I",
+		"-s", defaultPauseIP, "-d", "198.51.100.10",
+		"-p", "tcp", "--sport", "40001", "--dport", "443",
+		"--state", "ESTABLISHED", "--timeout", "120",
+	).CombinedOutput(); err != nil {
+		t.Fatalf("seed external ESTABLISHED conntrack entry: %v (%s)", err, string(out))
+	}
 
 	// Clean any stray ow-target-* left by child (target had no orionweave.job label).
 	t.Cleanup(func() {
