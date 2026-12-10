@@ -73,7 +73,7 @@ jobs:
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop'
+          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary'
 
       - name: Ruleset fail-closed self-test (must fail)
         timeout-minutes: 2
@@ -95,8 +95,17 @@ jobs:
             exit 1
           fi
           echo "$OUT2" | grep -q "missing expected rules in naabu setup ruleset"
+
+          rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
+          sed -i 's/for _, flag := range \[\]string{"-s", "-d"}/for _, flag := range []string{}/' /tmp/ow-selftest/engine/sandbox_linux.go
+          if OUT3=$(cd /tmp/ow-selftest && sudo "$(which go)" test -count=1 ./engine -run TestLinuxSandboxSIGKILLCrashRecovery 2>&1); then
+            echo "ERROR: Mutation 3 (Reap conntrack -D removed) did not fail!"
+            rm -rf /tmp/ow-selftest
+            exit 1
+          fi
+          echo "$OUT3" | grep -q "expected empty conntrack"
           rm -rf /tmp/ow-selftest
-          echo "OK: Both ruleset fail-closed self-tests failed with expected invariants."
+          echo "OK: All 3 fail-closed self-tests failed with expected invariants."
 
       - name: Independent cleanup check (always)
         if: always()

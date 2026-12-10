@@ -41,7 +41,8 @@ type JobController struct {
 	state    JobState
 	activeID string
 	abortFn  context.CancelFunc
-	aborted  sync.Once
+	aborted  *sync.Once
+	reapErr  error
 
 	// leakedJobs tracks jobs where VerifyClean failed.
 	// Controller refuses new jobs until the reaper clears them.
@@ -64,7 +65,14 @@ func NewJobController(sandbox Sandbox, runner ContainerRunner, loader *ManifestL
 // Reap sweeps orphaned resources from a previous crash.
 // Must be called before the first RunJob.
 func (c *JobController) Reap(ctx context.Context) ([]string, error) {
-	return c.sandbox.Reap(ctx, false)
+	swept, err := c.sandbox.Reap(ctx, false)
+	c.mu.Lock()
+	c.reapErr = err
+	if err == nil {
+		c.leakedJobs = nil
+	}
+	c.mu.Unlock()
+	return swept, err
 }
 
 // ReapDryRun returns what Reap would clean without acting.
@@ -153,8 +161,12 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		return nil, fmt.Errorf("window has already ended")
 	}
 
+	c.mu.Lock()
+	jobAborted := c.aborted
+	c.mu.Unlock()
+
 	windowTimer := c.timerFn(remaining, func() {
-		c.handleWindowEnd(jobCtx, job.JobID, hardStop, jobCancel)
+		c.handleWindowEnd(jobCtx, job.JobID, hardStop, jobCancel, jobAborted)
 	})
 	defer windowTimer.Stop()
 
@@ -217,19 +229,26 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		Labels:     map[string]string{"orionweave.job": job.JobID, "orionweave.tool": manifest.Name},
 	}
 
-	containerID, err := c.runner.Create(jobCtx, spec)
+	runCtx := jobCtx
+	if spec.Timeout > 0 {
+		var runCancel context.CancelFunc
+		runCtx, runCancel = context.WithTimeout(jobCtx, spec.Timeout)
+		defer runCancel()
+	}
+
+	containerID, err := c.runner.Create(runCtx, spec)
 	if err != nil {
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("create container: %w", err)
 	}
 
-	if err := c.runner.Start(jobCtx, containerID); err != nil {
+	if err := c.runner.Start(runCtx, containerID); err != nil {
 		_ = c.runner.Remove(context.Background(), containerID)
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("start container: %w", err)
 	}
 
-	result, err := c.runner.Wait(jobCtx, containerID)
+	result, err := c.runner.Wait(runCtx, containerID)
 	if err != nil {
 		_ = c.runner.Remove(context.Background(), containerID)
 		c.setState(JobStateFailed)
@@ -237,7 +256,7 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	}
 
 	const maxStdoutBytes = 50 * 1024 * 1024 // 50 MiB cap
-	stdout, err := c.runner.CaptureStdout(jobCtx, containerID, maxStdoutBytes)
+	stdout, err := c.runner.CaptureStdout(runCtx, containerID, maxStdoutBytes)
 	if err != nil {
 		_ = c.runner.Remove(context.Background(), containerID)
 		c.setState(JobStateFailed)
@@ -260,13 +279,20 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	return stdout, nil
 }
 
-func (c *JobController) handleWindowEnd(ctx context.Context, jobID string, hardStop bool, cancel context.CancelFunc) {
+func (c *JobController) handleWindowEnd(ctx context.Context, jobID string, hardStop bool, cancel context.CancelFunc, jobAborted *sync.Once) {
 	if hardStop {
-		c.abortNow(ctx, jobID, cancel)
+		c.abortNow(ctx, jobID, cancel, jobAborted)
 		return
 	}
 
-	c.setState(JobStateDraining)
+	c.mu.Lock()
+	if c.activeID != jobID {
+		c.mu.Unlock()
+		return
+	}
+	c.state = JobStateDraining
+	c.mu.Unlock()
+
 	graceTimer := time.NewTimer(c.gracePeriod)
 	defer graceTimer.Stop()
 
@@ -274,13 +300,22 @@ func (c *JobController) handleWindowEnd(ctx context.Context, jobID string, hardS
 	case <-ctx.Done():
 		return
 	case <-graceTimer.C:
-		c.abortNow(ctx, jobID, cancel)
+		c.abortNow(ctx, jobID, cancel, jobAborted)
 	}
 }
 
-func (c *JobController) abortNow(ctx context.Context, jobID string, cancel context.CancelFunc) {
-	c.aborted.Do(func() {
-		c.setState(JobStateAborting)
+func (c *JobController) abortNow(_ context.Context, jobID string, cancel context.CancelFunc, jobAborted *sync.Once) {
+	if jobAborted == nil {
+		return
+	}
+	jobAborted.Do(func() {
+		c.mu.Lock()
+		if c.activeID != jobID {
+			c.mu.Unlock()
+			return
+		}
+		c.state = JobStateAborting
+		c.mu.Unlock()
 		_ = c.sandbox.Abort(context.Background(), jobID)
 		cancel()
 	})
@@ -290,6 +325,9 @@ func (c *JobController) acquire(jobID string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.reapErr != nil {
+		return fmt.Errorf("reap failed; refusing new job: %w", c.reapErr)
+	}
 	if len(c.leakedJobs) > 0 {
 		return fmt.Errorf("controller has leaked resources from previous jobs; run Reap first: %v", c.leakedJobs)
 	}
@@ -300,7 +338,7 @@ func (c *JobController) acquire(jobID string) error {
 
 	c.activeID = jobID
 	c.state = JobStateCreated
-	c.aborted = sync.Once{}
+	c.aborted = &sync.Once{}
 	return nil
 }
 

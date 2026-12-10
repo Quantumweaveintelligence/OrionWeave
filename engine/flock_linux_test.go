@@ -49,7 +49,19 @@ func TestFlockSingleJobGateAndStaleReap(t *testing.T) {
 	if err != nil || !reapedReal {
 		t.Fatalf("expected stale lock reap, got reaped=%v err=%v", reapedReal, err)
 	}
-	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
-		t.Fatal("expected stale lock file removed")
+	// Inode stays on disk (never unlinked), contents truncated so no stale job ID remains.
+	b, err := os.ReadFile(lockPath)
+	if err != nil || len(b) != 0 {
+		t.Fatalf("expected truncated lock file, got len=%d err=%v", len(b), err)
 	}
+	// A subsequent job can still acquire the persistent lock inode cleanly, while a concurrent racer fails.
+	l2, err := AcquireJobLock(lockPath, "job-after-reap")
+	if err != nil {
+		t.Fatalf("AcquireJobLock after reap: %v", err)
+	}
+	if _, err := AcquireJobLock(lockPath, "job-racer"); err == nil {
+		_ = l2.Release()
+		t.Fatal("expected concurrent racer AcquireJobLock to fail")
+	}
+	_ = l2.Release()
 }

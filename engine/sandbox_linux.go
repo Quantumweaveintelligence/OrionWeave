@@ -5,6 +5,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
 	"github.com/quantumweave/orionweave/proxy"
@@ -66,19 +69,50 @@ func NewLinuxSandbox() *LinuxSandbox {
 	}
 }
 
+func runCmdTimeout(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.Bytes(), fmt.Errorf("%s %s: %w (%s)", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
 func (s *LinuxSandbox) preflightDeps() PreflightDeps {
 	return PreflightDeps{
 		KernelRelease: func() (string, error) {
-			out, err := exec.Command("uname", "-r").Output()
+			out, err := runCmdTimeout(5*time.Second, "uname", "-r")
 			return strings.TrimSpace(string(out)), err
 		},
 		RunscVersion: func() (string, error) {
-			out, err := exec.Command("runsc", "--version").Output()
+			out, err := runCmdTimeout(5*time.Second, "runsc", "--version")
 			return strings.TrimSpace(string(out)), err
 		},
 		DockerFirewallBackend: func() (string, error) {
-			out, err := exec.Command("docker", "info", "--format", "{{if .FirewallBackend}}{{.FirewallBackend.Driver}}{{else}}iptables{{end}}").Output()
-			return strings.TrimSpace(string(out)), err
+			out, err := runCmdTimeout(5*time.Second, "docker", "info", "--format", "{{json .}}")
+			if err != nil {
+				return "", err
+			}
+			var info struct {
+				FirewallBackend *struct {
+					Driver string `json:"Driver"`
+				} `json:"FirewallBackend"`
+			}
+			if err := json.Unmarshal(out, &info); err != nil {
+				return "", fmt.Errorf("parse docker info json: %w", err)
+			}
+			if info.FirewallBackend != nil {
+				return strings.TrimSpace(info.FirewallBackend.Driver), nil
+			}
+			// Older Docker (<28) omits FirewallBackend: verify iptables is active rather than guessing.
+			if _, err := runCmdTimeout(5*time.Second, "iptables", "-t", "nat", "-S"); err != nil {
+				return "", fmt.Errorf("docker FirewallBackend absent and iptables probe failed: %w", err)
+			}
+			return "iptables", nil
 		},
 		ReadSysctl: func(key string) (string, error) {
 			p := filepath.Join("/proc/sys", strings.ReplaceAll(key, ".", "/"))
@@ -90,14 +124,21 @@ func (s *LinuxSandbox) preflightDeps() PreflightDeps {
 			return os.WriteFile(p, []byte(val+"\n"), 0o644)
 		},
 		Modprobe: func(mod string) error {
-			return exec.Command("modprobe", mod).Run()
+			_, err := runCmdTimeout(5*time.Second, "modprobe", mod)
+			return err
 		},
 		HasStaleFlows: func(_ string) (bool, error) {
-			out, _ := exec.Command("conntrack", "-L", "-s", s.PauseIP.String()).Output()
+			out, err := runCmdTimeout(5*time.Second, "conntrack", "-L", "-s", s.PauseIP.String())
+			if err != nil {
+				return false, err
+			}
 			if strings.TrimSpace(string(out)) != "" {
 				return true, nil
 			}
-			out2, _ := exec.Command("conntrack", "-L", "-d", s.PauseIP.String()).Output()
+			out2, err := runCmdTimeout(5*time.Second, "conntrack", "-L", "-d", s.PauseIP.String())
+			if err != nil {
+				return false, err
+			}
 			return strings.TrimSpace(string(out2)) != "", nil
 		},
 		ExpectedRunsc: ExpectedRunscVersion,
@@ -272,13 +313,15 @@ func (s *LinuxSandbox) AddToolRules(ctx context.Context, jobID string, manifest 
 	st.spec.ProxyPort = proxyPort
 	st.spec.RateLimitPerSec = ratePerSec
 
-	// Delete previous tool table then atomically load via `create table`.
-	_ = exec.CommandContext(ctx, "nft", "delete", "table", "inet", st.spec.TableName).Run()
+	// Atomically replace existing baseline/tool table in a single nft transaction (no fail-open gap).
 	rules, err := RenderSetupRuleset(st.spec)
 	if err != nil {
 		return err
 	}
-	if err := applyNft(ctx, rules); err != nil {
+	createLine := "create table inet " + st.spec.TableName + "\n"
+	atomicSwap := fmt.Sprintf("add table inet %s\ndelete table inet %s\n%s",
+		st.spec.TableName, st.spec.TableName, strings.TrimPrefix(rules, createLine))
+	if err := applyNft(ctx, atomicSwap); err != nil {
 		return err
 	}
 	if out, err := exec.CommandContext(ctx, "nft", "list", "table", "inet", st.spec.TableName).CombinedOutput(); err != nil {
@@ -287,7 +330,8 @@ func (s *LinuxSandbox) AddToolRules(ctx context.Context, jobID string, manifest 
 	return nil
 }
 
-// RemoveToolRules deletes the per-tool-run nftables table.
+// RemoveToolRules atomically swaps the job table back to drop-only abort rules
+// (never leaving the pause container unfiltered before Teardown).
 func (s *LinuxSandbox) RemoveToolRules(ctx context.Context, jobID string, _ string) error {
 	s.mu.Lock()
 	st, ok := s.jobs[jobID]
@@ -295,8 +339,11 @@ func (s *LinuxSandbox) RemoveToolRules(ctx context.Context, jobID string, _ stri
 	if !ok {
 		return nil
 	}
-	_ = exec.CommandContext(ctx, "nft", "delete", "table", "inet", st.spec.TableName).Run()
-	return nil
+	rules, err := RenderAbortRuleset(st.spec)
+	if err != nil {
+		return err
+	}
+	return applyNft(ctx, rules)
 }
 
 // Abort atomically swaps all 4 chains to drop-only (even if setup table was half torn down)
@@ -428,47 +475,92 @@ func (s *LinuxSandbox) VerifyClean(ctx context.Context, jobID string) error {
 }
 
 // Reap sweeps stale orionweave.job=* containers, ow_job_* nft tables, ow-net-* networks,
-// and unheld flock files. If dryRun is true, returns targets without removing them.
+// unheld flock files, and PauseIP conntrack entries. Fails closed on errors and holds the
+// job lock during non-dry-run sweeps so concurrent restarts cannot destroy a live job.
 func (s *LinuxSandbox) Reap(ctx context.Context, dryRun bool) ([]string, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+
 	var swept []string
-	if out, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=orionweave.job").Output(); err == nil {
+	var errs []error
+
+	if !dryRun {
+		lock, err := AcquireJobLock(s.LockPath, "reaper")
+		if err != nil {
+			return nil, fmt.Errorf("reap acquire lock: %w", err)
+		}
+		defer func() { _ = lock.Release() }()
+	} else if reaped, err := ReapStaleLock(s.LockPath, true); err != nil {
+		errs = append(errs, fmt.Errorf("reap check stale lock: %w", err))
+	} else if reaped {
+		swept = append(swept, "lock:"+s.LockPath)
+	}
+
+	var containerErr error
+	if out, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=orionweave.job").Output(); err != nil {
+		containerErr = fmt.Errorf("reap list containers: %w", err)
+		errs = append(errs, containerErr)
+	} else {
 		for _, cid := range strings.Fields(string(out)) {
 			swept = append(swept, "container:"+cid)
 			if !dryRun {
-				_ = exec.CommandContext(ctx, "docker", "rm", "-f", cid).Run()
-			}
-		}
-	}
-	if out, err := exec.CommandContext(ctx, "nft", "list", "tables").Output(); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && strings.HasPrefix(fields[2], "ow_job_") {
-				swept = append(swept, "nft:"+fields[2])
-				if !dryRun {
-					_ = exec.CommandContext(ctx, "nft", "delete", "table", "inet", fields[2]).Run()
+				if rmOut, err := exec.CommandContext(ctx, "docker", "rm", "-f", cid).CombinedOutput(); err != nil {
+					rmErr := fmt.Errorf("reap remove container %s: %w (%s)", cid, err, strings.TrimSpace(string(rmOut)))
+					containerErr = errors.Join(containerErr, rmErr)
+					errs = append(errs, rmErr)
 				}
 			}
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "docker", "network", "ls", "--format", "{{.Name}}").Output(); err == nil {
+
+	// Only delete nft tables after all orphaned containers are confirmed dead.
+	if out, err := exec.CommandContext(ctx, "nft", "list", "tables").Output(); err != nil {
+		errs = append(errs, fmt.Errorf("reap list nft tables: %w", err))
+	} else {
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && strings.HasPrefix(fields[2], "ow_job_") {
+				swept = append(swept, "nft:"+fields[2])
+				if !dryRun && containerErr == nil {
+					if delOut, err := exec.CommandContext(ctx, "nft", "delete", "table", "inet", fields[2]).CombinedOutput(); err != nil {
+						errs = append(errs, fmt.Errorf("reap delete nft table %s: %w (%s)", fields[2], err, strings.TrimSpace(string(delOut))))
+					}
+				}
+			}
+		}
+	}
+
+	if out, err := exec.CommandContext(ctx, "docker", "network", "ls", "--format", "{{.Name}}").Output(); err != nil {
+		errs = append(errs, fmt.Errorf("reap list docker networks: %w", err))
+	} else {
 		for _, name := range strings.Split(string(out), "\n") {
 			name = strings.TrimSpace(name)
 			if strings.HasPrefix(name, "ow-net-") {
 				swept = append(swept, "network:"+name)
 				if !dryRun {
-					_ = exec.CommandContext(ctx, "docker", "network", "rm", name).Run()
+					if rmOut, err := exec.CommandContext(ctx, "docker", "network", "rm", name).CombinedOutput(); err != nil {
+						errs = append(errs, fmt.Errorf("reap remove network %s: %w (%s)", name, err, strings.TrimSpace(string(rmOut))))
+					}
 				}
 			}
 		}
 	}
-	if reaped, err := ReapStaleLock(s.LockPath, dryRun); err == nil && reaped {
-		swept = append(swept, "lock:"+s.LockPath)
-	}
+
 	if !dryRun && s.PauseIP.IsValid() {
-		_ = exec.CommandContext(ctx, "conntrack", "-D", "-s", s.PauseIP.String()).Run()
-		_ = exec.CommandContext(ctx, "conntrack", "-D", "-d", s.PauseIP.String()).Run()
+		for _, flag := range []string{"-s", "-d"} {
+			var stderr bytes.Buffer
+			cmd := exec.CommandContext(ctx, "conntrack", "-D", flag, s.PauseIP.String())
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil && !strings.Contains(stderr.String(), "0 flow entries have been deleted") {
+				errs = append(errs, fmt.Errorf("reap conntrack -D %s %s: %w (%s)", flag, s.PauseIP, err, strings.TrimSpace(stderr.String())))
+			}
+		}
 	}
-	return swept, nil
+
+	return swept, errors.Join(errs...)
 }
 
 func applyNft(ctx context.Context, rules string) error {

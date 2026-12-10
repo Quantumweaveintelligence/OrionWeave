@@ -62,6 +62,7 @@ func TestPreflightFailsClosed(t *testing.T) {
 		d := healthyPreflightDeps(map[string]string{
 			"net.bridge.bridge-nf-call-iptables":  "1",
 			"net.bridge.bridge-nf-call-ip6tables": "1",
+			"net.netfilter.nf_conntrack_helper":   "0",
 		})
 		d.RunscVersion = func() (string, error) { return "runsc version release-20250101.0", nil }
 		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "mismatch") {
@@ -81,6 +82,7 @@ func TestPreflightFailsClosed(t *testing.T) {
 		d := healthyPreflightDeps(map[string]string{
 			"net.bridge.bridge-nf-call-iptables":  "0",
 			"net.bridge.bridge-nf-call-ip6tables": "1",
+			"net.netfilter.nf_conntrack_helper":   "0",
 		})
 		d.WriteSysctl = func(string, string) error { return errors.New("permission denied") }
 		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "bridge-nf-call-iptables") {
@@ -92,6 +94,7 @@ func TestPreflightFailsClosed(t *testing.T) {
 		d := healthyPreflightDeps(map[string]string{
 			"net.bridge.bridge-nf-call-iptables":  "1",
 			"net.bridge.bridge-nf-call-ip6tables": "0",
+			"net.netfilter.nf_conntrack_helper":   "0",
 		})
 		d.WriteSysctl = func(string, string) error { return errors.New("permission denied") }
 		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "bridge-nf-call-ip6tables") {
@@ -103,6 +106,7 @@ func TestPreflightFailsClosed(t *testing.T) {
 		d := healthyPreflightDeps(map[string]string{
 			"net.bridge.bridge-nf-call-iptables":  "1",
 			"net.bridge.bridge-nf-call-ip6tables": "1",
+			"net.netfilter.nf_conntrack_helper":   "0",
 		})
 		d.HasStaleFlows = func(string) (bool, error) { return true, nil }
 		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "stale conntrack") {
@@ -114,6 +118,7 @@ func TestPreflightFailsClosed(t *testing.T) {
 		d := healthyPreflightDeps(map[string]string{
 			"net.bridge.bridge-nf-call-iptables":  "1",
 			"net.bridge.bridge-nf-call-ip6tables": "1",
+			"net.netfilter.nf_conntrack_helper":   "0",
 		})
 		d.DockerFirewallBackend = func() (string, error) { return "nftables", nil }
 		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "untested docker firewall backend") {
@@ -125,10 +130,21 @@ func TestPreflightFailsClosed(t *testing.T) {
 		d := healthyPreflightDeps(map[string]string{
 			"net.bridge.bridge-nf-call-iptables":  "1",
 			"net.bridge.bridge-nf-call-ip6tables": "1",
+			"net.netfilter.nf_conntrack_helper":   "0",
 		})
 		d.DockerFirewallBackend = func() (string, error) { return "", nil }
 		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "untested docker firewall backend") {
 			t.Fatalf("expected empty docker firewall backend to fail closed, got %v", err)
+		}
+	})
+
+	t.Run("nf_conntrack_helper_unreadable_fails_closed", func(t *testing.T) {
+		d := healthyPreflightDeps(map[string]string{
+			"net.bridge.bridge-nf-call-iptables":  "1",
+			"net.bridge.bridge-nf-call-ip6tables": "1",
+		})
+		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "nf_conntrack_helper") {
+			t.Fatalf("expected nf_conntrack_helper fail-closed error, got %v", err)
 		}
 	})
 }

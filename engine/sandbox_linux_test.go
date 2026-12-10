@@ -846,3 +846,14 @@ for i in range(30):
 		t.Fatalf("VerifyClean: %v", err)
 	}
 }
+
+// TestLinuxVAPTReapFailsClosedOnMissingBinary proves Reap does not swallow errors
+// when required system binaries (docker/nft/conntrack) are unavailable.
+func TestLinuxVAPTReapFailsClosedOnMissingBinary(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "reap-fail.lock")
+	if _, err := sb.Reap(context.Background(), false); err == nil {
+		t.Fatal("expected Reap to fail closed when docker/nft/conntrack are unavailable")
+	}
+}

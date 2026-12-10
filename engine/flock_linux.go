@@ -39,25 +39,25 @@ func AcquireJobLock(lockPath, jobID string) (*JobLock, error) {
 	return &JobLock{file: f, path: lockPath}, nil
 }
 
-// Release unlocks and removes the lock file.
+// Release unlocks and closes the lock file without unlinking the inode
+// (unlinking after LOCK_UN creates an inode A/B TOCTOU race with concurrent AcquireJobLock).
 func (l *JobLock) Release() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
 	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
 	err := l.file.Close()
-	_ = os.Remove(l.path)
 	l.file = nil
 	return err
 }
 
 // ReapStaleLock attempts a non-blocking flock on lockPath; if unheld (stale from a crashed process),
-// it removes the stale lock file (unless dryRun is true) and returns true.
+// it clears the stale job ID (unless dryRun is true) without unlinking the inode and returns true.
 func ReapStaleLock(lockPath string, dryRun bool) (bool, error) {
 	if _, err := os.Stat(lockPath); os.IsNotExist(err) {
 		return false, nil
 	}
-	f, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_RDWR|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -69,10 +69,12 @@ func ReapStaleLock(lockPath string, dryRun bool) (bool, error) {
 		_ = f.Close()
 		return false, nil // actively held by live process
 	}
+	if !dryRun {
+		_ = f.Truncate(0)
+		_, _ = f.Seek(0, 0)
+		_ = f.Sync()
+	}
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	_ = f.Close()
-	if !dryRun {
-		_ = os.Remove(lockPath)
-	}
 	return true, nil
 }
