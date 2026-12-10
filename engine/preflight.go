@@ -103,15 +103,16 @@ func Preflight(d PreflightDeps) error {
 	}
 
 	// Disable automatic conntrack helper assignment so `related` cannot admit helper expectations.
+	// Linux 6.0+ removed nf_conntrack_helper (always off); on 5.x kernels it must be readable and 0.
 	ctHelperVal, err := d.ReadSysctl("net.netfilter.nf_conntrack_helper")
-	if err != nil {
+	if err != nil && maj < 6 {
 		_ = d.Modprobe("nf_conntrack")
 		ctHelperVal, err = d.ReadSysctl("net.netfilter.nf_conntrack_helper")
 		if err != nil {
 			return fmt.Errorf("read sysctl net.netfilter.nf_conntrack_helper: %w", err)
 		}
 	}
-	if strings.TrimSpace(ctHelperVal) != "0" {
+	if err == nil && strings.TrimSpace(ctHelperVal) != "0" {
 		if err := d.WriteSysctl("net.netfilter.nf_conntrack_helper", "0"); err != nil {
 			return fmt.Errorf("disable net.netfilter.nf_conntrack_helper: %w", err)
 		}

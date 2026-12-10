@@ -143,8 +143,9 @@ func TestPreflightFailsClosed(t *testing.T) {
 			"net.bridge.bridge-nf-call-iptables":  "1",
 			"net.bridge.bridge-nf-call-ip6tables": "1",
 		})
+		d.KernelRelease = func() (string, error) { return "5.15.0-generic", nil }
 		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "nf_conntrack_helper") {
-			t.Fatalf("expected nf_conntrack_helper fail-closed error, got %v", err)
+			t.Fatalf("expected nf_conntrack_helper fail-closed error on 5.x kernel, got %v", err)
 		}
 	})
 }
