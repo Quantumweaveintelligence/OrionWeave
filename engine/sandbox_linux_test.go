@@ -1233,7 +1233,10 @@ func TestLinuxControllerTaintRecoveryWithRealFlock(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	job, scope := linuxControllerTestJobAndScope()
-	t.Cleanup(func() { _, _ = sb.Reap(context.Background(), false) })
+	t.Cleanup(func() {
+		_ = sb.Teardown(context.Background(), job.JobID)
+		_, _ = sb.Reap(context.Background(), false)
+	})
 
 	_, runErr := c.RunJob(ctx, job, scope)
 	c.Wait()
