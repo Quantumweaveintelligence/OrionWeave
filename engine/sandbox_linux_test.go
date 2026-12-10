@@ -188,12 +188,19 @@ func requireRealSandboxDeps(t *testing.T) {
 	}
 }
 
-func startTestTarget(t *testing.T) string {
+func startTestTargetOnJobNet(t *testing.T, jobID string) (string, func()) {
 	t.Helper()
+	_, table, _, err := JobNetworkIDs(jobID)
+	if err != nil {
+		t.Fatalf("JobNetworkIDs: %v", err)
+	}
+	netName := "ow-net-" + strings.TrimPrefix(table, "ow_job_")
 	name := fmt.Sprintf("ow-target-%d", time.Now().UnixNano())
+	targetIP := "172.31.0.2"
 	out, err := exec.Command("docker", "run", "-d", "--rm", "--name", name,
+		"--network", netName, "--ip", targetIP,
 		"python:3.12-alpine", "python3", "-c",
-		`import socket, threading
+		`import socket, threading, time
 def serve(port, reply):
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -212,32 +219,25 @@ def serve(port, reply):
         threading.Thread(target=h, args=(c,), daemon=True).start()
 for p, r in [(9090, b"TARGET_9090\n"), (9091, b"TARGET_9091\n"), (9092, b"HOLD")]:
     threading.Thread(target=serve, args=(p, r), daemon=True).start()
-import time; time.Sleep = time.sleep; time.sleep(300)`,
+time.sleep(300)`,
 	).CombinedOutput()
 	if err != nil {
 		t.Fatalf("start target container: %v (%s)", err, string(out))
 	}
-	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
+	stop := func() { _ = exec.Command("docker", "rm", "-f", name).Run() }
+	t.Cleanup(stop)
 
-	ipOut, err := exec.Command("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name).Output()
-	if err != nil {
-		t.Fatalf("inspect target IP: %v", err)
-	}
-	ip := strings.TrimSpace(string(ipOut))
-	if ip == "" {
-		t.Fatal("empty target IP")
-	}
 	// Wait briefly for target listeners to bind.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if c, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "9090"), 200*time.Millisecond); err == nil {
+		if c, err := net.DialTimeout("tcp", net.JoinHostPort(targetIP, "9090"), 200*time.Millisecond); err == nil {
 			_ = c.Close()
-			return ip
+			return targetIP, stop
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("target %s:9090 did not become ready", ip)
-	return ip
+	t.Fatalf("target %s:9090 did not become ready", targetIP)
+	return targetIP, stop
 }
 
 func readNftCounter(t *testing.T, table, counter string) int64 {
@@ -293,7 +293,6 @@ func conntrackStdout(args ...string) (string, error) {
 func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 	requireRealSandboxDeps(t)
 	ctx := context.Background()
-	targetIP := startTestTarget(t)
 
 	sb := NewLinuxSandbox()
 	sb.LockPath = filepath.Join(t.TempDir(), "enforce.lock")
@@ -308,6 +307,7 @@ func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateNetns: %v", err)
 	}
+	targetIP, stopTarget := startTestTargetOnJobNet(t, jobID)
 
 	// Start test proxy on GatewayIP:0 after bridge exists.
 	ln, err := net.Listen("tcp", net.JoinHostPort(sb.GatewayIP.String(), "0"))
@@ -389,6 +389,7 @@ func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 		t.Fatalf("expected IPv6 connect to fail, got success: %s", out)
 	}
 
+	stopTarget()
 	if err := sb.Teardown(ctx, jobID); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
@@ -402,7 +403,6 @@ func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
 func TestLinuxSandboxConntrackAbortAndNoStaleReuse(t *testing.T) {
 	requireRealSandboxDeps(t)
 	ctx := context.Background()
-	targetIP := startTestTarget(t)
 
 	sb := NewLinuxSandbox()
 	sb.LockPath = filepath.Join(t.TempDir(), "ct-abort.lock")
@@ -417,6 +417,7 @@ func TestLinuxSandboxConntrackAbortAndNoStaleReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateNetns job1: %v", err)
 	}
+	targetIP, stopTarget := startTestTargetOnJobNet(t, job1)
 	if err := sb.SetupNftables(ctx, job1, contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9092}}}, map[string][]string{"target.test": {targetIP}}); err != nil {
 		t.Fatalf("SetupNftables job1: %v", err)
 	}
@@ -463,6 +464,7 @@ func TestLinuxSandboxConntrackAbortAndNoStaleReuse(t *testing.T) {
 		t.Fatalf("expected empty conntrack for mark 0x%08x after abort, err=%v out=%q", mark1, err, ct)
 	}
 	_ = exec.Command("docker", "rm", "-f", holderName).Run()
+	stopTarget()
 	if err := sb.Teardown(ctx, job1); err != nil {
 		t.Fatalf("Teardown job1: %v", err)
 	}
@@ -478,19 +480,21 @@ func TestLinuxSandboxConntrackAbortAndNoStaleReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateNetns job2: %v", err)
 	}
-	if err := sb.SetupNftables(ctx, job2, contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9099}}}, map[string][]string{"target.test": {targetIP}}); err != nil {
+	targetIP2, stopTarget2 := startTestTargetOnJobNet(t, job2)
+	if err := sb.SetupNftables(ctx, job2, contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9099}}}, map[string][]string{"target.test": {targetIP2}}); err != nil {
 		t.Fatalf("SetupNftables job2: %v", err)
 	}
 	if err := sb.AddToolRules(ctx, job2, contracts.ToolManifest{SpeaksHTTP: false}, 0, 12); err != nil {
 		t.Fatalf("AddToolRules job2: %v", err)
 	}
 	if _, err := runInSandboxPause(pause2, fmt.Sprintf(
-		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9092))`, targetIP)); err == nil {
+		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9092))`, targetIP2)); err == nil {
 		t.Fatal("expected job2 connect to 9092 to fail")
 	}
 	if got := readNftCounter(t, table2, "default_drop_fwd"); got == 0 {
 		t.Fatal("expected default_drop_fwd > 0 in job2")
 	}
+	stopTarget2()
 	if err := sb.Teardown(ctx, job2); err != nil {
 		t.Fatalf("Teardown job2: %v", err)
 	}
@@ -504,7 +508,6 @@ func TestLinuxSandboxConntrackAbortAndNoStaleReuse(t *testing.T) {
 func TestLinuxSandboxNaabuSharedRateBucket(t *testing.T) {
 	requireRealSandboxDeps(t)
 	ctx := context.Background()
-	targetIP := startTestTarget(t)
 
 	sb := NewLinuxSandbox()
 	sb.LockPath = filepath.Join(t.TempDir(), "rate.lock")
@@ -519,6 +522,7 @@ func TestLinuxSandboxNaabuSharedRateBucket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateNetns: %v", err)
 	}
+	targetIP, stopTarget := startTestTargetOnJobNet(t, jobID)
 	scope := contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9090, 9091}}}
 	if err := sb.SetupNftables(ctx, jobID, scope, map[string][]string{"target.test": {targetIP}}); err != nil {
 		t.Fatalf("SetupNftables: %v", err)
@@ -549,6 +553,7 @@ for i in range(30):
 		t.Fatalf("expected excess burst packets to hit default_drop_fwd, got 0 (allow_fwd=%d)", allowed)
 	}
 
+	stopTarget()
 	if err := sb.Teardown(ctx, jobID); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}
