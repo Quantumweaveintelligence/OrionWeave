@@ -1118,7 +1118,8 @@ func TestLinuxAbortIdempotent(t *testing.T) {
 }
 
 type noopLinuxRunner struct {
-	removeErr error
+	removeErr    error
+	removeCalled atomic.Int32
 }
 
 func (r *noopLinuxRunner) Create(_ context.Context, _ ContainerSpec) (string, error) {
@@ -1131,7 +1132,10 @@ func (r *noopLinuxRunner) Wait(_ context.Context, _ string) (ContainerResult, er
 func (r *noopLinuxRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, error) {
 	return []byte("{}"), nil
 }
-func (r *noopLinuxRunner) Remove(_ context.Context, _ string) error { return r.removeErr }
+func (r *noopLinuxRunner) Remove(_ context.Context, _ string) error {
+	r.removeCalled.Add(1)
+	return r.removeErr
+}
 
 type verifyOnceFailSandbox struct {
 	*LinuxSandbox
@@ -1147,10 +1151,14 @@ func (v *verifyOnceFailSandbox) VerifyClean(ctx context.Context, jobID string) e
 
 func linuxControllerTestJobAndScope() (contracts.ScanJob, contracts.ScopeRecord) {
 	job := contracts.ScanJob{
-		JobID:     "flock-ctrl-01",
-		Tool:      "httpx",
-		Targets:   []string{"https://93.184.216.34"},
-		PinnedDNS: map[string][]string{"93.184.216.34": {"93.184.216.34"}},
+		Version:      "1.0.0",
+		JobID:        "flock-ctrl-01",
+		EngagementID: "eng-flock",
+		Tool:         "httpx",
+		Tier:         contracts.TierSafeActive,
+		ScopeSHA256:  "abc123",
+		Targets:      []string{"93.184.216.34"},
+		PinnedDNS:    map[string][]string{"93.184.216.34": {"93.184.216.34"}},
 	}
 	scope := contracts.ScopeRecord{
 		Version:      "1.0.0",
@@ -1227,9 +1235,12 @@ func TestLinuxControllerTaintRecoveryWithRealFlock(t *testing.T) {
 	job, scope := linuxControllerTestJobAndScope()
 	t.Cleanup(func() { _, _ = sb.Reap(context.Background(), false) })
 
-	_, _ = c.RunJob(ctx, job, scope)
+	_, runErr := c.RunJob(ctx, job, scope)
 	c.Wait()
 
+	if rn.removeCalled.Load() < 1 {
+		t.Fatalf("expected RunJob to reach container Remove (got runErr=%v)", runErr)
+	}
 	if exitCode.Load() != -1 {
 		t.Fatalf("expected taint recovery to succeed without exitFunc, got exit(%d) (ReleaseLock missing?)", exitCode.Load())
 	}
@@ -1262,9 +1273,13 @@ func TestLinuxControllerVerifyCleanRecoveryWithRealFlock(t *testing.T) {
 	job.JobID = "flock-vc-01"
 	t.Cleanup(func() { _, _ = base.Reap(context.Background(), false) })
 
-	_, _ = c.RunJob(ctx, job, scope)
+	_, runErr := c.RunJob(ctx, job, scope)
 	c.Wait()
 
+	if rn.removeCalled.Load() < 1 || !sb.failed.Load() {
+		t.Fatalf("expected RunJob to reach Remove + VerifyClean (got runErr=%v removeCalled=%d verifyFailed=%v)",
+			runErr, rn.removeCalled.Load(), sb.failed.Load())
+	}
 	if exitCode.Load() != -1 {
 		t.Fatalf("expected VerifyClean recovery to succeed without exitFunc, got exit(%d)", exitCode.Load())
 	}
