@@ -3,12 +3,20 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
 
 func requireRootUnshare(t *testing.T) {
@@ -167,5 +175,378 @@ func TestLinuxVerifyCleanAndReap(t *testing.T) {
 	}
 	if err := sb.VerifyClean(ctx, jobID); err != nil {
 		t.Fatalf("VerifyClean after Reap: %v", err)
+	}
+}
+
+func requireRealSandboxDeps(t *testing.T) {
+	t.Helper()
+	requireRootUnshare(t)
+	for _, bin := range []string{"docker", "iptables", "conntrack", "runsc"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s not found", bin)
+		}
+	}
+}
+
+func startTestTarget(t *testing.T) string {
+	t.Helper()
+	name := fmt.Sprintf("ow-target-%d", time.Now().UnixNano())
+	out, err := exec.Command("docker", "run", "-d", "--rm", "--name", name,
+		"python:3.12-alpine", "python3", "-c",
+		`import socket, threading
+def serve(port, reply):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", port))
+    s.listen(64)
+    while True:
+        c, _ = s.accept()
+        def h(conn):
+            try:
+                if reply == b"HOLD":
+                    conn.recv(16)
+                else:
+                    conn.sendall(reply)
+            finally:
+                conn.close()
+        threading.Thread(target=h, args=(c,), daemon=True).start()
+for p, r in [(9090, b"TARGET_9090\n"), (9091, b"TARGET_9091\n"), (9092, b"HOLD")]:
+    threading.Thread(target=serve, args=(p, r), daemon=True).start()
+import time; time.Sleep = time.sleep; time.sleep(300)`,
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("start target container: %v (%s)", err, string(out))
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
+
+	ipOut, err := exec.Command("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name).Output()
+	if err != nil {
+		t.Fatalf("inspect target IP: %v", err)
+	}
+	ip := strings.TrimSpace(string(ipOut))
+	if ip == "" {
+		t.Fatal("empty target IP")
+	}
+	// Wait briefly for target listeners to bind.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "9090"), 200*time.Millisecond); err == nil {
+			_ = c.Close()
+			return ip
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("target %s:9090 did not become ready", ip)
+	return ip
+}
+
+func readNftCounter(t *testing.T, table, counter string) int64 {
+	t.Helper()
+	out, err := exec.Command("nft", "list", "counter", "inet", table, counter).CombinedOutput()
+	if err != nil {
+		t.Fatalf("nft list counter %s %s: %v (%s)", table, counter, err, string(out))
+	}
+	fields := strings.Fields(string(out))
+	for i, f := range fields {
+		if f == "packets" && i+1 < len(fields) {
+			n, err := strconv.ParseInt(fields[i+1], 10, 64)
+			if err != nil {
+				t.Fatalf("parse counter %s: %v", counter, err)
+			}
+			return n
+		}
+	}
+	t.Fatalf("packets field not found in nft counter output: %s", string(out))
+	return 0
+}
+
+func runInSandboxPause(pauseID string, pyCode string) (string, error) {
+	out, err := exec.Command("docker", "run", "--rm",
+		"--runtime=runsc",
+		"--network=container:"+pauseID,
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges:true",
+		"--user", "10001:10001",
+		"python:3.12-alpine",
+		"python3", "-c", pyCode,
+	).CombinedOutput()
+	return string(out), err
+}
+
+func conntrackStdout(args ...string) (string, error) {
+	var out, stderr bytes.Buffer
+	cmd := exec.Command("conntrack", args...)
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		return "", fmt.Errorf("%w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// TestLinuxSandboxEnforcementHTTPxAndFailClosed proves on a real runsc + nftables sandbox:
+// (a) non-allowed ports are blocked and increment default_drop_fwd,
+// (b) allowed HTTP traffic is redirected through the proxy (redirect_cnt > 0),
+// (c) removing the dnat rule fails closed (default_drop_fwd increments, never goes direct),
+// (d) UDP and IPv6 attempts are dropped.
+func TestLinuxSandboxEnforcementHTTPxAndFailClosed(t *testing.T) {
+	requireRealSandboxDeps(t)
+	ctx := context.Background()
+	targetIP := startTestTarget(t)
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "enforce.lock")
+	jobID := "enforce-http-01"
+	_, table, _, err := JobNetworkIDs(jobID)
+	if err != nil {
+		t.Fatalf("JobNetworkIDs: %v", err)
+	}
+	t.Cleanup(func() { _ = sb.Teardown(ctx, jobID) })
+
+	pauseID, err := sb.CreateNetns(ctx, jobID)
+	if err != nil {
+		t.Fatalf("CreateNetns: %v", err)
+	}
+
+	// Start test proxy on GatewayIP:0 after bridge exists.
+	ln, err := net.Listen("tcp", net.JoinHostPort(sb.GatewayIP.String(), "0"))
+	if err != nil {
+		t.Fatalf("listen proxy on %s: %v", sb.GatewayIP, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	proxyPort := ln.Addr().(*net.TCPAddr).Port
+	var proxyHits atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			proxyHits.Add(1)
+			_, _ = c.Write([]byte("PROXY_OK\n"))
+			_ = c.Close()
+		}
+	}()
+
+	scope := contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9090}}}
+	if err := sb.SetupNftables(ctx, jobID, scope, map[string][]string{"target.test": {targetIP}}); err != nil {
+		t.Fatalf("SetupNftables: %v", err)
+	}
+	httpx := contracts.ToolManifest{SpeaksHTTP: true, NeedsTLSPassthrough: false}
+	if err := sb.AddToolRules(ctx, jobID, httpx, proxyPort, 12); err != nil {
+		t.Fatalf("AddToolRules: %v", err)
+	}
+
+	// (a) Non-allowed port 9091 blocked + default_drop_fwd increments.
+	dropBefore := readNftCounter(t, table, "default_drop_fwd")
+	if out, err := runInSandboxPause(pauseID, fmt.Sprintf(
+		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9091))`, targetIP)); err == nil {
+		t.Fatalf("expected non-allowed port 9091 to fail, got success: %s", out)
+	}
+	if got := readNftCounter(t, table, "default_drop_fwd"); got <= dropBefore {
+		t.Fatalf("expected default_drop_fwd > %d, got %d", dropBefore, got)
+	}
+
+	// (b) Allowed port 9090 redirects through proxy + redirect_cnt increments.
+	redirBefore := readNftCounter(t, table, "redirect_cnt")
+	out, err := runInSandboxPause(pauseID, fmt.Sprintf(
+		`import socket; s=socket.socket(); s.settimeout(2.0); s.connect((%q, 9090)); print(s.recv(64).decode().strip())`, targetIP))
+	if err != nil || !strings.Contains(out, "PROXY_OK") {
+		t.Fatalf("expected PROXY_OK via redirect, err=%v out=%q", err, out)
+	}
+	if proxyHits.Load() < 1 {
+		t.Fatal("proxy listener received 0 connections")
+	}
+	if got := readNftCounter(t, table, "redirect_cnt"); got <= redirBefore {
+		t.Fatalf("expected redirect_cnt > %d, got %d", redirBefore, got)
+	}
+
+	// (c) Remove dnat rule -> allowed port 9090 fails closed (never goes direct).
+	if flushOut, err := exec.Command("nft", "flush", "chain", "inet", table, "prerouting").CombinedOutput(); err != nil {
+		t.Fatalf("flush prerouting: %v (%s)", err, string(flushOut))
+	}
+	dropBefore = readNftCounter(t, table, "default_drop_fwd")
+	if out, err := runInSandboxPause(pauseID, fmt.Sprintf(
+		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9090)); print(s.recv(64).decode())`, targetIP)); err == nil {
+		t.Fatalf("expected fail-closed after dnat removal, got direct connection: %s", out)
+	}
+	if got := readNftCounter(t, table, "default_drop_fwd"); got <= dropBefore {
+		t.Fatalf("expected default_drop_fwd to increment without dnat, before=%d after=%d", dropBefore, got)
+	}
+
+	// (d) UDP and IPv6 are dropped.
+	udpBefore := readNftCounter(t, table, "udp_drop")
+	_, _ = runInSandboxPause(pauseID, fmt.Sprintf(
+		`import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b"hi", (%q, 9090))`, targetIP))
+	if got := readNftCounter(t, table, "udp_drop"); got <= udpBefore {
+		t.Fatalf("expected udp_drop > %d, got %d", udpBefore, got)
+	}
+	if out, err := runInSandboxPause(pauseID,
+		`import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_STREAM); s.settimeout(1.0); s.connect(("2001:db8::1", 80))`); err == nil {
+		t.Fatalf("expected IPv6 connect to fail, got success: %s", out)
+	}
+
+	if err := sb.Teardown(ctx, jobID); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+	if err := sb.VerifyClean(ctx, jobID); err != nil {
+		t.Fatalf("VerifyClean: %v", err)
+	}
+}
+
+// TestLinuxSandboxConntrackAbortAndNoStaleReuse verifies Abort deletes conntrack entries
+// for PauseIP and JobMark, and a subsequent job with the same PauseIP cannot reuse a stale flow.
+func TestLinuxSandboxConntrackAbortAndNoStaleReuse(t *testing.T) {
+	requireRealSandboxDeps(t)
+	ctx := context.Background()
+	targetIP := startTestTarget(t)
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "ct-abort.lock")
+	job1 := "ct-abort-01"
+	_, _, mark1, err := JobNetworkIDs(job1)
+	if err != nil {
+		t.Fatalf("JobNetworkIDs: %v", err)
+	}
+	t.Cleanup(func() { _ = sb.Teardown(ctx, job1) })
+
+	pause1, err := sb.CreateNetns(ctx, job1)
+	if err != nil {
+		t.Fatalf("CreateNetns job1: %v", err)
+	}
+	if err := sb.SetupNftables(ctx, job1, contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9092}}}, map[string][]string{"target.test": {targetIP}}); err != nil {
+		t.Fatalf("SetupNftables job1: %v", err)
+	}
+	if err := sb.AddToolRules(ctx, job1, contracts.ToolManifest{SpeaksHTTP: false}, 0, 12); err != nil {
+		t.Fatalf("AddToolRules job1: %v", err)
+	}
+
+	// Open a long-lived TCP flow from PauseIP -> targetIP:9092.
+	holderName := fmt.Sprintf("ow-holder-%d", time.Now().UnixNano())
+	out, err := exec.Command("docker", "run", "-d", "--rm", "--name", holderName,
+		"--runtime=runsc", "--network=container:"+pause1, "--cap-drop=ALL", "--user", "10001:10001",
+		"python:3.12-alpine", "python3", "-c",
+		fmt.Sprintf(`import socket, time; s=socket.socket(); s.connect((%q, 9092)); time.sleep(30)`, targetIP),
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("start holder: %v (%s)", err, string(out))
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", holderName).Run() })
+
+	var foundCT bool
+	for i := 0; i < 30; i++ {
+		ct, _ := conntrackStdout("-L", "-s", sb.PauseIP.String())
+		if ct != "" {
+			foundCT = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !foundCT {
+		t.Fatalf("expected conntrack entry for %s before abort", sb.PauseIP)
+	}
+
+	if err := sb.Abort(ctx, job1); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	if ct, err := conntrackStdout("-L", "-s", sb.PauseIP.String()); err != nil || ct != "" {
+		t.Fatalf("expected empty conntrack for %s after abort, err=%v out=%q", sb.PauseIP, err, ct)
+	}
+	if ct, err := conntrackStdout("-L", "-m", fmt.Sprintf("0x%08x", mark1)); err != nil || ct != "" {
+		t.Fatalf("expected empty conntrack for mark 0x%08x after abort, err=%v out=%q", mark1, err, ct)
+	}
+	_ = exec.Command("docker", "rm", "-f", holderName).Run()
+	if err := sb.Teardown(ctx, job1); err != nil {
+		t.Fatalf("Teardown job1: %v", err)
+	}
+	if err := sb.VerifyClean(ctx, job1); err != nil {
+		t.Fatalf("VerifyClean job1: %v", err)
+	}
+
+	// Job 2 reuses the same PauseIP (172.31.0.3) without port 9092 allowed: must not reuse stale flow.
+	job2 := "ct-reuse-02"
+	_, table2, _, _ := JobNetworkIDs(job2)
+	t.Cleanup(func() { _ = sb.Teardown(ctx, job2) })
+	pause2, err := sb.CreateNetns(ctx, job2)
+	if err != nil {
+		t.Fatalf("CreateNetns job2: %v", err)
+	}
+	if err := sb.SetupNftables(ctx, job2, contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9099}}}, map[string][]string{"target.test": {targetIP}}); err != nil {
+		t.Fatalf("SetupNftables job2: %v", err)
+	}
+	if err := sb.AddToolRules(ctx, job2, contracts.ToolManifest{SpeaksHTTP: false}, 0, 12); err != nil {
+		t.Fatalf("AddToolRules job2: %v", err)
+	}
+	if _, err := runInSandboxPause(pause2, fmt.Sprintf(
+		`import socket; s=socket.socket(); s.settimeout(1.0); s.connect((%q, 9092))`, targetIP)); err == nil {
+		t.Fatal("expected job2 connect to 9092 to fail")
+	}
+	if got := readNftCounter(t, table2, "default_drop_fwd"); got == 0 {
+		t.Fatal("expected default_drop_fwd > 0 in job2")
+	}
+	if err := sb.Teardown(ctx, job2); err != nil {
+		t.Fatalf("Teardown job2: %v", err)
+	}
+	if err := sb.VerifyClean(ctx, job2); err != nil {
+		t.Fatalf("VerifyClean job2: %v", err)
+	}
+}
+
+// TestLinuxSandboxNaabuSharedRateBucket fires a burst across two allowed naabu ports
+// and proves both rules share the single @job_rate bucket (<= 12/s + burst 12).
+func TestLinuxSandboxNaabuSharedRateBucket(t *testing.T) {
+	requireRealSandboxDeps(t)
+	ctx := context.Background()
+	targetIP := startTestTarget(t)
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "rate.lock")
+	jobID := "rate-bucket-01"
+	_, table, _, err := JobNetworkIDs(jobID)
+	if err != nil {
+		t.Fatalf("JobNetworkIDs: %v", err)
+	}
+	t.Cleanup(func() { _ = sb.Teardown(ctx, jobID) })
+
+	pauseID, err := sb.CreateNetns(ctx, jobID)
+	if err != nil {
+		t.Fatalf("CreateNetns: %v", err)
+	}
+	scope := contracts.ScopeRecord{InScope: contracts.InScope{Ports: []int{9090, 9091}}}
+	if err := sb.SetupNftables(ctx, jobID, scope, map[string][]string{"target.test": {targetIP}}); err != nil {
+		t.Fatalf("SetupNftables: %v", err)
+	}
+	if err := sb.AddToolRules(ctx, jobID, contracts.ToolManifest{SpeaksHTTP: false}, 0, 12); err != nil {
+		t.Fatalf("AddToolRules: %v", err)
+	}
+
+	// Fire 30 rapid non-blocking SYN attempts split across ports 9090 and 9091.
+	_, _ = runInSandboxPause(pauseID, fmt.Sprintf(`import socket, struct
+for i in range(30):
+    port = 9090 if i %% 2 == 0 else 9091
+    s = socket.socket()
+    s.setblocking(False)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    try:
+        s.connect((%q, port))
+    except BlockingIOError:
+        pass
+    s.close()`, targetIP))
+
+	allowed := readNftCounter(t, table, "allow_fwd")
+	dropped := readNftCounter(t, table, "default_drop_fwd")
+	if allowed == 0 || allowed > 15 {
+		t.Fatalf("expected shared bucket to allow 1..15 packets in burst (12/s burst 12), got allow_fwd=%d default_drop_fwd=%d", allowed, dropped)
+	}
+	if dropped == 0 {
+		t.Fatalf("expected excess burst packets to hit default_drop_fwd, got 0 (allow_fwd=%d)", allowed)
+	}
+
+	if err := sb.Teardown(ctx, jobID); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+	if err := sb.VerifyClean(ctx, jobID); err != nil {
+		t.Fatalf("VerifyClean: %v", err)
 	}
 }

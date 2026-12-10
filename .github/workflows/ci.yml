@@ -73,7 +73,20 @@ jobs:
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap'
+          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket'
+
+      - name: Ruleset fail-closed self-test (must fail)
+        timeout-minutes: 2
+        run: |
+          rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
+          sed -i 's/default_drop_fwd drop/default_drop_fwd_REMOVED accept/' /tmp/ow-selftest/engine/nft_rules.go
+          if (cd /tmp/ow-selftest && go test ./engine -run TestNftRulesSecurityInvariants); then
+            echo "ERROR: TestNftRulesSecurityInvariants did not fail when default_drop_fwd was removed!"
+            rm -rf /tmp/ow-selftest
+            exit 1
+          fi
+          rm -rf /tmp/ow-selftest
+          echo "OK: Ruleset fail-closed self-test failed as expected."
 
       - name: Independent cleanup check (always)
         if: always()

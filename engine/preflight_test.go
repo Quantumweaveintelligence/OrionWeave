@@ -109,3 +109,35 @@ func TestPreflightFailsClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestPreflightKernelVersionIntegerComparison(t *testing.T) {
+	baseSysctls := func() map[string]string {
+		return map[string]string{
+			"net.bridge.bridge-nf-call-iptables":  "1",
+			"net.bridge.bridge-nf-call-ip6tables": "1",
+			"net.netfilter.nf_conntrack_helper":   "0",
+		}
+	}
+	for _, tc := range []struct {
+		rel  string
+		pass bool
+	}{
+		{"5.2.0-generic", true},
+		{"5.10.0-28-amd64", true},
+		{"6.1.0", true},
+		{"7.0.0-1020-azure", true},
+		{"5.1.99", false},
+	} {
+		t.Run(tc.rel, func(t *testing.T) {
+			d := healthyPreflightDeps(baseSysctls())
+			d.KernelRelease = func() (string, error) { return tc.rel, nil }
+			err := Preflight(d)
+			if tc.pass && err != nil {
+				t.Fatalf("expected %s to pass, got %v", tc.rel, err)
+			}
+			if !tc.pass && err == nil {
+				t.Fatalf("expected %s to fail, got nil", tc.rel)
+			}
+		})
+	}
+}
