@@ -410,11 +410,14 @@ func (s *LinuxSandbox) VerifyClean(ctx context.Context, jobID string) error {
 		}
 	}
 
-	ctOut, err := exec.CommandContext(ctx, "conntrack", "-L", "-m", fmt.Sprintf("0x%08x", mark)).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("verify clean conntrack: %w (%s)", err, strings.TrimSpace(string(ctOut)))
+	var ctOut, ctErr bytes.Buffer
+	ctCmd := exec.CommandContext(ctx, "conntrack", "-L", "-m", fmt.Sprintf("0x%08x", mark))
+	ctCmd.Stdout = &ctOut
+	ctCmd.Stderr = &ctErr
+	if err := ctCmd.Run(); err != nil {
+		return fmt.Errorf("verify clean conntrack: %w (%s)", err, strings.TrimSpace(ctErr.String()))
 	}
-	if strings.TrimSpace(string(ctOut)) != "" {
+	if strings.TrimSpace(ctOut.String()) != "" {
 		return fmt.Errorf("leftover conntrack entries for mark 0x%08x", mark)
 	}
 	return nil
