@@ -895,9 +895,9 @@ func TestLinuxVAPTReapNftSurvivesContainerRemoveFailure(t *testing.T) {
 	// Seed a labeled container that Reap will find.
 	out, err := exec.Command("docker", "run", "-d", "--name", ctrName,
 		"--label", "orionweave.job=vapt07test",
-		"alpine:latest", "sleep", "300").CombinedOutput()
+		"alpine:latest", "sleep", "300").Output()
 	if err != nil {
-		t.Fatalf("seed container: %v (%s)", err, out)
+		t.Fatalf("seed container: %v", err)
 	}
 	ctrID := strings.TrimSpace(string(out))
 	defer func() { _ = exec.Command("docker", "rm", "-f", ctrID).Run() }()

@@ -52,6 +52,7 @@ type JobController struct {
 	reapErr      error
 	recovering   bool
 	recoveryOnce sync.Once
+	reapMu       sync.Mutex
 
 	// leakedJobs tracks jobs where VerifyClean failed.
 	// Controller refuses new jobs until the reaper clears them.
@@ -95,6 +96,9 @@ func (c *JobController) ReapDryRun(ctx context.Context) ([]string, error) {
 // If all attempts fail, calls exitFunc(1) so systemd can restart the process.
 // Worst case wall time: ~51s (3×15s attempts + 1s + 5s sleeps).
 func (c *JobController) ReapWithRetry(ctx context.Context) ([]string, error) {
+	c.reapMu.Lock()
+	defer c.reapMu.Unlock()
+
 	delays := []time.Duration{1 * time.Second, 5 * time.Second}
 	var lastErr error
 
