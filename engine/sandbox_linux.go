@@ -582,6 +582,17 @@ func (s *LinuxSandbox) Reap(ctx context.Context, dryRun bool) ([]string, error) 
 		}
 	}
 
+	if !dryRun && containerErr == nil {
+		s.mu.Lock()
+		for jid, st := range s.jobs {
+			if st.dnsStub != nil {
+				_ = st.dnsStub.Close()
+			}
+			delete(s.jobs, jid)
+		}
+		s.mu.Unlock()
+	}
+
 	if !dryRun && s.PauseIP.IsValid() {
 		if err := deleteConntrackFor(ctx, s.PauseIP); err != nil {
 			errs = append(errs, err)
