@@ -814,6 +814,7 @@ func TestLinuxSandboxNaabuSharedRateBucket(t *testing.T) {
 	}
 
 	// Fire 30 rapid non-blocking SYN attempts split across ports 9090 and 9091.
+	burstStart := time.Now()
 	burstOut, burstErr := runInSandboxPause(pauseID, fmt.Sprintf(`import socket, struct
 for i in range(30):
     port = 9090 if i %% 2 == 0 else 9091
@@ -825,11 +826,13 @@ for i in range(30):
     except BlockingIOError:
         pass
     s.close()`, targetIP))
+	elapsed := time.Since(burstStart)
 
 	allowed := readNftCounter(t, table, "allow_fwd")
 	dropped := readNftCounter(t, table, "default_drop_fwd")
-	if allowed < 1 || allowed > 15 {
-		t.Fatalf("expected shared bucket to allow 1..15 packets in burst (12/s burst 12), got allow_fwd=%d default_drop_fwd=%d (err=%v out=%q)", allowed, dropped, burstErr, burstOut)
+	maxAllowed := int64(12 + int(elapsed.Seconds()*12) + 3)
+	if allowed < 1 || allowed > maxAllowed {
+		t.Fatalf("expected shared bucket to allow 1..%d packets (12/s burst 12 over %v), got allow_fwd=%d default_drop_fwd=%d (err=%v out=%q)", maxAllowed, elapsed, allowed, dropped, burstErr, burstOut)
 	}
 	if dropped == 0 {
 		t.Fatalf("expected excess burst packets to hit default_drop_fwd, got 0 (allow_fwd=%d)", allowed)

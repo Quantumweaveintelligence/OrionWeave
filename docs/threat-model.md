@@ -13,8 +13,8 @@
 
 ## Crash-Window Policy (SIGKILL / Unclean Engine Exit)
 
-If the OrionWeave engine process is terminated with `SIGKILL`, the kernel immediately closes its `flock` file descriptor (`O_CLOEXEC` ensures child processes cannot inherit and hold the lock). Until cleanup runs, any already-running workload container retains access *only* to the job's previously allowed destinations under the existing `ow_job_*` setup ruleset.
+If the OrionWeave engine process is terminated with `SIGKILL`, the kernel immediately closes its `flock` file descriptor (Go's `os.OpenFile` sets `O_CLOEXEC`, and no child process receives the fd via `ExtraFiles`). Until cleanup runs, any already-running workload container retains access *only* to the job's previously allowed destinations under the existing `ow_job_*` setup ruleset.
 
-**Policy & Maximum Window:**
-1. **Supervisor Watchdog (`<= 5 seconds`):** Production deployments run the engine under a supervisor (`systemd` with `Restart=always`, `RestartSec=2s`, and `ExecStartPre` running startup `Reap()`). Because `flock` is released immediately on `SIGKILL`, `Reap()` sweeps orphaned containers, `ow_job_*` tables, `ow-net-*` networks, and `PauseIP` conntrack entries within **at most 5 seconds** of engine death.
-2. **In-Container Hard Deadline (`<= ToolTimeoutSeconds`, max `600s` fallback):** Every workload container runs with an internal `timeout -k 5 <ToolTimeoutSeconds>` wrapper and `JobController` hard-stop timer, bounding orphaned execution even if the supervisor itself is stopped.
+**Policy & Targeted Bounds:**
+1. **Network-Access Bound (`~5s` targeted bound, assuming supervisor restart and `Reap()` succeed):** Production deployments run the engine under `systemd` (`Restart=always`, `RestartSec=2s`, `StartLimitIntervalSec=0` so repeated crashes are not rate-limited, and startup `Reap()` inside the engine rather than an unrecoverable `ExecStartPre`). Assuming the supervisor restarts and `Reap()` succeeds, orphaned `ow_job_*` nft tables, `PauseIP` conntrack flows, and containers are swept within a **~5 second targeted bound** (`RestartSec` + `Reap()`). Host reboots clear in-memory `nftables`/conntrack automatically; an engine or supervisor failure beyond this bound is mitigated by control (2).
+2. **Orphaned Container Process Fallback (`<= ToolTimeoutSeconds`, max `600s`):** Every workload container runs with an internal `timeout -k 5 <ToolTimeoutSeconds>` wrapper and `JobController` hard-stop timer, bounding orphaned container execution even if the supervisor fails to restart the engine.

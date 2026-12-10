@@ -120,6 +120,17 @@ func TestPreflightFailsClosed(t *testing.T) {
 			t.Fatalf("expected untested docker firewall backend error, got %v", err)
 		}
 	})
+
+	t.Run("empty_docker_firewall_backend_fails_closed", func(t *testing.T) {
+		d := healthyPreflightDeps(map[string]string{
+			"net.bridge.bridge-nf-call-iptables":  "1",
+			"net.bridge.bridge-nf-call-ip6tables": "1",
+		})
+		d.DockerFirewallBackend = func() (string, error) { return "", nil }
+		if err := Preflight(d); err == nil || !strings.Contains(err.Error(), "untested docker firewall backend") {
+			t.Fatalf("expected empty docker firewall backend to fail closed, got %v", err)
+		}
+	})
 }
 
 func TestPreflightKernelVersionIntegerComparison(t *testing.T) {
