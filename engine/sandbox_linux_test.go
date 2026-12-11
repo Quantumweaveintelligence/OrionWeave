@@ -1043,6 +1043,49 @@ func TestLinuxDeleteConntrackForSeededEntry(t *testing.T) {
 	}
 }
 
+// TestLinuxReapDeletesConntrackForPauseIP seeds a conntrack entry for PauseIP,
+// calls Reap, and asserts the entry was deleted. Pinned by Mutation 6.
+func TestLinuxReapDeletesConntrackForPauseIP(t *testing.T) {
+	requireRootUnshare(t)
+	if _, err := exec.LookPath("conntrack"); err != nil {
+		t.Skip("conntrack not found")
+	}
+
+	ip := netip.MustParseAddr("172.31.0.3")
+
+	// Seed a conntrack entry: TCP ESTABLISHED from PauseIP to an external address.
+	seedOut, seedErr := exec.Command("conntrack", "-I",
+		"-s", ip.String(), "-d", "5.6.7.8",
+		"-p", "tcp", "--sport", "23456", "--dport", "443",
+		"--state", "ESTABLISHED", "--timeout", "999").CombinedOutput()
+	if seedErr != nil {
+		t.Fatalf("conntrack -I failed (seed): %v (%s)", seedErr, seedOut)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("conntrack", "-D", "-s", ip.String(), "-d", "5.6.7.8").Run()
+	})
+
+	// Assert the seeded entry exists before calling Reap.
+	listOut, err := exec.Command("conntrack", "-L", "-s", ip.String()).CombinedOutput()
+	if err != nil || !strings.Contains(string(listOut), "5.6.7.8") {
+		t.Fatalf("seeded entry not visible in conntrack -L: err=%v out=%s", err, listOut)
+	}
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "reap-ct.lock")
+	sb.PauseIP = ip
+
+	if _, err := sb.Reap(context.Background(), false); err != nil {
+		t.Fatalf("Reap returned error: %v", err)
+	}
+
+	// Assert the entry is gone.
+	listOut2, _ := exec.Command("conntrack", "-L", "-s", ip.String()).CombinedOutput()
+	if strings.Contains(string(listOut2), "5.6.7.8") {
+		t.Fatalf("Reap did not delete conntrack for pause IP %s, still present: %s", ip, listOut2)
+	}
+}
+
 // TestLinuxAbortIdempotent proves calling Abort twice on the same job returns nil
 // both times and leaves the drop-only ruleset in place. The window-timer race
 // in the controller depends on this property.
