@@ -1120,6 +1120,12 @@ func TestUnexpectedStateDuringTaintExits(t *testing.T) {
 	if EngineState(stateAtExit.Load()) != EngineTainted || c.GetEngineState() != EngineTainted {
 		t.Fatalf("expected EngineTainted at and after exit, got atExit=%v final=%v", EngineState(stateAtExit.Load()), c.GetEngineState())
 	}
+	c.mu.Lock()
+	reapErrMsg := c.reapErr.Error()
+	c.mu.Unlock()
+	if !strings.Contains(reapErrMsg, "recovering") {
+		t.Fatalf("reapErr must name the observed state (recovering), got: %s", reapErrMsg)
+	}
 }
 
 func TestUnexpectedStateDuringVerifyCleanExits(t *testing.T) {
@@ -1155,5 +1161,11 @@ func TestUnexpectedStateDuringVerifyCleanExits(t *testing.T) {
 	}
 	if EngineState(stateAtExit.Load()) != EngineTainted || c.GetEngineState() != EngineTainted {
 		t.Fatalf("expected EngineTainted at and after exit, got atExit=%v final=%v", EngineState(stateAtExit.Load()), c.GetEngineState())
+	}
+	c.mu.Lock()
+	reapErrMsg := c.reapErr.Error()
+	c.mu.Unlock()
+	if !strings.Contains(reapErrMsg, "recovering") {
+		t.Fatalf("reapErr must name the observed state (recovering), got: %s", reapErrMsg)
 	}
 }

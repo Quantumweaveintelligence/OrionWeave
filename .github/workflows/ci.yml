@@ -150,7 +150,31 @@ jobs:
           echo "$OUT5" | grep -q -- "--- FAIL: TestLinuxControllerTaintRecoveryWithRealFlock"
           echo "$OUT5" | grep -q "ReleaseLock missing"
           rm -rf /tmp/ow-selftest
-          echo "OK: All 5 fail-closed self-tests failed with expected invariants."
+
+          rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
+          BEFORE6=$(grep -c 'deleteConntrackFor(ctx, s\.PauseIP)' /tmp/ow-selftest/engine/sandbox_linux.go)
+          if [ "$BEFORE6" -ne 1 ]; then
+            echo "ERROR: Mutation 6 — expected exactly 1 deleteConntrackFor call in Reap, got $BEFORE6"
+            exit 1
+          fi
+          # Assumes the deleteConntrackFor call is a 3-line if block: call, errs append, closing brace.
+          sed -i '/deleteConntrackFor(ctx, s\.PauseIP)/,+2d' /tmp/ow-selftest/engine/sandbox_linux.go
+          AFTER6=$(grep -c 'deleteConntrackFor(ctx, s\.PauseIP)' /tmp/ow-selftest/engine/sandbox_linux.go || true)
+          if [ "$AFTER6" -ne 0 ]; then
+            echo "ERROR: Mutation 6 sed did not remove the line!"
+            exit 1
+          fi
+          if OUT6=$(cd /tmp/ow-selftest && sudo "$(which go)" test -v -count=1 ./engine -run '^TestLinuxSandboxSIGKILLCrashRecovery$' 2>&1); then
+            echo "ERROR: Mutation 6 (deleteConntrackFor removed from Reap) did not fail!"
+            echo "$OUT6"
+            rm -rf /tmp/ow-selftest
+            exit 1
+          fi
+          echo "$OUT6"
+          echo "$OUT6" | grep -q -- "--- FAIL: TestLinuxSandboxSIGKILLCrashRecovery"
+          echo "$OUT6" | grep -q "expected empty conntrack for"
+          rm -rf /tmp/ow-selftest
+          echo "OK: All 6 fail-closed self-tests failed with expected invariants."
 
       - name: Independent cleanup check (always)
         if: always()

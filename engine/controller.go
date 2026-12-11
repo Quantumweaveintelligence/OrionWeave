@@ -354,8 +354,9 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 			}
 
 			if c.engineState != EngineReady {
+				observed := c.engineState
 				c.engineState = EngineTainted
-				c.reapErr = fmt.Errorf("unexpected engine state %v during taint recovery", c.engineState)
+				c.reapErr = fmt.Errorf("unexpected engine state %v during taint recovery", observed)
 				c.mu.Unlock()
 				c.exitFunc(1)
 				return
@@ -385,8 +386,9 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 			})
 
 			if c.engineState != EngineReady {
+				observed := c.engineState
 				c.engineState = EngineTainted
-				c.reapErr = fmt.Errorf("unexpected engine state %v during VerifyClean failure", c.engineState)
+				c.reapErr = fmt.Errorf("unexpected engine state %v during VerifyClean failure", observed)
 				c.mu.Unlock()
 				c.exitFunc(1)
 				return
