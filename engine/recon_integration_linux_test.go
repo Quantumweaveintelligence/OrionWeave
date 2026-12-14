@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"errors"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -15,6 +14,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -552,6 +553,21 @@ type testLabSandbox struct {
 	countersCaptured bool
 }
 
+type proxyLoopStats struct {
+	mu              sync.Mutex
+	accepted        int
+	originalDstErrs []string
+	originalDests   []string
+	requests        int
+}
+
+func (s *proxyLoopStats) snapshot() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fmt.Sprintf("accepted=%d original_dst_errors=%v original_dests=%v requests=%d",
+		s.accepted, s.originalDstErrs, s.originalDests, s.requests)
+}
+
 func (s *testLabSandbox) CreateNetns(ctx context.Context, jobID string) (string, error) {
 	pauseID, err := s.LinuxSandbox.CreateNetns(ctx, jobID)
 	if err != nil {
@@ -603,24 +619,33 @@ func (s *testLabSandbox) Teardown(ctx context.Context, jobID string) error {
 // startSOOrigDstProxyLoop accepts connections on ln, extracts the original
 // destination via SO_ORIGINAL_DST, and dispatches each connection through
 // the TransparentProxy's HTTP handler.
-func startSOOrigDstProxyLoop(ln net.Listener, tp *proxy.TransparentProxy) {
+func startSOOrigDstProxyLoop(ln net.Listener, tp *proxy.TransparentProxy, stats *proxyLoopStats) {
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			stats.mu.Lock()
+			stats.accepted++
+			stats.mu.Unlock()
 			origIP, origPort, err := getOriginalDst(conn)
 			if err != nil {
+				stats.mu.Lock()
+				stats.originalDstErrs = append(stats.originalDstErrs, err.Error())
+				stats.mu.Unlock()
 				_ = conn.Close()
 				continue
 			}
-			go serveProxyConn(conn, tp, origIP, origPort)
+			stats.mu.Lock()
+			stats.originalDests = append(stats.originalDests, net.JoinHostPort(origIP, strconv.Itoa(origPort)))
+			stats.mu.Unlock()
+			go serveProxyConn(conn, tp, origIP, origPort, stats)
 		}
 	}()
 }
 
-func serveProxyConn(c net.Conn, tp *proxy.TransparentProxy, origIP string, origPort int) {
+func serveProxyConn(c net.Conn, tp *proxy.TransparentProxy, origIP string, origPort int, stats *proxyLoopStats) {
 	defer c.Close()
 	br := bufio.NewReader(c)
 	for {
@@ -628,6 +653,9 @@ func serveProxyConn(c net.Conn, tp *proxy.TransparentProxy, origIP string, origP
 		if err != nil {
 			return
 		}
+		stats.mu.Lock()
+		stats.requests++
+		stats.mu.Unlock()
 		rec := httptest.NewRecorder()
 		tp.HandleHTTP(rec, req, origIP, origPort, "")
 		resp := rec.Result()
@@ -718,7 +746,8 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 		t.Fatalf("create proxy: %v", err)
 	}
 
-	startSOOrigDstProxyLoop(proxyLn, tp)
+	proxyStats := &proxyLoopStats{}
+	startSOOrigDstProxyLoop(proxyLn, tp, proxyStats)
 
 	reconRunner := NewControllerReconStepRunner(
 		ctrl, loader, "chain",
@@ -727,7 +756,10 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 	targets := []ScopedAsset{{Value: "http://172.31.0.2", Decision: DecisionAllowed}}
 	out, err := reconRunner.RunStep(ctx, "httpx", targets, []int{80}, scope)
 	if err != nil {
-		t.Fatalf("RunStep httpx: %v", err)
+		auditMu.Lock()
+		auditSnapshot := append([]proxy.AuditEvent(nil), auditEvents...)
+		auditMu.Unlock()
+		t.Fatalf("RunStep httpx: %v; redirect_cnt=%d; proxy=%s; audit=%+v", err, sb.redirectCnt, proxyStats.snapshot(), auditSnapshot)
 	}
 
 	// Evidence (a): httpx produced URL output.
@@ -803,7 +835,7 @@ func TestLinuxReconNegativeScopeBlocked(t *testing.T) {
 	}
 
 	// In-scope target at 172.31.0.2 (ports 9090, 9091).
-	targetIP, _ := startTestTargetOnJobNet(t, jobID)
+	targetIP, stopTarget := startTestTargetOnJobNet(t, jobID)
 
 	// Decoy at 172.31.0.4 — non-scope IP. Must exist on the bridge so ARP
 	// resolves and nft forward chain processes the SYN before dropping it.
@@ -877,6 +909,9 @@ func TestLinuxReconNegativeScopeBlocked(t *testing.T) {
 
 	_ = exec.Command("docker", "rm", "-f", toolName).Run()
 	_ = exec.Command("docker", "rm", "-f", decoyName).Run()
+	// The lab target is not owned by LinuxSandbox's job labels. Remove it before
+	// deleting the bridge so Docker can detach the last network endpoint.
+	stopTarget()
 	if err := sb.Teardown(ctx, jobID); err != nil {
 		t.Fatalf("Teardown: %v", err)
 	}

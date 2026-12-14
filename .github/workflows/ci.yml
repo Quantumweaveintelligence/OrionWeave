@@ -71,6 +71,7 @@ jobs:
       - name: Run Linux-gated Go sandbox & nft tests
         timeout-minutes: 5
         run: |
+          set -o pipefail
           nft --version
           uname -r
           docker version --format '{{.Server.Version}}'
