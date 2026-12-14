@@ -429,11 +429,11 @@ func TestLinuxReconChainEndToEnd(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // requireRealSandboxDepsOrFatal gates integration tests that need root, docker,
-// iptables, conntrack, and runsc. In CI or when ORIONWEAVE_REQUIRE_SANDBOX=1,
-// missing deps are fatal so silent skips cannot hide failures.
+// iptables, conntrack, and runsc. When ORIONWEAVE_REQUIRE_SANDBOX=1 (set in
+// linux-spikes CI), missing deps are fatal so silent skips cannot hide failures.
 func requireRealSandboxDepsOrFatal(t *testing.T) {
 	t.Helper()
-	fatal := os.Getenv("GITHUB_ACTIONS") == "true" || os.Getenv("ORIONWEAVE_REQUIRE_SANDBOX") == "1"
+	fatal := os.Getenv("ORIONWEAVE_REQUIRE_SANDBOX") == "1"
 	if os.Geteuid() != 0 {
 		if fatal {
 			t.Fatal("requires root")
