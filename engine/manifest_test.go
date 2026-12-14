@@ -13,9 +13,8 @@ version: "1.6.10"
 image: "projectdiscovery/httpx"
 image_digest: "sha256:2d5b7a7d8bb4e590da4ad1a1674f9b95db5ab6f69b605d123df7e210ea91a64b"
 command_template:
-  - "-l"
-  - "/work/targets.txt"
   - "-json"
+  - "{{targets}}"
 input_type: urls
 timeout_sec: 300
 cpu_limit: "1.0"
@@ -176,5 +175,96 @@ func TestImageRefNoTag(t *testing.T) {
 	want := "example/tool@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	if got != want {
 		t.Errorf("ImageRef = %q, want %q", got, want)
+	}
+}
+
+func TestLoadMalformedDigestRejected(t *testing.T) {
+	cases := []string{
+		"sha256:abc123",
+		"sha256:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"latest",
+	}
+	for _, digest := range cases {
+		yaml := "name: bad\nversion: \"1.0\"\nimage: \"example/bad\"\nimage_digest: \"" + digest + "\"\ncommand_template: [\"run\"]\ninput_type: domains\ntimeout_sec: 60\ncpu_limit: \"1.0\"\nmem_limit: \"256m\"\noutput_format: jsonl\ntier: passive\nengine_family: test\nspeaks_http: false\nneeds_tls_passthrough: false\n"
+		dir := t.TempDir()
+		writeManifest(t, dir, "bad", yaml)
+		loader := NewManifestLoader(dir)
+		if _, err := loader.Load("bad"); err == nil {
+			t.Errorf("expected error for malformed digest %q", digest)
+		}
+	}
+}
+
+func TestLoadDomainsAndIntelProfile(t *testing.T) {
+	validIntel := `name: subfinder
+version: "2.6.8"
+image: "projectdiscovery/subfinder"
+image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+command_template: ["-silent", "-json"]
+input_type: domains
+timeout_sec: 120
+cpu_limit: "0.5"
+mem_limit: "256m"
+output_format: jsonl
+tier: passive
+engine_family: projectdiscovery-subfinder
+speaks_http: false
+needs_tls_passthrough: false
+network_profile: intel
+intel_hosts:
+  - "crt.sh"
+`
+	dir := t.TempDir()
+	writeManifest(t, dir, "subfinder", validIntel)
+	loader := NewManifestLoader(dir)
+	m, err := loader.Load("subfinder")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if m.InputType != "domains" || m.NetworkProfile != "intel" || len(m.IntelHosts) != 1 {
+		t.Fatalf("unexpected fields: input_type=%q network_profile=%q intel_hosts=%v", m.InputType, m.NetworkProfile, m.IntelHosts)
+	}
+
+	missingHosts := `name: subfinder
+version: "2.6.8"
+image: "projectdiscovery/subfinder"
+image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+command_template: ["-silent", "-json"]
+input_type: domains
+timeout_sec: 120
+cpu_limit: "0.5"
+mem_limit: "256m"
+output_format: jsonl
+tier: passive
+engine_family: projectdiscovery-subfinder
+speaks_http: false
+needs_tls_passthrough: false
+network_profile: intel
+`
+	writeManifest(t, dir, "badintel", missingHosts)
+	if _, err := loader.Load("badintel"); err == nil {
+		t.Fatal("expected error for intel network_profile without intel_hosts")
+	}
+
+	badProfile := `name: badprof
+version: "1.0"
+image: "example/tool"
+image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+command_template: ["run"]
+input_type: domains
+timeout_sec: 60
+cpu_limit: "0.5"
+mem_limit: "256m"
+output_format: jsonl
+tier: passive
+engine_family: test
+speaks_http: false
+needs_tls_passthrough: false
+network_profile: unrestricted
+`
+	writeManifest(t, dir, "badprof", badProfile)
+	if _, err := loader.Load("badprof"); err == nil {
+		t.Fatal("expected error for invalid network_profile")
 	}
 }

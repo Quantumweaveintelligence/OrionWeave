@@ -1,0 +1,45 @@
+name: Weekly Image Drift Check
+
+on:
+  schedule:
+    - cron: "0 4 * * 1" # Mondays 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-drift:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check upstream digest drift and new releases
+        id: drift
+        run: |
+          set +e
+          python3 scripts/pin_images.py --tools-dir tools --drift-report --fail-on-drift > /tmp/drift_report.md
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          cat /tmp/drift_report.md
+          exit 0
+
+      - name: Open issue on drift or new release
+        if: steps.drift.outputs.exit_code == '2'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          body="$(cat /tmp/drift_report.md)
+
+          Run the **Pin Tool Image Digests** workflow (\`workflow_dispatch\`) to review and open a PR with updated digests. This check never auto-merges."
+          gh issue create \
+            --title "Image digest drift or newer upstream release detected" \
+            --body "$body"

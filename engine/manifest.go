@@ -49,8 +49,10 @@ func (l *ManifestLoader) Load(toolName string) (contracts.ToolManifest, error) {
 // ImageRef returns the image reference in image@sha256:... form for Docker create.
 func ImageRef(m contracts.ToolManifest) string {
 	img := m.Image
-	if idx := strings.Index(img, ":"); idx >= 0 {
-		img = img[:idx]
+	lastSlash := strings.LastIndex(img, "/")
+	lastColon := strings.LastIndex(img, ":")
+	if lastColon > lastSlash {
+		img = img[:lastColon]
 	}
 	return img + "@" + m.ImageDigest
 }
@@ -89,9 +91,22 @@ func validateManifest(m contracts.ToolManifest) error {
 		return fmt.Errorf("engine_family is required")
 	}
 	switch m.InputType {
-	case "urls", "hosts", "cidr", "openapi", "none":
+	case "urls", "hosts", "domains", "cidr", "openapi", "none":
 	default:
 		return fmt.Errorf("invalid input_type %q", m.InputType)
+	}
+	switch m.NetworkProfile {
+	case "", "target", "intel", "offline":
+	default:
+		return fmt.Errorf("invalid network_profile %q", m.NetworkProfile)
+	}
+	if m.NetworkProfile == "intel" && len(m.IntelHosts) == 0 {
+		return fmt.Errorf("network_profile \"intel\" requires at least one intel_hosts entry")
+	}
+	for _, host := range m.IntelHosts {
+		if _, err := ValidateDomain(host); err != nil {
+			return fmt.Errorf("invalid intel_hosts entry %q: %w", host, err)
+		}
 	}
 	switch m.OutputFormat {
 	case "jsonl", "json", "xml", "text":

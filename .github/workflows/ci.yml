@@ -25,11 +25,12 @@ jobs:
           go test -bench=BenchmarkOPAEvaluationMeanLatency -benchmem ./proxy
           go vet ./...
 
-      - name: Python contract & adapter tests + ruff
+      - name: Python contract, adapter & pinning tests + ruff + digest pin check
         run: |
           pip install pydantic jsonschema pytest ruff
-          PYTHONPATH=.:contracts/python:adapters pytest contracts/python/tests adapters/tests -v
-          ruff check contracts adapters
+          PYTHONPATH=.:contracts/python:adapters pytest contracts/python/tests adapters/tests scripts/test_pin_images.py -v
+          ruff check contracts adapters scripts
+          python3 scripts/pin_images.py --tools-dir tools --check
 
   linux-spikes:
     runs-on: ubuntu-latest

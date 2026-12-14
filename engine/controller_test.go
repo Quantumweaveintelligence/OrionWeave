@@ -874,7 +874,7 @@ func TestRunJobTimeoutRemoveGetsLiveContext(t *testing.T) {
 version: "1.6.10"
 image: "projectdiscovery/httpx"
 image_digest: "sha256:2d5b7a7d8bb4e590da4ad1a1674f9b95db5ab6f69b605d123df7e210ea91a64b"
-command_template: ["-l", "/work/targets.txt", "-json"]
+command_template: ["-json", "{{targets}}"]
 input_type: urls
 timeout_sec: 1
 cpu_limit: "1.0"

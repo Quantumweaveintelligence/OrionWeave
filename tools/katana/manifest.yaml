@@ -1,0 +1,26 @@
+name: katana
+version: "1.8.0"
+image: "projectdiscovery/katana"
+# Unpinned placeholder: run .github/workflows/pin-images.yml (workflow_dispatch) to resolve real sha256 digest.
+image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"  # source-tag: v1.8.0
+command_template:
+  - "-silent"
+  - "-jsonl"
+  - "-no-color"
+  - "-depth"
+  - "2"
+  - "-rl"
+  - "{{rate}}"
+  - "-jc"
+  - "{{targets}}"
+input_type: urls
+timeout_sec: 300
+cpu_limit: "1.0"
+mem_limit: "512m"
+output_format: jsonl
+tier: safe-active
+engine_family: projectdiscovery-katana
+speaks_http: true
+needs_tls_passthrough: false
+network_profile: target
+licence: MIT
