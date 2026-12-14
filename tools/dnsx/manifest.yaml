@@ -2,7 +2,7 @@ name: dnsx
 version: "1.2.1"
 image: "projectdiscovery/dnsx"
 # Unpinned placeholder: run .github/workflows/pin-images.yml (workflow_dispatch) to resolve real sha256 digest.
-image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"  # source-tag: v1.2.1
+image_digest: "sha256:cafa4d9797ffbd297c7d1be040abf50dbc3d5f084e0282c4be58afdad0dd8ece"  # source-tag: v1.2.1
 command_template:
   - "-silent"
   - "-json"

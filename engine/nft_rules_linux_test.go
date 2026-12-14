@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -29,11 +30,20 @@ func TestNftRulesSyntaxCheckWithNft(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderAbortRuleset: %v", err)
 	}
+	intelRules, err := RenderIntelRuleset(
+		testNaabuSpec(t),
+		[]netip.Addr{netip.MustParseAddr("104.21.48.1")},
+		[]netip.Addr{netip.MustParseAddr("93.184.216.34")},
+	)
+	if err != nil {
+		t.Fatalf("RenderIntelRuleset: %v", err)
+	}
 
 	for name, rules := range map[string]string{
 		"httpx_setup": httpxRules,
 		"naabu_setup": naabuRules,
 		"abort":       abortRules,
+		"intel":       intelRules,
 	} {
 		cmd := exec.Command("nft", "-c", "-f", "-")
 		cmd.Stdin = strings.NewReader(rules)

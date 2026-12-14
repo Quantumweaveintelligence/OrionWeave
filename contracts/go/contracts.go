@@ -60,7 +60,8 @@ type ScopeRecord struct {
 	OutOfScope    OutOfScope  `json:"out_of_scope"`
 	TiersAllowed  []Tier      `json:"tiers_allowed"`
 	Limits        ScopeLimits `json:"limits"`
-	WAF           string      `json:"waf,omitempty"`
+	WAF              string      `json:"waf,omitempty"`
+	AllowIntelEgress bool        `json:"allow_intel_egress,omitempty"`
 }
 
 // SHA256 returns the hex-encoded SHA-256 digest of the canonical JSON encoding of the ScopeRecord.

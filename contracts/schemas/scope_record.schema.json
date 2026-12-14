@@ -66,6 +66,7 @@
         "hard_stop": { "type": "boolean" }
       }
     },
-    "waf": { "type": "string", "enum": ["client_allowlists_our_ips", "test_waf"] }
+    "waf": { "type": "string", "enum": ["client_allowlists_our_ips", "test_waf"] },
+    "allow_intel_egress": { "type": "boolean", "default": false }
   }
 }

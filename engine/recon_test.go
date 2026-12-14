@@ -40,12 +40,16 @@ type fakeReconRunner struct {
 	seenIPs map[string][]string
 }
 
-func (r *fakeReconRunner) RunStep(_ context.Context, tool string, targets []string, _ []int, _ contracts.ScopeRecord) (ReconStepOutput, error) {
+func (r *fakeReconRunner) RunStep(_ context.Context, tool string, targets []ScopedAsset, _ []int, _ contracts.ScopeRecord) (ReconStepOutput, error) {
 	r.order = append(r.order, tool)
 	if r.seenIPs == nil {
 		r.seenIPs = make(map[string][]string)
 	}
-	r.seenIPs[tool] = append([]string(nil), targets...)
+	vals := make([]string, len(targets))
+	for i, a := range targets {
+		vals[i] = a.Value
+	}
+	r.seenIPs[tool] = vals
 	if err, ok := r.errs[tool]; ok {
 		return ReconStepOutput{}, err
 	}
@@ -66,7 +70,8 @@ func testReconScope() contracts.ScopeRecord {
 		OutOfScope: contracts.OutOfScope{
 			DangerousURLs: []string{"/logout", "/delete"},
 		},
-		TiersAllowed: []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
+		TiersAllowed:     []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
+		AllowIntelEgress: true,
 	}
 }
 
@@ -284,5 +289,41 @@ func TestReconOrchestratorVAPTRegressions(t *testing.T) {
 	}
 	if len(failRunner.seenIPs["naabu"]) != 0 || len(failRunner.seenIPs["tlsx"]) != 0 {
 		t.Fatalf("cdncheck failure must fail closed; naabu=%v tlsx=%v", failRunner.seenIPs["naabu"], failRunner.seenIPs["tlsx"])
+	}
+}
+
+func TestReconAuditHashChainAndIntelOptIn(t *testing.T) {
+	gate := &fakeScopeGate{allowedHosts: map[string]bool{"www.example.com": true}}
+	runner := &fakeReconRunner{
+		outputs: map[string]ReconStepOutput{
+			"subfinder": {Domains: []string{"api.example.com"}},
+		},
+	}
+	// Default off: AllowIntelEgress=false must skip subfinder.
+	scope := testReconScope()
+	scope.AllowIntelEgress = false
+	orch := NewReconOrchestrator(gate, runner, ReconConfig{RunID: "run-42"})
+	res, err := orch.Run(context.Background(), scope)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.RunID != "run-42" {
+		t.Fatalf("RunID = %q, want run-42", res.RunID)
+	}
+	for _, tool := range runner.order {
+		if tool == "subfinder" {
+			t.Fatal("subfinder must be skipped when allow_intel_egress is false")
+		}
+	}
+	if err := VerifyAuditChain(res.AuditLog); err != nil {
+		t.Fatalf("VerifyAuditChain failed on clean log: %v", err)
+	}
+	if len(res.AuditLog) == 0 {
+		t.Fatal("expected at least 1 audit entry")
+	}
+	tampered := append([]AuditEntry(nil), res.AuditLog...)
+	tampered[0].Asset.Value = "evil.com"
+	if err := VerifyAuditChain(tampered); err == nil {
+		t.Fatal("VerifyAuditChain must detect tampered entry")
 	}
 }

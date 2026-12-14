@@ -2,7 +2,7 @@ name: cdncheck
 version: "1.4.0"
 image: "projectdiscovery/cdncheck"
 # Unpinned placeholder: run .github/workflows/pin-images.yml (workflow_dispatch) to resolve real sha256 digest.
-image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"  # source-tag: v1.4.0
+image_digest: "sha256:2488aed7fa8bceb8893f193a9a3c1b7e7bf8209618ebc9bc1b64c292b92aaf60"  # source-tag: v1.4.0
 command_template:
   - "-silent"
   - "-jsonl"

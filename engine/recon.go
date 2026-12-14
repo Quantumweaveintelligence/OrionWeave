@@ -2,6 +2,9 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +17,53 @@ import (
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
+
+const genesisAuditHash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// AuditEntry wraps a ScopedAsset in a SHA-256 hash chain bound to a recon RunID.
+type AuditEntry struct {
+	RunID     string      `json:"run_id"`
+	Seq       int         `json:"seq"`
+	PrevHash  string      `json:"prev_hash"`
+	EntryHash string      `json:"entry_hash"`
+	Asset     ScopedAsset `json:"asset"`
+}
+
+func computeAuditHash(runID string, seq int, prevHash string, asset ScopedAsset) string {
+	payload, _ := json.Marshal(struct {
+		RunID    string      `json:"run_id"`
+		Seq      int         `json:"seq"`
+		PrevHash string      `json:"prev_hash"`
+		Asset    ScopedAsset `json:"asset"`
+	}{RunID: runID, Seq: seq, PrevHash: prevHash, Asset: asset})
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
+
+// VerifyAuditChain checks sequence continuity and SHA-256 hash links for a recon audit log.
+func VerifyAuditChain(entries []AuditEntry) error {
+	prev := genesisAuditHash
+	var runID string
+	for i, e := range entries {
+		if i == 0 {
+			runID = e.RunID
+		} else if e.RunID != runID {
+			return fmt.Errorf("audit entry %d run_id mismatch: got %q want %q", i, e.RunID, runID)
+		}
+		if e.Seq != i {
+			return fmt.Errorf("audit entry %d seq mismatch: got %d", i, e.Seq)
+		}
+		if e.PrevHash != prev {
+			return fmt.Errorf("audit entry %d prev_hash broken", i)
+		}
+		want := computeAuditHash(e.RunID, e.Seq, e.PrevHash, e.Asset)
+		if e.EntryHash != want {
+			return fmt.Errorf("audit entry %d entry_hash tampered", i)
+		}
+		prev = e.EntryHash
+	}
+	return nil
+}
 
 // ErrSandboxFatal indicates a sandbox/VerifyClean failure that must halt the recon chain.
 var ErrSandboxFatal = errors.New("sandbox fatal error")
@@ -73,13 +123,14 @@ type ScopeGate interface {
 	IsURLAllowed(ctx context.Context, rawURL string, scope contracts.ScopeRecord) (AssetDecision, string)
 }
 
-// ReconStepRunner executes one recon stage tool against validated targets.
+// ReconStepRunner executes one recon stage tool against scope-checked ScopedAsset targets.
 type ReconStepRunner interface {
-	RunStep(ctx context.Context, tool string, targets []string, ports []int, scope contracts.ScopeRecord) (ReconStepOutput, error)
+	RunStep(ctx context.Context, tool string, targets []ScopedAsset, ports []int, scope contracts.ScopeRecord) (ReconStepOutput, error)
 }
 
 // ReconConfig bounds pivot expansion and execution time.
 type ReconConfig struct {
+	RunID         string
 	MaxAssets     int
 	MaxPivotDepth int
 	NowFn         func() time.Time
@@ -101,13 +152,14 @@ type ReconOrchestrator struct {
 
 // ReconResult is the complete output and audit trail of a recon chain run.
 type ReconResult struct {
+	RunID             string                  `json:"run_id"`
 	Allowed           []ScopedAsset           `json:"allowed"`
 	Blocked           []ScopedAsset           `json:"blocked"`
 	QueuedForApproval []ScopedAsset           `json:"queued_for_approval"`
 	SharedCDN         []ScopedAsset           `json:"shared_cdn"`
 	Observations      []contracts.Observation `json:"observations"`
 	StepResults       []ReconStepResult       `json:"step_results"`
-	AuditLog          []ScopedAsset           `json:"audit_log"`
+	AuditLog          []AuditEntry            `json:"audit_log"`
 }
 
 func NewReconOrchestrator(gate ScopeGate, runner ReconStepRunner, cfg ReconConfig) *ReconOrchestrator {
@@ -120,12 +172,15 @@ func NewReconOrchestrator(gate ScopeGate, runner ReconStepRunner, cfg ReconConfi
 	if cfg.NowFn == nil {
 		cfg.NowFn = func() time.Time { return time.Now().UTC() }
 	}
+	if cfg.RunID == "" {
+		cfg.RunID = fmt.Sprintf("recon-%d", cfg.NowFn().UnixNano())
+	}
 	return &ReconOrchestrator{gate: gate, runner: runner, cfg: cfg}
 }
 
-func (o *ReconOrchestrator) record(res *ReconResult, seen map[string]struct{}, kind AssetKind, value, source string, decision AssetDecision, reason string) bool {
+func (o *ReconOrchestrator) record(res *ReconResult, seen map[string]struct{}, kind AssetKind, value, source string, decision AssetDecision, reason string) (ScopedAsset, bool) {
 	if len(res.AuditLog) >= defaultMaxAuditEntries {
-		return false
+		return ScopedAsset{}, false
 	}
 	keyPrefix := string(kind)
 	if decision == DecisionSharedCDN {
@@ -133,7 +188,7 @@ func (o *ReconOrchestrator) record(res *ReconResult, seen map[string]struct{}, k
 	}
 	key := keyPrefix + ":" + strings.ToLower(value)
 	if _, dup := seen[key]; dup {
-		return false
+		return ScopedAsset{}, false
 	}
 	seen[key] = struct{}{}
 	entry := ScopedAsset{
@@ -144,7 +199,18 @@ func (o *ReconOrchestrator) record(res *ReconResult, seen map[string]struct{}, k
 		Reason:     reason,
 		Timestamp:  o.cfg.NowFn(),
 	}
-	res.AuditLog = append(res.AuditLog, entry)
+	prevHash := genesisAuditHash
+	if n := len(res.AuditLog); n > 0 {
+		prevHash = res.AuditLog[n-1].EntryHash
+	}
+	seq := len(res.AuditLog)
+	res.AuditLog = append(res.AuditLog, AuditEntry{
+		RunID:     res.RunID,
+		Seq:       seq,
+		PrevHash:  prevHash,
+		EntryHash: computeAuditHash(res.RunID, seq, prevHash, entry),
+		Asset:     entry,
+	})
 	switch decision {
 	case DecisionAllowed:
 		res.Allowed = append(res.Allowed, entry)
@@ -155,7 +221,7 @@ func (o *ReconOrchestrator) record(res *ReconResult, seen map[string]struct{}, k
 	default:
 		res.Blocked = append(res.Blocked, entry)
 	}
-	return true
+	return entry, true
 }
 
 func decodeIteratively(s string, unescape func(string) (string, error)) string {
@@ -192,7 +258,7 @@ func isDangerousURL(rawURL string, dangerous []string) bool {
 	return false
 }
 
-func (o *ReconOrchestrator) checkAndRecordDomain(ctx context.Context, res *ReconResult, seen map[string]struct{}, scope contracts.ScopeRecord, raw, source string, allowedDomains *[]string) {
+func (o *ReconOrchestrator) checkAndRecordDomain(ctx context.Context, res *ReconResult, seen map[string]struct{}, scope contracts.ScopeRecord, raw, source string, allowedDomains *[]ScopedAsset) {
 	if len(res.Allowed) >= o.cfg.MaxAssets {
 		o.record(res, seen, AssetDomain, raw, source, DecisionBlocked, "pivot cap reached (max_assets)")
 		return
@@ -208,12 +274,12 @@ func (o *ReconOrchestrator) checkAndRecordDomain(ctx context.Context, res *Recon
 		dec = DecisionAllowed
 		reason = "wildcard auto_include policy"
 	}
-	if o.record(res, seen, AssetDomain, domain, source, dec, reason) && dec == DecisionAllowed {
-		*allowedDomains = append(*allowedDomains, domain)
+	if asset, ok := o.record(res, seen, AssetDomain, domain, source, dec, reason); ok && dec == DecisionAllowed {
+		*allowedDomains = append(*allowedDomains, asset)
 	}
 }
 
-func (o *ReconOrchestrator) checkAndRecordIP(res *ReconResult, seen map[string]struct{}, scope contracts.ScopeRecord, rawIP, source string, allowedIPs *[]string) {
+func (o *ReconOrchestrator) checkAndRecordIP(res *ReconResult, seen map[string]struct{}, scope contracts.ScopeRecord, rawIP, source string, allowedIPs *[]ScopedAsset) {
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
 	if err != nil {
 		o.record(res, seen, AssetIP, rawIP, source, DecisionBlocked, "invalid IP address")
@@ -232,12 +298,12 @@ func (o *ReconOrchestrator) checkAndRecordIP(res *ReconResult, seen map[string]s
 		o.record(res, seen, AssetIP, unmapped.String(), source, DecisionBlocked, "pivot cap reached (max_assets)")
 		return
 	}
-	if o.record(res, seen, AssetIP, unmapped.String(), source, DecisionAllowed, "public resolved IP") {
-		*allowedIPs = append(*allowedIPs, unmapped.String())
+	if asset, ok := o.record(res, seen, AssetIP, unmapped.String(), source, DecisionAllowed, "public resolved IP"); ok {
+		*allowedIPs = append(*allowedIPs, asset)
 	}
 }
 
-func (o *ReconOrchestrator) checkAndRecordURL(ctx context.Context, res *ReconResult, seen map[string]struct{}, scope contracts.ScopeRecord, rawURL, source string, allowedURLs *[]string) {
+func (o *ReconOrchestrator) checkAndRecordURL(ctx context.Context, res *ReconResult, seen map[string]struct{}, scope contracts.ScopeRecord, rawURL, source string, allowedURLs *[]ScopedAsset) {
 	if len(res.Allowed) >= o.cfg.MaxAssets {
 		o.record(res, seen, AssetURL, rawURL, source, DecisionBlocked, "pivot cap reached (max_assets)")
 		return
@@ -268,8 +334,8 @@ func (o *ReconOrchestrator) checkAndRecordURL(ctx context.Context, res *ReconRes
 		}
 	}
 	dec, reason := o.gate.IsURLAllowed(ctx, cleanURL, scope)
-	if o.record(res, seen, AssetURL, cleanURL, source, dec, reason) && dec == DecisionAllowed {
-		*allowedURLs = append(*allowedURLs, cleanURL)
+	if asset, ok := o.record(res, seen, AssetURL, cleanURL, source, dec, reason); ok && dec == DecisionAllowed {
+		*allowedURLs = append(*allowedURLs, asset)
 	}
 }
 
@@ -285,12 +351,12 @@ func allowsIPv6(versions []int) bool {
 // Run executes the recon chain in fixed order:
 // subfinder -> dnsx -> cdncheck -> naabu -> tlsx -> httpx -> katana.
 func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord) (ReconResult, error) {
-	var res ReconResult
+	res := ReconResult{RunID: o.cfg.RunID}
 	seen := make(map[string]struct{})
-	var allowedDomains []string
-	var allowedIPs []string
-	var directIPs []string
-	var allowedURLs []string
+	var allowedDomains []ScopedAsset
+	var allowedIPs []ScopedAsset
+	var directIPs []ScopedAsset
+	var allowedURLs []ScopedAsset
 	ports := scope.InScope.Ports
 	if len(ports) == 0 {
 		ports = []int{80, 443}
@@ -300,7 +366,7 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 		o.checkAndRecordDomain(ctx, &res, seen, scope, h, "scope", &allowedDomains)
 	}
 
-	runStep := func(tool string, targets []string, stepPorts []int) (ReconStepOutput, bool, error) {
+	runStep := func(tool string, targets []ScopedAsset, stepPorts []int) (ReconStepOutput, bool, error) {
 		if len(targets) == 0 {
 			res.StepResults = append(res.StepResults, ReconStepResult{Tool: tool, Status: "skipped", Detail: "no in-scope targets"})
 			return ReconStepOutput{}, false, nil
@@ -324,8 +390,14 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 		return out, true, nil
 	}
 
-	// 1. subfinder (passive, intel profile)
-	if out, ok, err := runStep("subfinder", append([]string(nil), allowedDomains...), nil); err != nil {
+	// 1. subfinder (passive, intel profile) — requires explicit scope.AllowIntelEgress (default off).
+	if !scope.AllowIntelEgress {
+		res.StepResults = append(res.StepResults, ReconStepResult{
+			Tool:   "subfinder",
+			Status: "skipped",
+			Detail: "allow_intel_egress is false (third-party intel sharing disabled by default)",
+		})
+	} else if out, ok, err := runStep("subfinder", append([]ScopedAsset(nil), allowedDomains...), nil); err != nil {
 		return res, err
 	} else if ok {
 		for _, d := range out.Domains {
@@ -334,7 +406,7 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 	}
 
 	// 2. dnsx (safe-active, pinned DNS + CNAME check)
-	if out, ok, err := runStep("dnsx", append([]string(nil), allowedDomains...), nil); err != nil {
+	if out, ok, err := runStep("dnsx", append([]ScopedAsset(nil), allowedDomains...), nil); err != nil {
 		return res, err
 	} else if ok {
 		blockedCNAMEHosts := make(map[string]string)
@@ -373,14 +445,14 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 	}
 
 	// 3. cdncheck (passive, offline) — fail closed on error so unverified CDN IPs are never port-scanned.
-	if out, ok, err := runStep("cdncheck", append([]string(nil), allowedIPs...), nil); err != nil {
+	if out, ok, err := runStep("cdncheck", append([]ScopedAsset(nil), allowedIPs...), nil); err != nil {
 		return res, err
 	} else if ok {
-		for _, ip := range allowedIPs {
-			if out.SharedCDNs[ip] {
-				o.record(&res, seen, AssetIP, ip, "cdncheck", DecisionSharedCDN, "shared CDN IP excluded from aggressive port scan")
+		for _, ipAsset := range allowedIPs {
+			if out.SharedCDNs[ipAsset.Value] {
+				o.record(&res, seen, AssetIP, ipAsset.Value, "cdncheck", DecisionSharedCDN, "shared CDN IP excluded from aggressive port scan")
 			} else {
-				directIPs = append(directIPs, ip)
+				directIPs = append(directIPs, ipAsset)
 			}
 		}
 	}
@@ -404,13 +476,20 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 		}
 	}
 
-	// 6. httpx (safe-active, speaks_http)
-	var httpCandidates []string
+	// 6. httpx (safe-active, speaks_http) — derive ScopedAsset candidates from already-scoped domains/IPs.
+	var httpCandidates []ScopedAsset
 	for _, d := range allowedDomains {
 		if len(httpCandidates) >= o.cfg.MaxAssets {
 			break
 		}
-		httpCandidates = append(httpCandidates, "https://"+d)
+		httpCandidates = append(httpCandidates, ScopedAsset{
+			Value:      "https://" + d.Value,
+			Kind:       AssetURL,
+			SourceTool: "recon",
+			Decision:   DecisionAllowed,
+			Reason:     "derived from allowed domain",
+			Timestamp:  o.cfg.NowFn(),
+		})
 	}
 	for ip, ps := range openPortTargets {
 		for _, p := range ps {
@@ -421,7 +500,14 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 			if p == 443 || p == 8443 {
 				scheme = "https"
 			}
-			httpCandidates = append(httpCandidates, scheme+"://"+net.JoinHostPort(ip, strconv.Itoa(p)))
+			httpCandidates = append(httpCandidates, ScopedAsset{
+				Value:      scheme + "://" + net.JoinHostPort(ip, strconv.Itoa(p)),
+				Kind:       AssetURL,
+				SourceTool: "naabu",
+				Decision:   DecisionAllowed,
+				Reason:     "derived from allowed direct IP open port",
+				Timestamp:  o.cfg.NowFn(),
+			})
 		}
 	}
 	if out, ok, err := runStep("httpx", httpCandidates, ports); err != nil {
@@ -433,7 +519,7 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 	}
 
 	// 7. katana (safe-active, speaks_http; re-check every discovered URL + dangerous URLs)
-	if out, ok, err := runStep("katana", append([]string(nil), allowedURLs...), ports); err != nil {
+	if out, ok, err := runStep("katana", append([]ScopedAsset(nil), allowedURLs...), ports); err != nil {
 		return res, err
 	} else if ok {
 		for _, u := range out.URLs {

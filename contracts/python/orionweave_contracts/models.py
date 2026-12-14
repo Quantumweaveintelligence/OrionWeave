@@ -57,6 +57,7 @@ class ScopeRecord(BaseModel):
     tiers_allowed: list[Tier] = Field(min_length=1)
     limits: ScopeLimits
     waf: Literal["client_allowlists_our_ips", "test_waf"] | None = None
+    allow_intel_egress: bool = False
 
 
 class ToolManifest(BaseModel):
