@@ -197,7 +197,7 @@ func testJob() contracts.ScanJob {
 		Tier:         contracts.TierSafeActive,
 		ScopeSHA256:  "abc123",
 		PinnedDNS:    map[string][]string{"example.com": {"93.184.216.34"}},
-		Targets:      []string{"93.184.216.34"},
+		Targets:      []string{"https://93.184.216.34/"},
 	}
 }
 
