@@ -2,6 +2,8 @@ package engine
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -138,5 +140,46 @@ func TestUnknownSlotRejected(t *testing.T) {
 	_, err := BuildArgv(m, nil, nil, 10)
 	if err == nil {
 		t.Fatal("expected error for unknown template slot")
+	}
+}
+
+func TestAllToolManifestsPassBuildArgv(t *testing.T) {
+	toolsDir := filepath.Join("..", "tools")
+	entries, err := os.ReadDir(toolsDir)
+	if err != nil {
+		t.Fatalf("read tools dir: %v", err)
+	}
+
+	loader := NewManifestLoader(toolsDir)
+	targets := []netip.Addr{netip.MustParseAddr("93.184.216.34")}
+	ports := []uint16{80, 443}
+	checked := 0
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		manifestPath := filepath.Join(toolsDir, entry.Name(), "manifest.yaml")
+		if _, err := os.Stat(manifestPath); err != nil {
+			continue
+		}
+		t.Run(entry.Name(), func(t *testing.T) {
+			m, err := loader.Load(entry.Name())
+			if err != nil {
+				t.Fatalf("load manifest %s: %v", entry.Name(), err)
+			}
+			argv, err := BuildArgv(m, targets, ports, 10)
+			if err != nil {
+				t.Fatalf("BuildArgv failed for %s: %v", entry.Name(), err)
+			}
+			if len(argv) == 0 {
+				t.Fatalf("BuildArgv returned empty argv for %s", entry.Name())
+			}
+		})
+		checked++
+	}
+
+	if checked == 0 {
+		t.Fatal("no tool manifests found in tools/")
 	}
 }
