@@ -8,36 +8,34 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"os/exec"
 	"strconv"
 	"strings"
-	"time"
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
 
-const (
-	defaultReconMaxOutputBytes = 4 * 1024 * 1024 // 4 MiB stdout cap per step
-	defaultReconMaxLineBytes   = 1024 * 1024     // 1 MiB per JSONL line
-)
+const defaultReconMaxLineBytes = 1024 * 1024 // 1 MiB per JSONL line
 
-// DockerReconStepRunner is a concrete Docker-backed ReconStepRunner that runs
-// pinned tool images with hardened flags and supports stdin input (e.g. dnsx).
-type DockerReconStepRunner struct {
-	loader      *ManifestLoader
-	networkMode string // e.g. "container:<pauseID>", "host" (lab CI), or "none"
-	runtime     string // e.g. "runsc" or "" (default runtime)
-	jobID       string
-	// ExtraArgs allows lab/CI overrides such as pointing dnsx at a local lab DNS server.
-	ExtraArgs map[string][]string
+// ControllerReconStepRunner routes every recon tool step through JobController.RunJob
+// so all steps execute inside the Phase 1 sandbox (flock, ow-br-* bridge, nftables
+// allowlist/intel profile, pinned DNS, transparent proxy, Abort, Teardown, VerifyClean).
+type ControllerReconStepRunner struct {
+	controller *JobController
+	loader     *ManifestLoader
+	jobPrefix  string
+	pinnedDNS  map[string][]string
+	seq        int
 }
 
-func NewDockerReconStepRunner(loader *ManifestLoader, jobID, networkMode, runtime string) *DockerReconStepRunner {
-	return &DockerReconStepRunner{
-		loader:      loader,
-		jobID:       jobID,
-		networkMode: networkMode,
-		runtime:     runtime,
+func NewControllerReconStepRunner(controller *JobController, loader *ManifestLoader, jobPrefix string, pinnedDNS map[string][]string) *ControllerReconStepRunner {
+	if jobPrefix == "" {
+		jobPrefix = "recon"
+	}
+	return &ControllerReconStepRunner{
+		controller: controller,
+		loader:     loader,
+		jobPrefix:  jobPrefix,
+		pinnedDNS:  pinnedDNS,
 	}
 }
 
@@ -90,90 +88,43 @@ func buildStepCommand(m contracts.ToolManifest, targets []ScopedAsset, ports []i
 	return argv, stdin, nil
 }
 
-func (r *DockerReconStepRunner) RunStep(ctx context.Context, tool string, targets []ScopedAsset, ports []int, scope contracts.ScopeRecord) (ReconStepOutput, error) {
+func (r *ControllerReconStepRunner) RunStep(ctx context.Context, tool string, targets []ScopedAsset, _ []int, scope contracts.ScopeRecord) (ReconStepOutput, error) {
 	m, err := r.loader.Load(tool)
 	if err != nil {
 		return ReconStepOutput{}, fmt.Errorf("load manifest %s: %w", tool, err)
 	}
-
-	rate := int(scope.Limits.MaxRPS)
-	if rate < 1 {
-		rate = 1
-	}
-	argv, stdin, err := buildStepCommand(m, targets, ports, rate)
+	scopeHash, err := scope.SHA256()
 	if err != nil {
-		return ReconStepOutput{}, fmt.Errorf("build command for %s: %w", tool, err)
-	}
-	if extra := r.ExtraArgs[tool]; len(extra) > 0 {
-		argv = append(argv, extra...)
+		return ReconStepOutput{}, fmt.Errorf("hash scope for %s: %w", tool, err)
 	}
 
-	network := r.networkMode
-	if m.NetworkProfile == "offline" {
-		network = "none"
+	rawTargets := make([]string, len(targets))
+	for i, a := range targets {
+		rawTargets[i] = a.Value
 	}
 
-	dockerArgs := []string{
-		"run", "--rm", "-i",
-		"--network", network,
-		"--cap-drop=ALL",
-		"--security-opt=no-new-privileges",
-		"--read-only",
-		"--tmpfs", "/tmp:size=64m",
-		"--pids-limit", "128",
-		"-e", "HOME=/tmp",
-		"--label", "orionweave.job=" + r.jobID,
-	}
-	if r.runtime != "" {
-		dockerArgs = append(dockerArgs, "--runtime", r.runtime)
-	}
-	dockerArgs = append(dockerArgs, ImageRef(m))
-	dockerArgs = append(dockerArgs, argv...)
-
-	timeout := time.Duration(m.TimeoutSec) * time.Second
-	if timeout <= 0 || timeout > 5*time.Minute {
-		timeout = 5 * time.Minute
-	}
-	stepCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(stepCtx, "docker", dockerArgs...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
-	}
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &limitedWriter{w: &stdout, limit: defaultReconMaxOutputBytes}
-	cmd.Stderr = &limitedWriter{w: &stderr, limit: 64 * 1024}
-
-	if err := cmd.Run(); err != nil {
-		return ReconStepOutput{}, fmt.Errorf("run %s failed: %w (stderr: %s)", tool, err, strings.TrimSpace(stderr.String()))
+	r.seq++
+	jobID := fmt.Sprintf("%s-%s-%d", r.jobPrefix, tool, r.seq)
+	if len(jobID) > 32 {
+		jobID = jobID[:32]
 	}
 
-	return parseReconStepOutput(tool, &stdout)
-}
-
-type limitedWriter struct {
-	w       io.Writer
-	limit   int64
-	written int64
-}
-
-func (l *limitedWriter) Write(p []byte) (int, error) {
-	rem := l.limit - l.written
-	if rem <= 0 {
-		return len(p), nil
+	job := contracts.ScanJob{
+		Version:      "1.0.0",
+		JobID:        jobID,
+		EngagementID: scope.EngagementID,
+		Tool:         tool,
+		Tier:         m.Tier,
+		ScopeSHA256:  scopeHash,
+		PinnedDNS:    r.pinnedDNS,
+		Targets:      rawTargets,
 	}
-	chunk := p
-	if int64(len(chunk)) > rem {
-		chunk = chunk[:rem]
-	}
-	n, err := l.w.Write(chunk)
-	l.written += int64(n)
+
+	rawOut, err := r.controller.RunJob(ctx, job, scope)
 	if err != nil {
-		return n, err
+		return ReconStepOutput{}, fmt.Errorf("controller run %s: %w", tool, err)
 	}
-	return len(p), nil
+	return parseReconStepOutput(tool, bytes.NewReader(rawOut))
 }
 
 func parseReconStepOutput(tool string, r io.Reader) (ReconStepOutput, error) {

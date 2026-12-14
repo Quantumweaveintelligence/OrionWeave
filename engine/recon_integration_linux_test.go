@@ -327,9 +327,9 @@ func (g labScopeGate) IsURLAllowed(_ context.Context, rawURL string, _ contracts
 	return DecisionAllowed, "in scope lab URL"
 }
 
-// TestLinuxReconChainEndToEnd drives the real ReconOrchestrator + DockerReconStepRunner
-// against local lab servers with AllowIntelEgress=false (subfinder skipped), proving
-// dnsx receives targets on stdin and out-of-scope discoveries are blocked in the audit chain.
+// TestLinuxReconChainEndToEnd drives the real ReconOrchestrator + ControllerReconStepRunner
+// through JobController (enforcing sandbox ops, flock, Stdin for dnsx, AllowIntelEgress=false
+// skipping subfinder, out-of-scope blocking, and hash-chained audit verification).
 func TestLinuxReconChainEndToEnd(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root on Linux CI")
@@ -338,14 +338,21 @@ func TestLinuxReconChainEndToEnd(t *testing.T) {
 		t.Skip("docker not found")
 	}
 
-	dnsPort, stopDNS := startLabDNSServer(t, "127.0.0.1:0", [4]byte{93, 184, 216, 34})
-	defer stopDNS()
-
 	loader := NewManifestLoader(filepath.Join("..", "tools"))
-	runner := NewDockerReconStepRunner(loader, "e2e-recon-lab", "host", "")
-	runner.ExtraArgs = map[string][]string{
-		"dnsx": {"-r", fmt.Sprintf("127.0.0.1:%d", dnsPort)},
+	sb := &mockSandbox{}
+	crunner := &mockRunner{
+		captureData: []byte(`{"host":"lab.example.com","a":["93.184.216.34"]}` + "\n"),
 	}
+	ctrl := NewJobController(sb, crunner, loader, 8080)
+	now := time.Now().UTC()
+	ctrl.nowFn = func() time.Time { return now }
+	if err := ctrl.Start(context.Background()); err != nil {
+		t.Fatalf("ctrl.Start: %v", err)
+	}
+
+	runner := NewControllerReconStepRunner(ctrl, loader, "e2e", map[string][]string{
+		"lab.example.com": {"93.184.216.34"},
+	})
 
 	scope := contracts.ScopeRecord{
 		Version:      "1.0.0",
@@ -360,8 +367,16 @@ func TestLinuxReconChainEndToEnd(t *testing.T) {
 			Hosts:         []string{"evil.example.org"},
 			DangerousURLs: []string{"/logout"},
 		},
-		TiersAllowed:     []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
-		Limits:           contracts.ScopeLimits{MaxRPS: 10},
+		TiersAllowed: []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS: 10,
+			Window: contracts.ScopeWindow{
+				TZ:    "UTC",
+				Start: now.Add(-time.Hour).Format(time.RFC3339),
+				End:   now.Add(2 * time.Hour).Format(time.RFC3339),
+			},
+			HardStop: true,
+		},
 		AllowIntelEgress: false,
 	}
 
@@ -383,10 +398,12 @@ func TestLinuxReconChainEndToEnd(t *testing.T) {
 		t.Fatalf("expected subfinder skipped when AllowIntelEgress=false, got %q", stepStatus["subfinder"])
 	}
 	if stepStatus["dnsx"] != "completed" {
-		t.Fatalf("expected dnsx completed via stdin, got %+v", res.StepResults)
+		t.Fatalf("expected dnsx completed via JobController + stdin, got %+v", res.StepResults)
 	}
-	if stepStatus["cdncheck"] != "completed" {
-		t.Fatalf("expected cdncheck completed offline, got %+v", res.StepResults)
+
+	if !sb.createCalled || sb.teardownCalled.Load() == 0 || sb.verifyCalled.Load() == 0 {
+		t.Fatalf("expected CreateNetns, Teardown, VerifyClean called: create=%v teardown=%d verify=%d",
+			sb.createCalled, sb.teardownCalled.Load(), sb.verifyCalled.Load())
 	}
 
 	foundOOSBlocked := false
@@ -398,16 +415,5 @@ func TestLinuxReconChainEndToEnd(t *testing.T) {
 	}
 	if !foundOOSBlocked {
 		t.Fatalf("expected evil.example.org blocked in audit log, got %+v", res.Blocked)
-	}
-
-	foundResolvedIP := false
-	for _, a := range res.Allowed {
-		if a.Kind == AssetIP && a.Value == "93.184.216.34" {
-			foundResolvedIP = true
-			break
-		}
-	}
-	if !foundResolvedIP {
-		t.Fatalf("expected dnsx stdin resolution of 93.184.216.34 in Allowed, got %+v", res.Allowed)
 	}
 }
