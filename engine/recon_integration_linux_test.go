@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
 
 func runPinnedToolDocker(t *testing.T, manifestName string, args []string, stdin string, network string, extraArgs ...string) string {
@@ -305,4 +307,107 @@ func TestLinuxReconRealToolsIntegration(t *testing.T) {
 			t.Fatalf("cdncheck output missing expected provider 'cloudflare':\n%s", out)
 		}
 	})
+}
+
+type labScopeGate struct {
+	allowedHost string
+}
+
+func (g labScopeGate) IsHostAllowed(_ context.Context, host string, _ contracts.ScopeRecord) (AssetDecision, string) {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), g.allowedHost) {
+		return DecisionAllowed, "explicitly in scope"
+	}
+	return DecisionBlocked, "out of scope lab host"
+}
+
+func (g labScopeGate) IsURLAllowed(_ context.Context, rawURL string, _ contracts.ScopeRecord) (AssetDecision, string) {
+	if strings.Contains(rawURL, "evil.example.org") {
+		return DecisionBlocked, "out of scope URL"
+	}
+	return DecisionAllowed, "in scope lab URL"
+}
+
+// TestLinuxReconChainEndToEnd drives the real ReconOrchestrator + DockerReconStepRunner
+// against local lab servers with AllowIntelEgress=false (subfinder skipped), proving
+// dnsx receives targets on stdin and out-of-scope discoveries are blocked in the audit chain.
+func TestLinuxReconChainEndToEnd(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root on Linux CI")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not found")
+	}
+
+	dnsPort, stopDNS := startLabDNSServer(t, "127.0.0.1:0", [4]byte{93, 184, 216, 34})
+	defer stopDNS()
+
+	loader := NewManifestLoader(filepath.Join("..", "tools"))
+	runner := NewDockerReconStepRunner(loader, "e2e-recon-lab", "host", "")
+	runner.ExtraArgs = map[string][]string{
+		"dnsx": {"-r", fmt.Sprintf("127.0.0.1:%d", dnsPort)},
+	}
+
+	scope := contracts.ScopeRecord{
+		Version:      "1.0.0",
+		EngagementID: "eng-e2e-lab",
+		InScope: contracts.InScope{
+			Hosts:          []string{"lab.example.com", "evil.example.org"},
+			Ports:          []int{80, 443},
+			IPVersions:     []int{4},
+			WildcardPolicy: "queue",
+		},
+		OutOfScope: contracts.OutOfScope{
+			Hosts:         []string{"evil.example.org"},
+			DangerousURLs: []string{"/logout"},
+		},
+		TiersAllowed:     []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
+		Limits:           contracts.ScopeLimits{MaxRPS: 10},
+		AllowIntelEgress: false,
+	}
+
+	orch := NewReconOrchestrator(labScopeGate{allowedHost: "lab.example.com"}, runner, ReconConfig{RunID: "e2e-run-1"})
+	res, err := orch.Run(context.Background(), scope)
+	if err != nil {
+		t.Fatalf("ReconOrchestrator.Run: %v", err)
+	}
+
+	if err := VerifyAuditChain(res.AuditLog); err != nil {
+		t.Fatalf("VerifyAuditChain failed: %v", err)
+	}
+
+	stepStatus := make(map[string]string, len(res.StepResults))
+	for _, sr := range res.StepResults {
+		stepStatus[sr.Tool] = sr.Status
+	}
+	if stepStatus["subfinder"] != "skipped" {
+		t.Fatalf("expected subfinder skipped when AllowIntelEgress=false, got %q", stepStatus["subfinder"])
+	}
+	if stepStatus["dnsx"] != "completed" {
+		t.Fatalf("expected dnsx completed via stdin, got %+v", res.StepResults)
+	}
+	if stepStatus["cdncheck"] != "completed" {
+		t.Fatalf("expected cdncheck completed offline, got %+v", res.StepResults)
+	}
+
+	foundOOSBlocked := false
+	for _, b := range res.Blocked {
+		if b.Value == "evil.example.org" {
+			foundOOSBlocked = true
+			break
+		}
+	}
+	if !foundOOSBlocked {
+		t.Fatalf("expected evil.example.org blocked in audit log, got %+v", res.Blocked)
+	}
+
+	foundResolvedIP := false
+	for _, a := range res.Allowed {
+		if a.Kind == AssetIP && a.Value == "93.184.216.34" {
+			foundResolvedIP = true
+			break
+		}
+	}
+	if !foundResolvedIP {
+		t.Fatalf("expected dnsx stdin resolution of 93.184.216.34 in Allowed, got %+v", res.Allowed)
+	}
 }
