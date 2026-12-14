@@ -197,31 +197,35 @@ func TestLoadMalformedDigestRejected(t *testing.T) {
 	}
 }
 
-func TestLoadImageWithAtSignRejected(t *testing.T) {
-	yaml := `name: bad
-version: "1.0"
-image: "evil.com/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-image_digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-command_template: ["run"]
-input_type: domains
-timeout_sec: 60
-cpu_limit: "1.0"
-mem_limit: "256m"
-output_format: jsonl
-tier: passive
-engine_family: test
-speaks_http: false
-needs_tls_passthrough: false
-`
-	dir := t.TempDir()
-	writeManifest(t, dir, "bad", yaml)
-	loader := NewManifestLoader(dir)
-	_, err := loader.Load("bad")
-	if err == nil {
-		t.Fatal("expected error for image containing @")
+func TestLoadImageFieldValidation(t *testing.T) {
+	base := func(image string) string {
+		return "name: bad\nversion: \"1.0\"\nimage: \"" + image + "\"\nimage_digest: \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\ncommand_template: [\"run\"]\ninput_type: domains\ntimeout_sec: 60\ncpu_limit: \"1.0\"\nmem_limit: \"256m\"\noutput_format: jsonl\ntier: passive\nengine_family: test\nspeaks_http: false\nneeds_tls_passthrough: false\n"
 	}
-	if !strings.Contains(err.Error(), "must not contain '@'") {
-		t.Errorf("unexpected error: %v", err)
+	cases := []struct {
+		name  string
+		image string
+	}{
+		{"double-digest", "evil.com/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{"second-at", "img@@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{"uppercase", "Evil.com/Tool"},
+		{"uppercase-hex-in-image", "img:ABC123"},
+		{"whitespace", "img name"},
+		{"leading-space", " img"},
+		{"at-sign-only", "img@latest"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeManifest(t, dir, "bad", base(tc.image))
+			loader := NewManifestLoader(dir)
+			_, err := loader.Load("bad")
+			if err == nil {
+				t.Fatalf("expected error for image %q", tc.image)
+			}
+			if !strings.Contains(err.Error(), "invalid characters") {
+				t.Errorf("unexpected error for %q: %v", tc.image, err)
+			}
+		})
 	}
 }
 

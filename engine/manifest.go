@@ -11,7 +11,10 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-var validManifestName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
+var (
+	validManifestName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
+	reImageField      = regexp.MustCompile(`^[a-z0-9][a-z0-9./_:-]*$`)
+)
 
 // ManifestLoader reads and validates tool manifests from a directory tree.
 type ManifestLoader struct {
@@ -67,8 +70,8 @@ func validateManifest(m contracts.ToolManifest) error {
 	if m.Image == "" {
 		return fmt.Errorf("image is required")
 	}
-	if strings.Contains(m.Image, "@") {
-		return fmt.Errorf("image must not contain '@' (digest goes in image_digest field)")
+	if !reImageField.MatchString(m.Image) {
+		return fmt.Errorf("image %q contains invalid characters (allowed: [a-z0-9./_:-], no digest)", m.Image)
 	}
 	if err := m.ValidateDigest(); err != nil {
 		return err
