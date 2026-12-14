@@ -185,6 +185,9 @@ func TestLoadMalformedDigestRejected(t *testing.T) {
 		"sha256:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
 		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		"latest",
+		" sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+		"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 	}
 	for _, digest := range cases {
 		yaml := "name: bad\nversion: \"1.0\"\nimage: \"example/bad\"\nimage_digest: \"" + digest + "\"\ncommand_template: [\"run\"]\ninput_type: domains\ntimeout_sec: 60\ncpu_limit: \"1.0\"\nmem_limit: \"256m\"\noutput_format: jsonl\ntier: passive\nengine_family: test\nspeaks_http: false\nneeds_tls_passthrough: false\n"
@@ -212,6 +215,8 @@ func TestLoadImageFieldValidation(t *testing.T) {
 		{"whitespace", "img name"},
 		{"leading-space", " img"},
 		{"at-sign-only", "img@latest"},
+		{"path-traversal", "evil/../registry/img"},
+		{"double-slash", "registry//img"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -222,7 +227,8 @@ func TestLoadImageFieldValidation(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected error for image %q", tc.image)
 			}
-			if !strings.Contains(err.Error(), "invalid characters") {
+			msg := err.Error()
+			if !strings.Contains(msg, "invalid characters") && !strings.Contains(msg, "path traversal") {
 				t.Errorf("unexpected error for %q: %v", tc.image, err)
 			}
 		})

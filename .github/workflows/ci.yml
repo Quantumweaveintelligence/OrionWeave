@@ -79,9 +79,9 @@ jobs:
 
       - name: Fail if any test was silently skipped
         run: |
-          if grep -q '--- SKIP' /tmp/linux-spike-tests.log; then
+          if grep -qF -- '--- SKIP' /tmp/linux-spike-tests.log; then
             echo "ERROR: One or more tests were silently skipped:"
-            grep '--- SKIP' /tmp/linux-spike-tests.log
+            grep -F -- '--- SKIP' /tmp/linux-spike-tests.log
             exit 1
           fi
 
@@ -93,7 +93,7 @@ jobs:
             TestLinuxReconNegativeScopeBlocked \
             TestLinuxRunnerCleanupOnError \
             TestLinuxRunnerStdinAndStdoutCap; do
-            if ! grep -q "--- PASS: ${name}" /tmp/linux-spike-tests.log; then
+            if ! grep -qF -- "--- PASS: ${name} (" /tmp/linux-spike-tests.log; then
               echo "ERROR: ${name} not found as --- PASS in test log"
               rc=1
             fi

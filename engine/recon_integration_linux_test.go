@@ -473,8 +473,8 @@ func resolveImageDigest(t *testing.T, image string) string {
 // getOriginalDst extracts the original destination IP:port from a DNAT'd
 // TCP connection using SO_ORIGINAL_DST (Linux getsockopt const 80).
 // This is a test prototype for the production listener (Phase 3 deliverable).
-// NOTE: production must bind to GatewayIP only, not 0.0.0.0, to limit
-// the trust boundary (Fix 3 gap).
+// NOTE(#4): production must bind to GatewayIP only, not 0.0.0.0, to limit
+// the trust boundary. See issue #4 for full hardening requirements.
 func getOriginalDst(conn net.Conn) (string, int, error) {
 	const soOriginalDst = 80
 	tc, ok := conn.(*net.TCPConn)
@@ -652,7 +652,7 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 
 	// Bind proxy listener on 0.0.0.0:0 BEFORE constructing JobController.
 	// 0.0.0.0 accepts DNAT'd traffic aimed at GatewayIP.
-	// NOTE: production must bind to GatewayIP only (Fix 3 gap).
+	// NOTE(#4): production must bind to GatewayIP only. See issue #4.
 	proxyLn, err := net.Listen("tcp4", "0.0.0.0:0")
 	if err != nil {
 		t.Fatalf("listen proxy: %v", err)
@@ -1019,7 +1019,7 @@ func TestLinuxRunnerStdinAndStdoutCap(t *testing.T) {
 		}
 	})
 
-	// TODO(SECURITY-DEBT): When Truncated flag lands on ContainerResult/CaptureStdout,
+	// TODO(#2): When Truncated flag lands on ContainerResult/CaptureStdout,
 	// update cap-stdin-path and cap-docker-logs-path to assert Truncated==true.
 	t.Run("cap-stdin-path", func(t *testing.T) {
 		runner := NewDockerContainerRunner()

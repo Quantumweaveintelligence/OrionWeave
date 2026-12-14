@@ -73,6 +73,9 @@ func validateManifest(m contracts.ToolManifest) error {
 	if !reImageField.MatchString(m.Image) {
 		return fmt.Errorf("image %q contains invalid characters (allowed: [a-z0-9./_:-], no digest)", m.Image)
 	}
+	if strings.Contains(m.Image, "..") || strings.Contains(m.Image, "//") {
+		return fmt.Errorf("image %q contains path traversal or empty segment", m.Image)
+	}
 	if err := m.ValidateDigest(); err != nil {
 		return err
 	}
