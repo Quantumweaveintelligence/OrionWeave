@@ -550,7 +550,33 @@ type testLabSandbox struct {
 	t                *testing.T
 	redirectCnt      int64
 	dropCnt          int64
+	rulesDump        string
 	countersCaptured bool
+}
+
+type diagnosticContainerRunner struct {
+	*DockerContainerRunner
+	t *testing.T
+}
+
+func (r *diagnosticContainerRunner) Create(ctx context.Context, spec ContainerSpec) (string, error) {
+	r.t.Logf("container create: image=%s command=%q network=%s", spec.Image, spec.Command, spec.NetworkMode)
+	return r.DockerContainerRunner.Create(ctx, spec)
+}
+
+func (r *diagnosticContainerRunner) Wait(ctx context.Context, containerID string) (ContainerResult, error) {
+	result, err := r.DockerContainerRunner.Wait(ctx, containerID)
+	if err == nil {
+		return result, nil
+	}
+	diagCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	inspect, inspectErr := exec.CommandContext(diagCtx, "docker", "inspect", "--format",
+		"{{.State.Status}}|{{.State.ExitCode}}|{{.Path}}|{{json .Args}}", containerID).CombinedOutput()
+	logs, logsErr := r.DockerContainerRunner.CaptureStdout(diagCtx, containerID, 64*1024)
+	r.t.Logf("container wait failure diagnostics: inspect=%q inspect_err=%v logs=%q logs_err=%v",
+		strings.TrimSpace(string(inspect)), inspectErr, string(logs), logsErr)
+	return result, err
 }
 
 type proxyLoopStats struct {
@@ -612,6 +638,11 @@ func (s *testLabSandbox) Teardown(ctx context.Context, jobID string) error {
 		s.countersCaptured = true
 		s.redirectCnt = readNftCounterSafe(table, "redirect_cnt")
 		s.dropCnt = readNftCounterSafe(table, "default_drop_fwd")
+		if out, dumpErr := exec.Command("nft", "list", "table", "inet", table).CombinedOutput(); dumpErr == nil {
+			s.rulesDump = string(out)
+		} else {
+			s.rulesDump = fmt.Sprintf("nft dump failed: %v: %s", dumpErr, strings.TrimSpace(string(out)))
+		}
 	}
 	return s.LinuxSandbox.Teardown(ctx, jobID)
 }
@@ -694,7 +725,7 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 	}
 	sb.LinuxSandbox.LockPath = filepath.Join(t.TempDir(), "chain.lock")
 
-	runner := NewDockerContainerRunner()
+	runner := &diagnosticContainerRunner{DockerContainerRunner: NewDockerContainerRunner(), t: t}
 	loader := NewManifestLoader(filepath.Join("..", "tools"))
 	ctrl := NewJobController(sb, runner, loader, proxyPort)
 	if err := ctrl.Start(ctx); err != nil {
@@ -759,7 +790,8 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 		auditMu.Lock()
 		auditSnapshot := append([]proxy.AuditEvent(nil), auditEvents...)
 		auditMu.Unlock()
-		t.Fatalf("RunStep httpx: %v; redirect_cnt=%d; proxy=%s; audit=%+v", err, sb.redirectCnt, proxyStats.snapshot(), auditSnapshot)
+		t.Fatalf("RunStep httpx: %v; redirect_cnt=%d; proxy=%s; audit=%+v; nft_rules=%s",
+			err, sb.redirectCnt, proxyStats.snapshot(), auditSnapshot, sb.rulesDump)
 	}
 
 	// Evidence (a): httpx produced URL output.
