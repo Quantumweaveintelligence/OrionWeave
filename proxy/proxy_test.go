@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -352,6 +353,55 @@ func TestProxyRejectsWriteMethodsInSafeActive(t *testing.T) {
 		if rec.Code != http.StatusForbidden {
 			t.Errorf("%s in safe-active expected 403, got %d", method, rec.Code)
 		}
+	}
+}
+
+func TestProxyOutOfScopeDeniesZeroHitsAndAudits(t *testing.T) {
+	var hits atomic.Int32
+	ln := newMemListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var events []AuditEvent
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:      "job-oos",
+		Tier:       contracts.TierSafeActive,
+		Scope:      testScope(),
+		PinnedDNS:  map[string][]string{"www.example.com": {"127.0.0.1"}},
+		RegoSource: loadRegoSource(t),
+		NowFn:      func() time.Time { return time.Date(2026, 11, 1, 1, 30, 0, 0, time.FixedZone("EST", -5*3600)) },
+		DialFn:     ln.DialContext,
+		AuditSink: func(e AuditEvent) {
+			mu.Lock()
+			events = append(events, e)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://evil.example.org/secret", nil)
+	req.Host = "evil.example.org"
+	rec := httptest.NewRecorder()
+	p.HandleHTTP(rec, req, "198.51.100.99", 80, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("out-of-scope target expected 403, got %d", rec.Code)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("out-of-scope target received %d hit(s), want 0", hits.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) == 0 || events[len(events)-1].Allowed {
+		t.Fatalf("expected denied audit event recorded, got %+v", events)
 	}
 }
 

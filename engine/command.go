@@ -40,26 +40,7 @@ func BuildArgv(m contracts.ToolManifest, targets []netip.Addr, ports []uint16, r
 		targetStrs[i] = t.String()
 	}
 
-	portStrs := make([]string, len(ports))
-	for i, p := range ports {
-		portStrs[i] = strconv.Itoa(int(p))
-	}
-
-	var argv []string
-	for _, part := range m.CommandTemplate {
-		expanded, err := expandSlot(part, targetStrs, portStrs, rate)
-		if err != nil {
-			return nil, err
-		}
-		argv = append(argv, expanded...)
-	}
-
-	argv = append(argv, "--")
-	for _, t := range targetStrs {
-		argv = append(argv, t)
-	}
-
-	return argv, nil
+	return buildTemplateArgv(m.CommandTemplate, targetStrs, ports, rate)
 }
 
 // ParseTargets parses a list of target strings as netip.Addr values.
@@ -252,19 +233,24 @@ func buildTemplateArgv(template, targets []string, ports []uint16, rate int) ([]
 	}
 	var argv []string
 	usedTargetFlag := false
+	hasStandaloneTargets := false
 	for i := 0; i < len(template); i++ {
 		part := template[i]
-		if part == "{{targets}}" && i > 0 {
-			if _, ok := repeatableTargetFlags[strings.ToLower(template[i-1])]; ok {
-				flag := template[i-1]
-				// Remove the flag already appended on the previous iteration and repeat per target.
-				argv = argv[:len(argv)-1]
-				for _, t := range targets {
-					argv = append(argv, flag, t)
+		if part == "{{targets}}" {
+			if i > 0 {
+				if _, ok := repeatableTargetFlags[strings.ToLower(template[i-1])]; ok {
+					flag := template[i-1]
+					// Remove the flag already appended on the previous iteration and repeat per target.
+					argv = argv[:len(argv)-1]
+					for _, t := range targets {
+						argv = append(argv, flag, t)
+					}
+					usedTargetFlag = true
+					continue
 				}
-				usedTargetFlag = true
-				continue
 			}
+			hasStandaloneTargets = true
+			continue
 		}
 		expanded, err := expandSlot(part, targets, portStrs, rate)
 		if err != nil {
@@ -272,7 +258,7 @@ func buildTemplateArgv(template, targets []string, ports []uint16, rate int) ([]
 		}
 		argv = append(argv, expanded...)
 	}
-	if !usedTargetFlag {
+	if hasStandaloneTargets && !usedTargetFlag {
 		argv = append(argv, "--")
 		argv = append(argv, targets...)
 	}

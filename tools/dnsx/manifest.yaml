@@ -3,6 +3,7 @@ version: "1.2.1"
 image: "projectdiscovery/dnsx"
 # Unpinned placeholder: run .github/workflows/pin-images.yml (workflow_dispatch) to resolve real sha256 digest.
 image_digest: "sha256:cafa4d9797ffbd297c7d1be040abf50dbc3d5f084e0282c4be58afdad0dd8ece"  # source-tag: v1.2.1
+# dnsx reads hostnames to resolve from stdin (-d is for wordlist brute-force).
 command_template:
   - "-silent"
   - "-json"
@@ -12,8 +13,6 @@ command_template:
   - "-cname"
   - "-rl"
   - "{{rate}}"
-  - "-d"
-  - "{{targets}}"
 input_type: domains
 timeout_sec: 300
 cpu_limit: "0.5"
