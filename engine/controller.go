@@ -299,6 +299,11 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	stdinPayload := ""
 	if !hasTargetSlot && len(job.Targets) > 0 {
 		stdinPayload = strings.Join(job.Targets, "\n") + "\n"
+		const maxStdinBytes = 10 << 20
+		if len(stdinPayload) > maxStdinBytes {
+			c.setState(JobStateFailed)
+			return nil, fmt.Errorf("stdin payload %d bytes exceeds %d limit", len(stdinPayload), maxStdinBytes)
+		}
 	}
 
 	windowEnd, err := time.Parse(time.RFC3339, scope.Limits.Window.End)

@@ -3,6 +3,7 @@ package engine
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
@@ -193,6 +194,34 @@ func TestLoadMalformedDigestRejected(t *testing.T) {
 		if _, err := loader.Load("bad"); err == nil {
 			t.Errorf("expected error for malformed digest %q", digest)
 		}
+	}
+}
+
+func TestLoadImageWithAtSignRejected(t *testing.T) {
+	yaml := `name: bad
+version: "1.0"
+image: "evil.com/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+image_digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+command_template: ["run"]
+input_type: domains
+timeout_sec: 60
+cpu_limit: "1.0"
+mem_limit: "256m"
+output_format: jsonl
+tier: passive
+engine_family: test
+speaks_http: false
+needs_tls_passthrough: false
+`
+	dir := t.TempDir()
+	writeManifest(t, dir, "bad", yaml)
+	loader := NewManifestLoader(dir)
+	_, err := loader.Load("bad")
+	if err == nil {
+		t.Fatal("expected error for image containing @")
+	}
+	if !strings.Contains(err.Error(), "must not contain '@'") {
+		t.Errorf("unexpected error: %v", err)
 	}
 }
 

@@ -67,6 +67,9 @@ func validateManifest(m contracts.ToolManifest) error {
 	if m.Image == "" {
 		return fmt.Errorf("image is required")
 	}
+	if strings.Contains(m.Image, "@") {
+		return fmt.Errorf("image must not contain '@' (digest goes in image_digest field)")
+	}
 	if err := m.ValidateDigest(); err != nil {
 		return err
 	}
