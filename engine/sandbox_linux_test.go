@@ -1200,7 +1200,7 @@ func linuxControllerTestJobAndScope() (contracts.ScanJob, contracts.ScopeRecord)
 		Tool:         "httpx",
 		Tier:         contracts.TierSafeActive,
 		ScopeSHA256:  "abc123",
-		Targets:      []string{"93.184.216.34"},
+		Targets:      []string{"https://93.184.216.34/"},
 		PinnedDNS:    map[string][]string{"93.184.216.34": {"93.184.216.34"}},
 	}
 	scope := contracts.ScopeRecord{
