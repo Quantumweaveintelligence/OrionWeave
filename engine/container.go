@@ -149,6 +149,9 @@ func (r *DockerContainerRunner) Wait(ctx context.Context, containerID string) (C
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ContainerResult{ExitCode: -1, Error: ctxErr}, fmt.Errorf("docker wait %s: %w", containerID, ctxErr)
+		}
 		return ContainerResult{ExitCode: -1, Error: err}, fmt.Errorf("docker wait %s failed: %w (stderr: %s)", containerID, err, strings.TrimSpace(stderr.String()))
 	}
 	code, err := strconv.Atoi(strings.TrimSpace(stdout.String()))
