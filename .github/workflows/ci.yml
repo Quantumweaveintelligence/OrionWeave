@@ -85,6 +85,21 @@ jobs:
             exit 1
           fi
 
+      - name: Assert every required test name passed
+        run: |
+          rc=0
+          for name in \
+            TestLinuxReconChainRealSandbox \
+            TestLinuxReconNegativeScopeBlocked \
+            TestLinuxRunnerCleanupOnError \
+            TestLinuxRunnerStdinAndStdoutCap; do
+            if ! grep -q "--- PASS: ${name}" /tmp/linux-spike-tests.log; then
+              echo "ERROR: ${name} not found as --- PASS in test log"
+              rc=1
+            fi
+          done
+          exit $rc
+
       - name: Ruleset fail-closed self-test (must fail)
         timeout-minutes: 3
         run: |

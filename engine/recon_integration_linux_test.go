@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -756,17 +757,28 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 		t.Fatalf("expected nft redirect_cnt > 0, got %d", sb.redirectCnt)
 	}
 
-	// Evidence (d): no leaked bridge, network, or containers.
-	bridge, _, _, _ := JobNetworkIDs("chain-httpx-1")
+	// Evidence (d): no leaked bridge, nft table, network, or containers.
+	// RunJob calls VerifyClean internally; this post-hoc check is defense in depth.
+	bridge, table, _, _ := JobNetworkIDs("chain-httpx-1")
 	netName := "ow-net-" + strings.TrimPrefix(bridge, "ow-br-")
 	if _, statErr := os.Stat(filepath.Join("/sys/class/net", bridge)); statErr == nil {
 		t.Fatalf("leaked bridge interface %s", bridge)
+	}
+	nftOut, _ := exec.Command("nft", "list", "tables").Output()
+	for _, line := range strings.Split(string(nftOut), "\n") {
+		if strings.Contains(line, table) {
+			t.Fatalf("leaked nft table %s", table)
+		}
 	}
 	netOut, _ := exec.Command("docker", "network", "ls", "--format", "{{.Name}}").Output()
 	for _, line := range strings.Split(string(netOut), "\n") {
 		if strings.TrimSpace(line) == netName {
 			t.Fatalf("leaked docker network %s", netName)
 		}
+	}
+	psOut, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=orionweave.job=chain-httpx-1").Output()
+	if strings.TrimSpace(string(psOut)) != "" {
+		t.Fatalf("leaked containers for job chain-httpx-1: %s", strings.TrimSpace(string(psOut)))
 	}
 }
 
@@ -942,6 +954,9 @@ func TestLinuxRunnerCleanupOnError(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected Wait to fail with deadline exceeded")
 		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded from Wait, got: %v", err)
+		}
 
 		// Remove with FRESH context, not the expired 2s one (Fix: test 3b).
 		rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1004,6 +1019,8 @@ func TestLinuxRunnerStdinAndStdoutCap(t *testing.T) {
 		}
 	})
 
+	// TODO(SECURITY-DEBT): When Truncated flag lands on ContainerResult/CaptureStdout,
+	// update cap-stdin-path and cap-docker-logs-path to assert Truncated==true.
 	t.Run("cap-stdin-path", func(t *testing.T) {
 		runner := NewDockerContainerRunner()
 		ctx := context.Background()
