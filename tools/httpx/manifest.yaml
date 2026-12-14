@@ -7,7 +7,6 @@ command_template:
   - "-json"
   - "-silent"
   - "-no-color"
-  - "-duc"
   - "-title"
   - "-status-code"
   - "-tech-detect"

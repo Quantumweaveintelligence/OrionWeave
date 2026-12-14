@@ -47,12 +47,14 @@ func buildDockerCreateArgs(spec ContainerSpec) ([]string, error) {
 		return nil, fmt.Errorf("container Command is required")
 	}
 
-	args := []string{
-		"create",
-		"-i",
+	args := []string{"create"}
+	if spec.Stdin != "" {
+		args = append(args, "-i")
+	}
+	args = append(args,
 		"--network", spec.NetworkMode,
 		"--security-opt", "no-new-privileges",
-	}
+	)
 	if spec.Runtime != "" {
 		args = append(args, "--runtime", spec.Runtime)
 	}

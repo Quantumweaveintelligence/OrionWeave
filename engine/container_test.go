@@ -27,6 +27,9 @@ func TestBuildDockerCreateArgsHardening(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	joined := strings.Join(args, " ")
+	if strings.Contains(joined, " -i ") {
+		t.Fatalf("interactive stdin should be disabled without a payload: %q", joined)
+	}
 	for _, want := range []string{
 		"--network container:pause-abc",
 		"--security-opt no-new-privileges",
@@ -41,6 +44,16 @@ func TestBuildDockerCreateArgsHardening(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing hardened flag %q in %q", want, joined)
 		}
+	}
+
+	withStdin := spec
+	withStdin.Stdin = "target.example\n"
+	stdinArgs, err := buildDockerCreateArgs(withStdin)
+	if err != nil {
+		t.Fatalf("unexpected error with stdin payload: %v", err)
+	}
+	if !strings.Contains(" "+strings.Join(stdinArgs, " ")+" ", " -i ") {
+		t.Fatalf("interactive stdin should be enabled with a payload: %q", strings.Join(stdinArgs, " "))
 	}
 
 	// Reject unpinned image tag.
