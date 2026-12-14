@@ -39,7 +39,8 @@ func main() {
 		toolsDir = "tools"
 	}
 	loader := engine.NewManifestLoader(toolsDir)
-	ctrl := engine.NewJobController(sb, nil, loader, defaultProxyPort)
+	runner := engine.NewDockerContainerRunner()
+	ctrl := engine.NewJobController(sb, runner, loader, defaultProxyPort)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
