@@ -12,6 +12,7 @@ command_template:
   - "-cname"
   - "-rl"
   - "{{rate}}"
+  - "-d"
   - "{{targets}}"
 input_type: domains
 timeout_sec: 300

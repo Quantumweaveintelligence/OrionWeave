@@ -203,6 +203,7 @@ func TestValidateDomainSecurity(t *testing.T) {
 		{"example.com", "example.com"},
 		{"API.Example.COM.", "api.example.com"},
 		{"sub-1.stage.example.com", "sub-1.stage.example.com"},
+		{"xn--bcher-kva.example.com", "xn--bcher-kva.example.com"},
 	}
 	for _, tc := range valid {
 		got, err := ValidateDomain(tc.in)
@@ -285,14 +286,28 @@ func TestBuildDomainAndURLArgv(t *testing.T) {
 
 	um := contracts.ToolManifest{
 		Name:            "katana",
-		CommandTemplate: []string{"-silent", "-jsonl", "-rl", "{{rate}}", "{{targets}}"},
+		CommandTemplate: []string{"-silent", "-jsonl", "-rl", "{{rate}}", "-u", "{{targets}}"},
 	}
-	uargv, err := BuildURLArgv(um, []string{"https://example.com/"}, nil, 10)
+	uargv, err := BuildURLArgv(um, []string{"https://example.com/", "https://api.example.com/"}, nil, 10)
 	if err != nil {
 		t.Fatalf("BuildURLArgv error: %v", err)
 	}
-	if strings.Join(uargv, " ") != "-silent -jsonl -rl 10 -- https://example.com/" {
-		t.Fatalf("unexpected argv: %v", uargv)
+	wantURLArgv := "-silent -jsonl -rl 10 -u https://example.com/ -u https://api.example.com/"
+	if strings.Join(uargv, " ") != wantURLArgv {
+		t.Fatalf("unexpected url argv: got %q, want %q", strings.Join(uargv, " "), wantURLArgv)
+	}
+
+	subm := contracts.ToolManifest{
+		Name:            "subfinder",
+		CommandTemplate: []string{"-silent", "-json", "-d", "{{targets}}"},
+	}
+	sargv, err := BuildDomainArgv(subm, []string{"a.example.com", "b.example.com"}, nil, 5)
+	if err != nil {
+		t.Fatalf("BuildDomainArgv flag error: %v", err)
+	}
+	wantSubArgv := "-silent -json -d a.example.com -d b.example.com"
+	if strings.Join(sargv, " ") != wantSubArgv {
+		t.Fatalf("unexpected domain flag argv: got %q, want %q", strings.Join(sargv, " "), wantSubArgv)
 	}
 
 	if _, err := BuildDomainArgv(dm, []string{"-proxy=http://evil"}, nil, 5); err == nil {

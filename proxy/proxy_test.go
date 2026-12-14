@@ -313,6 +313,48 @@ func TestProxyEndToEndHTTPAndLogRedaction(t *testing.T) {
 	}
 }
 
+func TestProxyRejectsWriteMethodsInSafeActive(t *testing.T) {
+	ln := newMemListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:      "job-readonly",
+		Tier:       contracts.TierSafeActive,
+		Scope:      testScope(),
+		PinnedDNS:  map[string][]string{"www.example.com": {"127.0.0.1"}},
+		RegoSource: loadRegoSource(t),
+		NowFn:      func() time.Time { return time.Date(2026, 11, 1, 1, 30, 0, 0, time.FixedZone("EST", -5*3600)) },
+		DialFn:     ln.DialContext,
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "http://www.example.com/items", nil)
+	getReq.Host = "www.example.com"
+	getRec := httptest.NewRecorder()
+	p.HandleHTTP(getRec, getReq, "127.0.0.1", 80, "")
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET expected 200, got %d", getRec.Code)
+	}
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		req := httptest.NewRequest(method, "http://www.example.com/items", strings.NewReader(`{"x":1}`))
+		req.Host = "www.example.com"
+		rec := httptest.NewRecorder()
+		p.HandleHTTP(rec, req, "127.0.0.1", 80, "")
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s in safe-active expected 403, got %d", method, rec.Code)
+		}
+	}
+}
+
 func TestRateLimiterMaxWaitReturns429(t *testing.T) {
 	lim := NewDelayRateLimiter(2, 5, 50*time.Millisecond)
 	if err := lim.Wait(context.Background()); err != nil {

@@ -14,6 +14,7 @@ command_template:
   - "-rl"
   - "{{rate}}"
   - "-jc"
+  - "-u"
   - "{{targets}}"
 input_type: urls
 timeout_sec: 300

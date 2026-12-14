@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Pin container image tags to immutable sha256 digests in manifests and Dockerfiles.
 
 Modes:
@@ -233,9 +232,12 @@ def pin_dockerfile(path: Path) -> bool:
     new_lines: list[str] = []
     changed = False
 
-    for line in lines:
+    for i, line in enumerate(lines):
         match = FROM_RE.match(line.strip())
         if not match or match.group(2).lower() == "scratch":
+            # Drop stale `# source-tag:` comment lines immediately before a FROM line (re-emitted below).
+            if TAG_COMMENT_RE.match(line.strip()) and i + 1 < len(lines) and FROM_RE.match(lines[i + 1].strip()):
+                continue
             new_lines.append(line)
             continue
 
@@ -243,16 +245,23 @@ def pin_dockerfile(path: Path) -> bool:
         image, tag, _ = split_image_ref(ref)
         if not tag:
             tag_match = TAG_COMMENT_RE.search(rest or "")
+            if not tag_match and i > 0:
+                tag_match = TAG_COMMENT_RE.search(lines[i - 1])
             if tag_match:
                 tag = tag_match.group(1)
         if not tag or tag == "latest":
             raise RuntimeError(f"{path}: cannot resolve Dockerfile base image without explicit tag: {ref}")
 
         digest = resolve_digest(f"{image}:{tag}")
-        updated = f"{prefix}{image}:{tag}@{digest}{stage or ''}  # source-tag: {tag}"
-        if updated != line:
+        comment_line = f"# source-tag: {tag}"
+        from_line = f"{prefix}{image}:{tag}@{digest}{stage or ''}"
+        if new_lines and new_lines[-1] == comment_line:
+            pass
+        else:
+            new_lines.append(comment_line)
+        if from_line != line or (i == 0 or lines[i - 1] != comment_line):
             changed = True
-        new_lines.append(updated)
+        new_lines.append(from_line)
 
     if changed:
         path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")

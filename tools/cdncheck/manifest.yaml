@@ -7,6 +7,7 @@ command_template:
   - "-silent"
   - "-jsonl"
   - "-no-color"
+  - "-i"
   - "{{targets}}"
 input_type: hosts
 timeout_sec: 120

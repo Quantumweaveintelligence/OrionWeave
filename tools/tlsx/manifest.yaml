@@ -11,6 +11,7 @@ command_template:
   - "-cn"
   - "-p"
   - "{{ports}}"
+  - "-u"
   - "{{targets}}"
 input_type: hosts
 timeout_sec: 300

@@ -12,6 +12,7 @@ command_template:
   - "-tech-detect"
   - "-rate-limit"
   - "{{rate}}"
+  - "-u"
   - "{{targets}}"
 input_type: urls
 timeout_sec: 300

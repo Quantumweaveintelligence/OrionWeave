@@ -326,4 +326,27 @@ func TestReconAuditHashChainAndIntelOptIn(t *testing.T) {
 	if err := VerifyAuditChain(tampered); err == nil {
 		t.Fatal("VerifyAuditChain must detect tampered entry")
 	}
+
+	// Non-ASCII discovery must be logged as blocked with explicit punycode reason.
+	scope.AllowIntelEgress = true
+	runner2 := &fakeReconRunner{
+		outputs: map[string]ReconStepOutput{
+			"subfinder": {Domains: []string{"bücher.example.com"}},
+		},
+	}
+	orch2 := NewReconOrchestrator(gate, runner2, ReconConfig{RunID: "run-43"})
+	res2, err := orch2.Run(context.Background(), scope)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	foundNonASCII := false
+	for _, b := range res2.Blocked {
+		if b.Value == "bücher.example.com" && strings.Contains(b.Reason, "non-ASCII") {
+			foundNonASCII = true
+			break
+		}
+	}
+	if !foundNonASCII {
+		t.Fatalf("expected non-ASCII domain logged as blocked with reason, got %+v", res2.Blocked)
+	}
 }

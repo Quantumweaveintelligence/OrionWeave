@@ -123,9 +123,15 @@ func checkForbiddenFlags(template []string) error {
 
 // ValidateDomain checks that raw is a clean ASCII RFC 1123 hostname (no wildcards,
 // no leading dash, no IP literals or ambiguous inet_aton forms, no whitespace, no shell metachars).
+// ASCII punycode labels (xn--...) are accepted as-is; non-ASCII Unicode is rejected.
 func ValidateDomain(raw string) (string, error) {
 	if strings.ContainsAny(raw, " \t\n\r") {
 		return "", fmt.Errorf("domain %q contains whitespace", raw)
+	}
+	for _, r := range raw {
+		if r > 0x7f {
+			return "", fmt.Errorf("non-ASCII domain %q rejected (use punycode xn-- form)", raw)
+		}
 	}
 	d := strings.ToLower(strings.TrimSuffix(raw, "."))
 	if d == "" || len(d) > 253 {
@@ -235,20 +241,40 @@ func BuildURLArgv(m contracts.ToolManifest, urls []string, ports []uint16, rate 
 	return buildTemplateArgv(m.CommandTemplate, validated, ports, rate)
 }
 
+var repeatableTargetFlags = map[string]struct{}{
+	"-u": {}, "-d": {}, "-host": {}, "-target": {}, "-i": {},
+}
+
 func buildTemplateArgv(template, targets []string, ports []uint16, rate int) ([]string, error) {
 	portStrs := make([]string, len(ports))
 	for i, p := range ports {
 		portStrs[i] = strconv.Itoa(int(p))
 	}
 	var argv []string
-	for _, part := range template {
+	usedTargetFlag := false
+	for i := 0; i < len(template); i++ {
+		part := template[i]
+		if part == "{{targets}}" && i > 0 {
+			if _, ok := repeatableTargetFlags[strings.ToLower(template[i-1])]; ok {
+				flag := template[i-1]
+				// Remove the flag already appended on the previous iteration and repeat per target.
+				argv = argv[:len(argv)-1]
+				for _, t := range targets {
+					argv = append(argv, flag, t)
+				}
+				usedTargetFlag = true
+				continue
+			}
+		}
 		expanded, err := expandSlot(part, targets, portStrs, rate)
 		if err != nil {
 			return nil, err
 		}
 		argv = append(argv, expanded...)
 	}
-	argv = append(argv, "--")
-	argv = append(argv, targets...)
+	if !usedTargetFlag {
+		argv = append(argv, "--")
+		argv = append(argv, targets...)
+	}
 	return argv, nil
 }
