@@ -75,7 +75,15 @@ jobs:
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP|TestLinuxReconRealToolsIntegration|TestLinuxReconChainEndToEnd'
+          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP|TestLinuxReconRealToolsIntegration|TestLinuxReconChainEndToEnd|TestLinuxReconChainRealSandbox|TestLinuxReconNegativeScopeBlocked|TestLinuxRunnerCleanupOnError|TestLinuxRunnerStdinAndStdoutCap' 2>&1 | tee /tmp/linux-spike-tests.log
+
+      - name: Fail if any test was silently skipped
+        run: |
+          if grep -q '--- SKIP' /tmp/linux-spike-tests.log; then
+            echo "ERROR: One or more tests were silently skipped:"
+            grep '--- SKIP' /tmp/linux-spike-tests.log
+            exit 1
+          fi
 
       - name: Ruleset fail-closed self-test (must fail)
         timeout-minutes: 3
