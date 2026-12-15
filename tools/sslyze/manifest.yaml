@@ -13,7 +13,6 @@ image_digest: "sha256:9aa68353e8a8ae14b460f21c5b5508da8b71e3283746c592db828fbf9d
 #   so virtual-hosted TLS targets are inspected without SNI unless a future slot passes SNI explicitly.
 command_template:
   - "--tls_config=disable"
-  - "--quiet"
   - "--json_out=-"
   - "--sslv2"
   - "--sslv3"
@@ -25,7 +24,6 @@ command_template:
   - "{{targets}}"
 allowed_flags:
   - "--tls_config=disable"
-  - "--quiet"
   - "--json_out=-"
   - "--sslv2"
   - "--sslv3"

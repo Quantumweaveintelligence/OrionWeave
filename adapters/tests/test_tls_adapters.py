@@ -12,9 +12,9 @@ ADAPTERS_DIR = Path(__file__).resolve().parents[1]
 if str(ADAPTERS_DIR) not in sys.path:
     sys.path.insert(0, str(ADAPTERS_DIR))
 
-import sslyze_adapter  # noqa: E402
-import testssl_adapter  # noqa: E402
-from orionweave_contracts import ScanJob  # noqa: E402
+import sslyze_adapter
+import testssl_adapter
+from orionweave_contracts import ScanJob
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -53,7 +53,7 @@ def test_testssl_adapter_valid_empty_vs_invalid(tmp_path: Path) -> None:
 
     wrong_schema = tmp_path / "wrong.json"
     wrong_schema.write_text(json.dumps({"not": "an array"}), encoding="utf-8")
-    with pytest.raises(ValueError, match="schema invalid"):
+    with pytest.raises(TypeError, match="schema invalid"):
         testssl_adapter.parse(wrong_schema, _job("testssl"))
 
 
@@ -88,7 +88,7 @@ def test_sslyze_adapter_valid_empty_vs_invalid(tmp_path: Path) -> None:
 
     wrong_schema = tmp_path / "wrong.json"
     wrong_schema.write_text(json.dumps({"other": []}), encoding="utf-8")
-    with pytest.raises(ValueError, match="schema invalid"):
+    with pytest.raises(TypeError, match="schema invalid"):
         sslyze_adapter.parse(wrong_schema, _job("sslyze"))
 
 
@@ -122,6 +122,6 @@ def test_sslyze_adapter_sanitizes_and_caps(tmp_path: Path) -> None:
     assert len(obs) == 2
 
     obs_all = sslyze_adapter.parse(p, _job("sslyze", max_obs=10))
-    cert = [o for o in obs_all if o.check_id == "sslyze:certificate"][0]
+    cert = next(o for o in obs_all if o.check_id == "sslyze:certificate")
     assert len(cert.metadata["subject"]) <= 253
     assert "\x00" not in cert.metadata["subject"]

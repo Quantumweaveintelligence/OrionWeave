@@ -43,7 +43,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
         raise ValueError(f"testssl output is not valid JSON: {exc}") from exc
 
     if not isinstance(payload, list):
-        raise ValueError(f"testssl output schema invalid: expected JSON array, got {type(payload).__name__}")
+        raise TypeError(f"testssl output schema invalid: expected JSON array, got {type(payload).__name__}")
 
     sha = compute_file_sha256(raw_path)
     ref = evidence_ref or f"evidence/{job.job_id}/{raw_path.name}"
@@ -53,7 +53,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
         if len(observations) >= job.max_observations:
             break
         if not isinstance(rec, dict):
-            raise ValueError("testssl output schema invalid: array element is not an object")
+            raise TypeError("testssl output schema invalid: array element is not an object")
         finding_id = safe_text(rec.get("id"), max_len=128)
         raw_sev = safe_text(rec.get("severity"), max_len=32).upper()
         if not finding_id or not raw_sev:
