@@ -123,8 +123,8 @@ func TestOriginalDstListener_ReleaseFreesSlot(t *testing.T) {
 	gw := netip.MustParseAddr("172.31.0.1")
 	odl := &OriginalDstListener{
 		gatewayIP: gw,
-		connLimit: 1,
-		semaphore: make(chan struct{}, 1),
+		connLimit: 2,
+		semaphore: make(chan struct{}, 2),
 		active:    make(map[net.Conn]*OrigDstConn),
 	}
 
@@ -137,21 +137,23 @@ func TestOriginalDstListener_ReleaseFreesSlot(t *testing.T) {
 		releaseFn: func() { <-odl.semaphore },
 	}
 	odl.semaphore <- struct{}{}
+	odl.semaphore <- struct{}{} // represent a second active connection
 	odl.mu.Lock()
 	odl.active[c1] = oc
 	odl.mu.Unlock()
 
 	odl.Release(c1)
 
-	select {
-	case odl.semaphore <- struct{}{}:
-		<-odl.semaphore
-	default:
-		t.Fatal("semaphore should have a free slot after Release")
+	if got := len(odl.semaphore); got != 1 {
+		t.Fatalf("expected semaphore len=1 after Release, got %d", got)
 	}
 
-	// Second Release must be a no-op (no double-release panic or drain).
+	// Second Release / direct release() must be a no-op and must not drain another conn's slot.
 	odl.Release(c1)
+	oc.release()
+	if got := len(odl.semaphore); got != 1 {
+		t.Fatalf("expected semaphore len=1 after duplicate release, got %d", got)
+	}
 }
 
 func TestOriginalDstListener_CloseClosesActiveConns(t *testing.T) {
@@ -391,6 +393,8 @@ func TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards(t *testing.T) {
 			fn: func(net.Conn) (netip.Addr, int, error) {
 				var short [16]byte
 				binary.LittleEndian.PutUint16(short[0:2], syscall.AF_INET)
+				binary.BigEndian.PutUint16(short[2:4], 80)
+				short[4], short[5], short[6], short[7] = 10, 20, 30, 40
 				return parseOriginalDst(short, 4)
 			},
 		},
