@@ -39,9 +39,9 @@ Tools that need end-to-end TLS (e.g., scanning TLS implementations, certificate 
 
 **Threat:** `io.Copy` in both directions has no byte cap. A long-lived tunnel within the scope window can transfer unlimited data.
 
-**Existing controls:** `Abort()` closes all tracked connections. Scope window backstop timeout. nft destination restrictions.
+**Existing controls:** The job controller schedules abort at the scope-window end, and `Abort()` closes tracked connections. nft destination restrictions.
 
-**Gap:** Within the scope window, bandwidth is effectively unlimited per tunnel.
+**Gap:** Within the scope window, bandwidth is effectively unlimited per tunnel. The tunnel itself has no byte counter or deadline derived from `windowEnd`; it depends on the controller's abort callback to close it.
 
 **Recommendation:** Wrap tunnel `io.Copy` with `io.LimitedReader` (configurable per-tunnel byte cap). Log bytes transferred per tunnel for audit. Add per-tunnel deadline tied to `windowEnd`.
 
@@ -59,9 +59,9 @@ Tools that need end-to-end TLS (e.g., scanning TLS implementations, certificate 
 
 **Threat:** If `Abort()` is not called (e.g., controller crash), tunnels remain open.
 
-**Existing controls:** Abort is called by scope window timer and job controller. Startup reaper catches orphaned resources on next engine start.
+**Existing controls:** The job controller's scope-window timer calls abort (immediately for hard-stop jobs, or after the configured grace period otherwise). `Abort()` closes tracked tunnel connections. If the engine process exits, the operating system closes its sockets; startup reaping handles sandbox resources on a later start.
 
-**Gap:** Between controller crash and next start, tunnels remain active.
+**Gap:** There is no proxy-owned per-tunnel deadline. If the controller's timer/abort path is delayed or fails while the engine process remains alive, the tunnel can stay open past the scope window. Startup reaping does not provide a live deadline for tunnel sockets.
 
 **Recommendation:** Each tunnel should have its own context deadline derived from `windowEnd`, independent of Abort.
 

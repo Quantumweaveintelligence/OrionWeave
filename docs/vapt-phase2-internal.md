@@ -110,6 +110,20 @@ All request headers forwarded, including hop-by-hop (Connection, Proxy-Authoriza
 
 Identical detection loop in both files. The recon_runner copy is dead in production (see B4).
 
+## LOW-finding disposition tracker
+
+Each LOW finding requires a named owner and a disposition before the Phase 2 tag. If accepted as risk, record the rationale, Dr. Sabu's sign-off, and a review-by date. These fields remain pending until the responsible people provide them.
+
+| Finding | Owner | Disposition | Target / review-by | Dr. Sabu sign-off |
+|---------|-------|-------------|--------------------|-------------------|
+| VAPT-CMD-01 | Pending | Pending | Pending | Pending |
+| VAPT-CMD-08 | Pending | Pending | Pending | Pending |
+| PROXY-VAPT-01 | Pending | Pending | Pending | Pending |
+| PROXY-VAPT-02 | Pending | Pending | Pending | Pending |
+| VAPT-PROXY-HBH | Pending | Pending | Pending | Pending |
+| VAPT-B4 | Pending | Pending | Pending | Pending |
+| VAPT-B5 | Pending | Pending | Pending | Pending |
+
 ## Clean areas (no bypass found)
 
 | Area | Evidence |
