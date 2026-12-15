@@ -20,6 +20,19 @@ var ErrEngineRecovering = errors.New("engine recovering: reap in progress")
 // ErrEngineNotStarted is returned by RunJob before Start() succeeds.
 var ErrEngineNotStarted = errors.New("engine not started")
 
+// ErrStdoutTruncated is returned when a tool's captured stdout exceeded the cap.
+var ErrStdoutTruncated = errors.New("tool stdout truncated")
+
+// StdoutTruncationEvent records an audit entry when tool stdout is capped.
+type StdoutTruncationEvent struct {
+	JobID  string
+	Tool   string
+	Reason string
+	Bytes  int
+	Limit  int64
+	At     time.Time
+}
+
 // EngineState tracks whether the engine can accept new jobs.
 type EngineState int
 
@@ -85,6 +98,9 @@ type JobController struct {
 
 	// leakedJobs tracks jobs where VerifyClean failed. Audit record.
 	leakedJobs []VerifyCleanFailure
+
+	// truncatedJobs tracks jobs where tool stdout exceeded the capture cap. Audit record.
+	truncatedJobs []StdoutTruncationEvent
 
 	// wg tracks background recovery goroutines for clean shutdown and testing.
 	wg sync.WaitGroup
@@ -500,13 +516,33 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	}
 
 	const maxStdoutBytes = 50 * 1024 * 1024 // 50 MiB cap
-	stdout, err := c.runner.CaptureStdout(runCtx, containerID, maxStdoutBytes)
+	stdout, truncated, err := c.runner.CaptureStdout(runCtx, containerID, maxStdoutBytes)
 	if err != nil {
 		if rmErr := removeContainer(); rmErr != nil {
 			removeFailed = true
 		}
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("capture stdout: %w", err)
+	}
+	if truncated {
+		c.mu.Lock()
+		c.truncatedJobs = append(c.truncatedJobs, StdoutTruncationEvent{
+			JobID:  job.JobID,
+			Tool:   manifest.Name,
+			Reason: "stdout_truncated",
+			Bytes:  len(stdout),
+			Limit:  maxStdoutBytes,
+			At:     c.nowFn(),
+		})
+		c.mu.Unlock()
+		log.Printf("job %s tool %s: stdout truncated at %d bytes (limit %d)", job.JobID, manifest.Name, len(stdout), maxStdoutBytes)
+		if rmErr := removeContainer(); rmErr != nil {
+			removeFailed = true
+		}
+		c.setState(JobStateFailed)
+		// Return partial stdout alongside ErrStdoutTruncated so callers can inspect if needed.
+		// ReconStepRunner.RunStep discards partial stdout on any non-nil error (fail closed).
+		return stdout, fmt.Errorf("%w: tool %s output capped at %d bytes (limit %d)", ErrStdoutTruncated, manifest.Name, len(stdout), maxStdoutBytes)
 	}
 
 	if rmErr := removeContainer(); rmErr != nil {
@@ -662,6 +698,15 @@ func parseMemLimit(s string) int64 {
 	default:
 		return 512 * 1024 * 1024
 	}
+}
+
+// TruncatedJobs returns a snapshot of jobs that failed due to stdout truncation.
+func (c *JobController) TruncatedJobs() []StdoutTruncationEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]StdoutTruncationEvent, len(c.truncatedJobs))
+	copy(out, c.truncatedJobs)
+	return out
 }
 
 func parseCPULimit(s string) float64 {

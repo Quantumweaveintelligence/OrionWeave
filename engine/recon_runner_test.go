@@ -23,8 +23,8 @@ func (s *spySpecRunner) Start(_ context.Context, _ string) error { return nil }
 func (s *spySpecRunner) Wait(_ context.Context, _ string) (ContainerResult, error) {
 	return ContainerResult{ExitCode: 0}, nil
 }
-func (s *spySpecRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, error) {
-	return s.captureData, nil
+func (s *spySpecRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, bool, error) {
+	return s.captureData, false, nil
 }
 func (s *spySpecRunner) Remove(_ context.Context, _ string) error { return nil }
 

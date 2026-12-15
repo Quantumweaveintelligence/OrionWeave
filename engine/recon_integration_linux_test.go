@@ -528,9 +528,9 @@ func (r *diagnosticContainerRunner) Wait(ctx context.Context, containerID string
 	defer cancel()
 	inspect, inspectErr := exec.CommandContext(diagCtx, "docker", "inspect", "--format",
 		"{{.State.Status}}|{{.State.ExitCode}}|{{.Path}}|{{json .Args}}", containerID).CombinedOutput()
-	logs, logsErr := r.DockerContainerRunner.CaptureStdout(diagCtx, containerID, 64*1024)
-	r.t.Logf("container wait failure diagnostics: inspect=%q inspect_err=%v logs=%q logs_err=%v",
-		strings.TrimSpace(string(inspect)), inspectErr, string(logs), logsErr)
+	logs, logsTrunc, logsErr := r.DockerContainerRunner.CaptureStdout(diagCtx, containerID, 64*1024)
+	r.t.Logf("container wait failure diagnostics: inspect=%q inspect_err=%v logs=%q logs_truncated=%v logs_err=%v",
+		strings.TrimSpace(string(inspect)), inspectErr, string(logs), logsTrunc, logsErr)
 	return result, err
 }
 
@@ -1000,11 +1000,9 @@ func TestLinuxRunnerCleanupOnError(t *testing.T) {
 }
 
 // TestLinuxRunnerStdinAndStdoutCap verifies:
-// (a) stdin delivery through DockerContainerRunner,
-// (b) stdout cap via the stdin path (docker start -a -i + limitedWriter),
-// (c) stdout cap via the docker-logs path (no stdin, docker logs + limitedWriter).
-// Silent truncation is accepted risk (SECURITY-DEBT; downstream JSONL parser
-// must tolerate partial last line; tracked issue to be opened).
+// (a) stdin delivery through DockerContainerRunner (truncated == false),
+// (b) stdout cap via the stdin path (docker start -a -i + limitedWriter, truncated == true),
+// (c) stdout cap via the docker-logs path (no stdin, docker logs + limitedWriter, truncated == true).
 func TestLinuxRunnerStdinAndStdoutCap(t *testing.T) {
 	requireRealSandboxDepsOrFatal(t)
 	pinnedImage := resolveImageDigest(t, "python:3.12-alpine")
@@ -1033,9 +1031,12 @@ func TestLinuxRunnerStdinAndStdoutCap(t *testing.T) {
 		if _, err := runner.Wait(ctx, cid); err != nil {
 			t.Fatalf("Wait: %v", err)
 		}
-		stdout, err := runner.CaptureStdout(ctx, cid, int64(stdoutCap))
+		stdout, truncated, err := runner.CaptureStdout(ctx, cid, int64(stdoutCap))
 		if err != nil {
 			t.Fatalf("CaptureStdout: %v", err)
+		}
+		if truncated {
+			t.Fatalf("stdin-delivery: expected truncated=false, got true")
 		}
 		out := string(stdout)
 		for _, want := range []string{"alpha", "beta", "gamma"} {
@@ -1045,8 +1046,6 @@ func TestLinuxRunnerStdinAndStdoutCap(t *testing.T) {
 		}
 	})
 
-	// TODO(#2): When Truncated flag lands on ContainerResult/CaptureStdout,
-	// update cap-stdin-path and cap-docker-logs-path to assert Truncated==true.
 	t.Run("cap-stdin-path", func(t *testing.T) {
 		runner := NewDockerContainerRunner()
 		ctx := context.Background()
@@ -1071,12 +1070,15 @@ func TestLinuxRunnerStdinAndStdoutCap(t *testing.T) {
 		if _, err := runner.Wait(ctx, cid); err != nil {
 			t.Fatalf("Wait: %v", err)
 		}
-		stdout, err := runner.CaptureStdout(ctx, cid, int64(stdoutCap))
+		stdout, truncated, err := runner.CaptureStdout(ctx, cid, int64(stdoutCap))
 		if err != nil {
 			t.Fatalf("CaptureStdout: %v", err)
 		}
+		if !truncated {
+			t.Fatalf("cap-stdin-path: expected truncated=true, got false (len=%d)", len(stdout))
+		}
 		if int64(len(stdout)) > int64(stdoutCap) {
-			t.Fatalf("expected stdout <= %d bytes (silent truncation), got %d", stdoutCap, len(stdout))
+			t.Fatalf("expected stdout <= %d bytes, got %d", stdoutCap, len(stdout))
 		}
 		if int64(len(stdout)) < int64(stdoutCap)/2 {
 			t.Fatalf("expected substantial output (>= %d bytes), got only %d", stdoutCap/2, len(stdout))
@@ -1106,12 +1108,15 @@ func TestLinuxRunnerStdinAndStdoutCap(t *testing.T) {
 		if _, err := runner.Wait(ctx, cid); err != nil {
 			t.Fatalf("Wait: %v", err)
 		}
-		stdout, err := runner.CaptureStdout(ctx, cid, int64(stdoutCap))
+		stdout, truncated, err := runner.CaptureStdout(ctx, cid, int64(stdoutCap))
 		if err != nil {
 			t.Fatalf("CaptureStdout: %v", err)
 		}
+		if !truncated {
+			t.Fatalf("cap-docker-logs-path: expected truncated=true, got false (len=%d)", len(stdout))
+		}
 		if int64(len(stdout)) > int64(stdoutCap) {
-			t.Fatalf("expected stdout <= %d bytes (silent truncation), got %d", stdoutCap, len(stdout))
+			t.Fatalf("expected stdout <= %d bytes, got %d", stdoutCap, len(stdout))
 		}
 		if int64(len(stdout)) < int64(stdoutCap)/2 {
 			t.Fatalf("expected substantial output (>= %d bytes), got only %d", stdoutCap/2, len(stdout))

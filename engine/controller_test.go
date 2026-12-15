@@ -118,11 +118,12 @@ type mockRunner struct {
 	mu           sync.Mutex
 	createErr    error
 	startErr     error
-	waitResult   ContainerResult
-	waitErr      error
-	waitDelay    time.Duration
-	captureData  []byte
-	captureErr   error
+	waitResult       ContainerResult
+	waitErr          error
+	waitDelay        time.Duration
+	captureData      []byte
+	captureTruncated bool
+	captureErr       error
 	removeErr    error
 	removeCalled atomic.Int32
 	removeCtxErr error
@@ -144,8 +145,8 @@ func (m *mockRunner) Wait(ctx context.Context, _ string) (ContainerResult, error
 	}
 	return m.waitResult, m.waitErr
 }
-func (m *mockRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, error) {
-	return m.captureData, m.captureErr
+func (m *mockRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, bool, error) {
+	return m.captureData, m.captureTruncated, m.captureErr
 }
 func (m *mockRunner) Remove(ctx context.Context, _ string) error {
 	m.removeCalled.Add(1)
@@ -1168,5 +1169,32 @@ func TestUnexpectedStateDuringVerifyCleanExits(t *testing.T) {
 	c.mu.Unlock()
 	if !strings.Contains(reapErrMsg, "recovering") {
 		t.Fatalf("reapErr must name the observed state (recovering), got: %s", reapErrMsg)
+	}
+}
+
+func TestRunJob_StdoutTruncatedFailsAndAudits(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{}
+	rn := &mockRunner{
+		captureData:      []byte(`{"partial":true}`),
+		captureTruncated: true,
+	}
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+	startTestController(t, c)
+
+	out, err := c.RunJob(context.Background(), testJob(), testScope(false))
+	if !errors.Is(err, ErrStdoutTruncated) {
+		t.Fatalf("expected ErrStdoutTruncated, got %v", err)
+	}
+	if string(out) != `{"partial":true}` {
+		t.Fatalf("expected partial stdout returned for inspection, got %q", string(out))
+	}
+	if c.State() != JobStateFailed {
+		t.Fatalf("expected JobStateFailed on truncation, got %v", c.State())
+	}
+	events := c.TruncatedJobs()
+	if len(events) != 1 || events[0].Reason != "stdout_truncated" || events[0].Bytes != len(out) || !events[0].At.Equal(now) {
+		t.Fatalf("unexpected truncation audit events: %+v", events)
 	}
 }
