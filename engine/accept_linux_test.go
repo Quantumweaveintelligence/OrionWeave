@@ -4,11 +4,14 @@ package engine
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -122,16 +125,20 @@ func TestOriginalDstListener_ReleaseFreesSlot(t *testing.T) {
 		gatewayIP: gw,
 		connLimit: 1,
 		semaphore: make(chan struct{}, 1),
-		active:    make(map[net.Conn]struct{}),
+		active:    make(map[net.Conn]*OrigDstConn),
 	}
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
 
+	oc := &OrigDstConn{
+		Conn:      c1,
+		releaseFn: func() { <-odl.semaphore },
+	}
 	odl.semaphore <- struct{}{}
 	odl.mu.Lock()
-	odl.active[c1] = struct{}{}
+	odl.active[c1] = oc
 	odl.mu.Unlock()
 
 	odl.Release(c1)
@@ -142,6 +149,9 @@ func TestOriginalDstListener_ReleaseFreesSlot(t *testing.T) {
 	default:
 		t.Fatal("semaphore should have a free slot after Release")
 	}
+
+	// Second Release must be a no-op (no double-release panic or drain).
+	odl.Release(c1)
 }
 
 func TestOriginalDstListener_CloseClosesActiveConns(t *testing.T) {
@@ -160,7 +170,7 @@ func TestOriginalDstListener_CloseClosesActiveConns(t *testing.T) {
 	defer client.Close()
 
 	odl.mu.Lock()
-	odl.active[server] = struct{}{}
+	odl.active[server] = &OrigDstConn{Conn: server}
 	odl.mu.Unlock()
 
 	_ = odl.Close()
@@ -229,10 +239,9 @@ func TestServeAcceptLoop_ContextCancel(t *testing.T) {
 	}
 }
 
-// TestAcceptLoopExcludedHostsEnforced verifies that the accept loop itself
-// rejects connections whose original destination is the gateway IP, regardless
-// of port. This is the excluded-host enforcement test for WI-1.
-func TestAcceptLoopExcludedHostsEnforced(t *testing.T) {
+// TestValidateDest_GatewayIPAndIPv6Rejected verifies that validateDest rejects
+// gatewayIP on any port and fails closed on IPv6 destinations.
+func TestValidateDest_GatewayIPAndIPv6Rejected(t *testing.T) {
 	gw := netip.MustParseAddr("172.31.0.1")
 	l := &OriginalDstListener{gatewayIP: gw}
 
@@ -263,17 +272,365 @@ func TestAcceptLoopExcludedHostsEnforced(t *testing.T) {
 	}
 }
 
-// TestAcceptLoopDirectToProxyRejected verifies that a direct connection to the
-// proxy listener (not DNAT'd) fails because SO_ORIGINAL_DST returns the proxy's
-// own address (GatewayIP:proxyPort), which is rejected.
-func TestAcceptLoopDirectToProxyRejected(t *testing.T) {
-	gw := netip.MustParseAddr("172.31.0.1")
-	l := &OriginalDstListener{gatewayIP: gw}
+// TestParseOriginalDst_ShortOversizedAndNonIPv4 verifies that parseOriginalDst
+// fails closed on truncated (< 8), oversized (> len(addr)), and non-AF_INET sockaddrs.
+func TestParseOriginalDst_ShortOversizedAndNonIPv4(t *testing.T) {
+	var valid [16]byte
+	binary.LittleEndian.PutUint16(valid[0:2], syscall.AF_INET)
+	binary.BigEndian.PutUint16(valid[2:4], 8443)
+	valid[4], valid[5], valid[6], valid[7] = 10, 20, 30, 40
 
-	err := l.validateDest(gw, 18080)
-	if err != ErrGatewayIPDest {
-		t.Fatalf("direct-to-proxy should be rejected, got %v", err)
+	for _, badLen := range []uint32{0, 4, 7, 17, 100} {
+		if _, _, err := parseOriginalDst(valid, badLen); err == nil {
+			t.Errorf("addrLen=%d: expected error, got nil", badLen)
+		}
 	}
+
+	var ipv6 [16]byte
+	binary.LittleEndian.PutUint16(ipv6[0:2], syscall.AF_INET6)
+	if _, _, err := parseOriginalDst(ipv6, uint32(len(ipv6))); err != ErrIPv6Dest {
+		t.Errorf("AF_INET6: expected ErrIPv6Dest, got %v", err)
+	}
+
+	ip, port, err := parseOriginalDst(valid, uint32(len(valid)))
+	if err != nil {
+		t.Fatalf("valid sockaddr_in: unexpected error: %v", err)
+	}
+	if ip != netip.MustParseAddr("10.20.30.40") || port != 8443 {
+		t.Fatalf("valid sockaddr_in: got %s:%d, want 10.20.30.40:8443", ip, port)
+	}
+}
+
+// waitSemaphoreEmpty polls until odl.semaphore has 0 items or times out.
+func waitSemaphoreEmpty(t *testing.T, odl *OriginalDstListener) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(odl.semaphore) == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("semaphore not drained: len=%d", len(odl.semaphore))
+}
+
+// TestAcceptLoopDirectToProxyRejected drives a real TCP connection through
+// ServeAcceptLoop whose recovered original destination is GatewayIP:18080 and
+// asserts the connection is closed, never forwarded to handler, and releases its slot.
+func TestAcceptLoopDirectToProxyRejected(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gw := netip.MustParseAddr("172.31.0.1")
+	odl, err := WrapListener(ln, gw, AcceptLoopConfig{ConnLimit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	odl.origDstFn = func(net.Conn) (netip.Addr, int, error) {
+		return gw, 18080, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var handlerCalled atomic.Bool
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
+			handlerCalled.Store(true)
+			_ = conn.Close()
+		})
+	}()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, readErr := c.Read(make([]byte, 1)); readErr == nil {
+		t.Fatal("expected rejected direct-to-proxy connection to be closed")
+	}
+
+	waitSemaphoreEmpty(t, odl)
+	if handlerCalled.Load() {
+		t.Fatal("handler must not be called for GatewayIP original destination")
+	}
+
+	cancel()
+	<-loopDone
+}
+
+// TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards verifies that
+// getsockopt errors, IPv6 results, and truncated sockaddrs close the accepted
+// connection, never invoke handler, and free the semaphore slot.
+func TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards(t *testing.T) {
+	cases := []struct {
+		name string
+		fn   func(net.Conn) (netip.Addr, int, error)
+	}{
+		{
+			name: "getsockopt_error",
+			fn: func(net.Conn) (netip.Addr, int, error) {
+				return netip.Addr{}, 0, errors.New("simulated getsockopt EOPNOTSUPP")
+			},
+		},
+		{
+			name: "ipv6_dest",
+			fn: func(net.Conn) (netip.Addr, int, error) {
+				return netip.Addr{}, 0, ErrIPv6Dest
+			},
+		},
+		{
+			name: "truncated_sockaddr",
+			fn: func(net.Conn) (netip.Addr, int, error) {
+				var short [16]byte
+				binary.LittleEndian.PutUint16(short[0:2], syscall.AF_INET)
+				return parseOriginalDst(short, 4)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := netip.MustParseAddr("172.31.0.1")
+			odl, err := WrapListener(ln, gw, AcceptLoopConfig{ConnLimit: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			odl.origDstFn = tc.fn
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var handlerCalled atomic.Bool
+			loopDone := make(chan struct{})
+			go func() {
+				defer close(loopDone)
+				odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
+					handlerCalled.Store(true)
+					_ = conn.Close()
+				})
+			}()
+
+			port := ln.Addr().(*net.TCPAddr).Port
+			c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer c.Close()
+
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, readErr := c.Read(make([]byte, 1)); readErr == nil {
+				t.Fatalf("%s: expected connection to be closed on origDst failure", tc.name)
+			}
+
+			waitSemaphoreEmpty(t, odl)
+			if handlerCalled.Load() {
+				t.Fatalf("%s: handler must not be called on origDst failure", tc.name)
+			}
+
+			cancel()
+			<-loopDone
+		})
+	}
+}
+
+// TestServeAcceptLoop_ReleasesSemaphoreSlot drives real connections through
+// ServeAcceptLoop and asserts semaphore slots are released on handler return,
+// recovered handler panic, early client close, and context cancel (only after
+// the in-flight handler returns).
+func TestServeAcceptLoop_ReleasesSemaphoreSlot(t *testing.T) {
+	newLoop := func(t *testing.T) (*OriginalDstListener, int) {
+		t.Helper()
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := netip.MustParseAddr("172.31.0.1")
+		odl, err := WrapListener(ln, gw, AcceptLoopConfig{ConnLimit: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		odl.origDstFn = func(net.Conn) (netip.Addr, int, error) {
+			return netip.MustParseAddr("10.0.0.1"), 80, nil
+		}
+		return odl, ln.Addr().(*net.TCPAddr).Port
+	}
+
+	t.Run("handler_error_return", func(t *testing.T) {
+		odl, port := newLoop(t)
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+
+		doneCh := make(chan struct{}, 2)
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
+				_ = conn.Close()
+				doneCh <- struct{}{}
+			})
+		}()
+
+		for i := 0; i < 2; i++ {
+			c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial %d: %v", i, err)
+			}
+			_ = c.Close()
+			select {
+			case <-doneCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for handler %d", i)
+			}
+			waitSemaphoreEmpty(t, odl)
+		}
+		stop()
+		<-loopDone
+	})
+
+	t.Run("handler_panic_recovered", func(t *testing.T) {
+		odl, port := newLoop(t)
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+
+		var callNum atomic.Int32
+		secondDone := make(chan struct{}, 1)
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
+				if callNum.Add(1) == 1 {
+					panic("simulated handler panic")
+				}
+				_ = conn.Close()
+				secondDone <- struct{}{}
+			})
+		}()
+
+		c1, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial 1: %v", err)
+		}
+		defer c1.Close()
+		_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, readErr := c1.Read(make([]byte, 1)); readErr == nil {
+			t.Fatal("expected panicked connection to be closed")
+		}
+		waitSemaphoreEmpty(t, odl)
+
+		c2, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial 2 after panic: %v", err)
+		}
+		_ = c2.Close()
+		select {
+		case <-secondDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("accept loop did not serve second connection after handler panic")
+		}
+		waitSemaphoreEmpty(t, odl)
+
+		stop()
+		<-loopDone
+	})
+
+	t.Run("client_early_close", func(t *testing.T) {
+		odl, port := newLoop(t)
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+
+		doneCh := make(chan struct{}, 1)
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
+				_, _ = conn.Read(make([]byte, 1))
+				_ = conn.Close()
+				doneCh <- struct{}{}
+			})
+		}()
+
+		c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		_ = c.Close()
+
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for handler after early close")
+		}
+		waitSemaphoreEmpty(t, odl)
+
+		stop()
+		<-loopDone
+	})
+
+	t.Run("context_cancel_waits_for_handler", func(t *testing.T) {
+		odl, port := newLoop(t)
+		ctx, stop := context.WithCancel(context.Background())
+
+		enteredCh := make(chan struct{})
+		unblockCh := make(chan struct{})
+		exitedCh := make(chan struct{})
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
+				close(enteredCh)
+				<-unblockCh
+				_ = conn.Close()
+				close(exitedCh)
+			})
+		}()
+
+		c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.Close()
+
+		select {
+		case <-enteredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for handler entry")
+		}
+
+		stop()
+		deadline := time.Now().Add(2 * time.Second)
+		for !odl.closed.Load() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !odl.closed.Load() {
+			t.Fatal("listener should be closed after context cancel")
+		}
+
+		// Slot MUST remain held while handler has not returned.
+		if got := len(odl.semaphore); got != 1 {
+			t.Fatalf("expected semaphore len=1 while handler still running after Close, got %d", got)
+		}
+
+		close(unblockCh)
+		select {
+		case <-exitedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for handler exit")
+		}
+		waitSemaphoreEmpty(t, odl)
+		<-loopDone
+	})
 }
 
 // TestAcceptLoopConcurrentConnLimit tests that the connection semaphore enforces
@@ -285,7 +642,7 @@ func TestAcceptLoopConcurrentConnLimit(t *testing.T) {
 		gatewayIP: gw,
 		connLimit: limit,
 		semaphore: make(chan struct{}, limit),
-		active:    make(map[net.Conn]struct{}),
+		active:    make(map[net.Conn]*OrigDstConn),
 	}
 
 	// Fill semaphore

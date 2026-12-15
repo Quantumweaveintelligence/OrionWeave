@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"sync"
@@ -26,8 +27,11 @@ var ErrIPv6Dest = errors.New("reject: IPv6 original destination (fail closed)")
 var ErrConnLimitReached = errors.New("reject: connection limit reached")
 
 const (
-	soOriginalDst     = 80 // Linux SO_ORIGINAL_DST for IPv4
-	defaultConnLimit  = 256
+	soOriginalDst = 80 // Linux SO_ORIGINAL_DST for IPv4
+	defaultConnLimit = 256
+	// Fixed total connection lifetime (not a rolling idle timeout): bounds hung
+	// and slow-loris connections. Long-lived flows will be cut after 60s; revisit
+	// in a follow-up issue if streaming/long-lived proxy flows require it.
 	connReadDeadline  = 60 * time.Second
 	connWriteDeadline = 60 * time.Second
 )
@@ -46,9 +50,10 @@ type OriginalDstListener struct {
 	connLimit int
 	semaphore chan struct{}
 	closed    atomic.Bool
+	origDstFn func(net.Conn) (netip.Addr, int, error)
 
-	mu      sync.Mutex
-	active  map[net.Conn]struct{}
+	mu     sync.Mutex
+	active map[net.Conn]*OrigDstConn
 }
 
 // NewOriginalDstListener creates a production accept loop bound to gatewayIP.
@@ -72,7 +77,8 @@ func NewOriginalDstListener(gatewayIP netip.Addr, port int, cfg AcceptLoopConfig
 		gatewayIP: gatewayIP,
 		connLimit: cfg.ConnLimit,
 		semaphore: make(chan struct{}, cfg.ConnLimit),
-		active:    make(map[net.Conn]struct{}),
+		origDstFn: extractOriginalDst,
+		active:    make(map[net.Conn]*OrigDstConn),
 	}, nil
 }
 
@@ -90,15 +96,26 @@ func WrapListener(ln net.Listener, gatewayIP netip.Addr, cfg AcceptLoopConfig) (
 		gatewayIP: gatewayIP,
 		connLimit: cfg.ConnLimit,
 		semaphore: make(chan struct{}, cfg.ConnLimit),
-		active:    make(map[net.Conn]struct{}),
+		origDstFn: extractOriginalDst,
+		active:    make(map[net.Conn]*OrigDstConn),
 	}, nil
 }
 
 // OrigDstConn wraps a net.Conn with the extracted original destination.
 type OrigDstConn struct {
 	net.Conn
-	OrigIP   netip.Addr
-	OrigPort int
+	OrigIP      netip.Addr
+	OrigPort    int
+	releaseOnce sync.Once
+	releaseFn   func()
+}
+
+func (oc *OrigDstConn) release() {
+	oc.releaseOnce.Do(func() {
+		if oc.releaseFn != nil {
+			oc.releaseFn()
+		}
+	})
 }
 
 // Accept accepts a connection, extracts SO_ORIGINAL_DST, validates the destination,
@@ -129,61 +146,77 @@ func (l *OriginalDstListener) processConn(conn net.Conn) (*OrigDstConn, error) {
 		return nil, ErrConnLimitReached
 	}
 
-	origIP, origPort, err := extractOriginalDst(conn)
+	oc := &OrigDstConn{
+		Conn:      conn,
+		releaseFn: func() { <-l.semaphore },
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			oc.release()
+		}
+	}()
+
+	fn := l.origDstFn
+	if fn == nil {
+		fn = extractOriginalDst
+	}
+	origIP, origPort, err := fn(conn)
 	if err != nil {
-		<-l.semaphore
 		return nil, fmt.Errorf("SO_ORIGINAL_DST: %w", err)
 	}
 
 	if err := l.validateDest(origIP, origPort); err != nil {
-		<-l.semaphore
 		return nil, err
 	}
 
 	if err := conn.SetReadDeadline(time.Now().Add(connReadDeadline)); err != nil {
-		<-l.semaphore
 		return nil, fmt.Errorf("set read deadline: %w", err)
 	}
 	if err := conn.SetWriteDeadline(time.Now().Add(connWriteDeadline)); err != nil {
-		<-l.semaphore
 		return nil, fmt.Errorf("set write deadline: %w", err)
 	}
 
-	oc := &OrigDstConn{
-		Conn:     conn,
-		OrigIP:   origIP,
-		OrigPort: origPort,
-	}
+	oc.OrigIP = origIP
+	oc.OrigPort = origPort
 
 	l.mu.Lock()
-	l.active[conn] = struct{}{}
+	l.active[conn] = oc
 	l.mu.Unlock()
+	transferred = true
 
 	return oc, nil
 }
 
-// Release must be called when the connection is done to free the semaphore slot.
+// Release frees the connection's semaphore slot (at most once) and removes it
+// from the active tracking map. Slot release is independent of map membership.
 func (l *OriginalDstListener) Release(conn net.Conn) {
 	l.mu.Lock()
-	if _, ok := l.active[conn]; ok {
+	oc, ok := l.active[conn]
+	if ok {
 		delete(l.active, conn)
-		l.mu.Unlock()
-		<-l.semaphore
-	} else {
-		l.mu.Unlock()
+	}
+	l.mu.Unlock()
+	if ok && oc != nil {
+		oc.release()
 	}
 }
 
-// Close closes the listener and all tracked connections.
+// Close closes the listener and all tracked connections without clearing
+// semaphore accounting. In-flight handlers still release their own slot once.
 func (l *OriginalDstListener) Close() error {
 	l.closed.Store(true)
 	err := l.inner.Close()
 	l.mu.Lock()
+	conns := make([]net.Conn, 0, len(l.active))
 	for c := range l.active {
+		conns = append(conns, c)
+	}
+	l.active = make(map[net.Conn]*OrigDstConn)
+	l.mu.Unlock()
+	for _, c := range conns {
 		_ = c.Close()
 	}
-	l.active = make(map[net.Conn]struct{})
-	l.mu.Unlock()
 	return err
 }
 
@@ -231,9 +264,10 @@ func extractOriginalDst(conn net.Conn) (netip.Addr, int, error) {
 	}
 
 	var addr [16]byte
+	var addrLen uint32
 	var sockErr error
 	err = raw.Control(func(fd uintptr) {
-		addrLen := uint32(16)
+		addrLen = uint32(len(addr))
 		_, _, errno := syscall.Syscall6(
 			syscall.SYS_GETSOCKOPT,
 			fd,
@@ -252,6 +286,16 @@ func extractOriginalDst(conn net.Conn) (netip.Addr, int, error) {
 	}
 	if sockErr != nil {
 		return netip.Addr{}, 0, sockErr
+	}
+
+	return parseOriginalDst(addr, addrLen)
+}
+
+// parseOriginalDst parses a sockaddr_in returned by SO_ORIGINAL_DST.
+// Fails closed if addrLen is truncated (< 8), exceeds buffer size, or is not AF_INET.
+func parseOriginalDst(addr [16]byte, addrLen uint32) (netip.Addr, int, error) {
+	if addrLen < 8 || int(addrLen) > len(addr) {
+		return netip.Addr{}, 0, fmt.Errorf("invalid sockaddr length %d", addrLen)
 	}
 
 	// sockaddr_in layout: family (2 bytes), port (2 bytes big-endian), ip (4 bytes)
@@ -284,7 +328,16 @@ func (l *OriginalDstListener) ServeAcceptLoop(ctx context.Context, handler func(
 			continue
 		}
 		go func() {
-			defer l.Release(oc.Conn)
+			defer func() {
+				if r := recover(); r != nil {
+					_ = oc.Conn.Close()
+					log.Printf("accept loop: handler panicked (connection closed)")
+				}
+				l.mu.Lock()
+				delete(l.active, oc.Conn)
+				l.mu.Unlock()
+				oc.release()
+			}()
 			handler(oc)
 		}()
 	}
