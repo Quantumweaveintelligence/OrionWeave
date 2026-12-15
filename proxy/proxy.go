@@ -22,29 +22,33 @@ import (
 
 // AuditEvent records an allowed or blocked proxy decision with redacted headers/URL.
 type AuditEvent struct {
-	Timestamp time.Time   `json:"timestamp"`
-	JobID     string      `json:"job_id"`
-	Allowed   bool        `json:"allowed"`
-	Reason    string      `json:"reason"`
-	Method    string      `json:"method"`
-	Host      string      `json:"host"`
-	IP        string      `json:"ip"`
-	Port      int         `json:"port"`
-	URL       string      `json:"url"`
-	Headers   http.Header `json:"headers,omitempty"`
+	Timestamp       time.Time   `json:"timestamp"`
+	JobID           string      `json:"job_id"`
+	Allowed         bool        `json:"allowed"`
+	Reason          string      `json:"reason"`
+	Method          string      `json:"method"`
+	Host            string      `json:"host"`
+	IP              string      `json:"ip"`
+	Port            int         `json:"port"`
+	URL             string      `json:"url"`
+	BytesFromClient int64       `json:"bytes_from_client,omitempty"`
+	BytesToClient   int64       `json:"bytes_to_client,omitempty"`
+	Headers         http.Header `json:"headers,omitempty"`
 }
 
 // Config configures a per-job TransparentProxy instance.
 type Config struct {
-	JobID       string
-	Tier        contracts.Tier
-	Scope       contracts.ScopeRecord
-	PinnedDNS   map[string][]string
-	RegoSource  string
-	NowFn       func() time.Time
-	AuditSink   func(AuditEvent)
-	Passthrough bool
-	DialFn      func(ctx context.Context, network, addr string) (net.Conn, error)
+	JobID                 string
+	Tier                  contracts.Tier
+	Scope                 contracts.ScopeRecord
+	PinnedDNS             map[string][]string
+	RegoSource            string
+	NowFn                 func() time.Time
+	AuditSink             func(AuditEvent)
+	Passthrough           bool
+	DialFn                func(ctx context.Context, network, addr string) (net.Conn, error)
+	PassthroughMaxBytes   int64
+	PassthroughMaxTunnels int
 }
 
 // TransparentProxy enforces OrionWeave's Layer 2 HTTP(S) and SNI controls.
@@ -55,17 +59,29 @@ type TransparentProxy struct {
 	opa        *OPAEvaluator
 	limiter    *DelayRateLimiter
 	pinnedDNS  map[string][]netip.Addr
-	httpClient  *http.Client
-	windowEnd   time.Time
+	httpClient *http.Client
+	windowEnd  time.Time
 
-	mu        sync.Mutex
-	active    map[net.Conn]struct{}
-	listeners []net.Listener
-	aborted   atomic.Bool
+	mu          sync.Mutex
+	active      map[net.Conn]struct{}
+	listeners   []net.Listener
+	tunnelSlots chan struct{}
+	aborted     atomic.Bool
 }
+
+const (
+	defaultPassthroughMaxBytes   int64 = 64 << 20
+	defaultPassthroughMaxTunnels       = 64
+)
 
 // NewTransparentProxy initializes CA, SSRF guard, embedded OPA, and bounded rate limiter.
 func NewTransparentProxy(ctx context.Context, cfg Config) (*TransparentProxy, error) {
+	if cfg.PassthroughMaxBytes < 2 {
+		cfg.PassthroughMaxBytes = defaultPassthroughMaxBytes
+	}
+	if cfg.PassthroughMaxTunnels <= 0 {
+		cfg.PassthroughMaxTunnels = defaultPassthroughMaxTunnels
+	}
 	if cfg.NowFn == nil {
 		cfg.NowFn = func() time.Time { return time.Now().UTC() }
 	}
@@ -103,14 +119,15 @@ func NewTransparentProxy(ctx context.Context, cfg Config) (*TransparentProxy, er
 	}
 
 	p := &TransparentProxy{
-		cfg:       cfg,
-		ca:        ca,
-		ssrf:      ssrf,
-		opa:       opaEval,
-		limiter:   limiter,
-		pinnedDNS: pinned,
-		windowEnd: windowEnd,
-		active:    make(map[net.Conn]struct{}),
+		cfg:         cfg,
+		ca:          ca,
+		ssrf:        ssrf,
+		opa:         opaEval,
+		limiter:     limiter,
+		pinnedDNS:   pinned,
+		windowEnd:   windowEnd,
+		active:      make(map[net.Conn]struct{}),
+		tunnelSlots: make(chan struct{}, cfg.PassthroughMaxTunnels),
 	}
 
 	dialFn := cfg.DialFn
@@ -367,7 +384,9 @@ func (p *TransparentProxy) HandleHTTP(w http.ResponseWriter, r *http.Request, ta
 		return
 	}
 	upReq.Host = r.Host
-	for k, vals := range r.Header {
+	requestHeaders := r.Header.Clone()
+	stripHopByHopHeaders(requestHeaders)
+	for k, vals := range requestHeaders {
 		for _, v := range vals {
 			upReq.Header.Add(k, v)
 		}
@@ -382,13 +401,29 @@ func (p *TransparentProxy) HandleHTTP(w http.ResponseWriter, r *http.Request, ta
 	}
 	defer resp.Body.Close()
 
-	for k, vals := range resp.Header {
+	responseHeaders := resp.Header.Clone()
+	stripHopByHopHeaders(responseHeaders)
+	for k, vals := range responseHeaders {
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+func stripHopByHopHeaders(headers http.Header) {
+	for _, name := range strings.Split(headers.Get("Connection"), ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			headers.Del(name)
+		}
+	}
+	for _, name := range []string{
+		"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+		"Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade",
+	} {
+		headers.Del(name)
+	}
 }
 
 // ServeTransparentTLS handles a raw redirected TLS connection, checks SNI against origIP,
@@ -415,6 +450,23 @@ func (p *TransparentProxy) ServeTransparentTLS(conn net.Conn, origIPStr string, 
 	}
 
 	if p.cfg.Passthrough {
+		select {
+		case p.tunnelSlots <- struct{}{}:
+			defer func() { <-p.tunnelSlots }()
+		default:
+			p.audit(false, "passthrough concurrent tunnel limit reached", "", verifiedHost, origIP.String(), origPort, "", nil)
+			return
+		}
+		tunnelCtx, cancel := context.WithDeadline(context.Background(), p.windowEnd)
+		defer cancel()
+		if err := tunnelCtx.Err(); err != nil {
+			p.audit(false, "passthrough scope window ended", "", verifiedHost, origIP.String(), origPort, "", nil)
+			return
+		}
+		if err := p.limiter.Wait(tunnelCtx); err != nil {
+			p.audit(false, fmt.Sprintf("passthrough rate limit: %v", err), "", verifiedHost, origIP.String(), origPort, "", nil)
+			return
+		}
 		in := PolicyInput{
 			Host:          verifiedHost,
 			IP:            origIP.String(),
@@ -423,7 +475,7 @@ func (p *TransparentProxy) ServeTransparentTLS(conn net.Conn, origIPStr string, 
 			Time:          p.cfg.NowFn().Format(time.RFC3339),
 			IsPassthrough: true,
 		}
-		allowed, err := p.opa.Allowed(context.Background(), in)
+		allowed, err := p.opa.Allowed(tunnelCtx, in)
 		if err != nil || !allowed {
 			p.audit(false, "passthrough blocked by OPA", "", verifiedHost, origIP.String(), origPort, "", nil)
 			return
@@ -432,8 +484,16 @@ func (p *TransparentProxy) ServeTransparentTLS(conn net.Conn, origIPStr string, 
 			p.audit(false, err.Error(), "", verifiedHost, origIP.String(), origPort, "", nil)
 			return
 		}
-		up, err := net.DialTimeout("tcp", net.JoinHostPort(origIP.String(), strconv.Itoa(origPort)), 10*time.Second)
+		address := net.JoinHostPort(origIP.String(), strconv.Itoa(origPort))
+		var up net.Conn
+		if p.cfg.DialFn != nil {
+			up, err = p.cfg.DialFn(tunnelCtx, "tcp", address)
+		} else {
+			dialer := net.Dialer{Timeout: 10 * time.Second}
+			up, err = dialer.DialContext(tunnelCtx, "tcp", address)
+		}
 		if err != nil {
+			p.audit(false, fmt.Sprintf("passthrough dial failed: %v", err), "", verifiedHost, origIP.String(), origPort, "", nil)
 			return
 		}
 		p.trackConn(up)
@@ -441,9 +501,16 @@ func (p *TransparentProxy) ServeTransparentTLS(conn net.Conn, origIPStr string, 
 			p.untrackConn(up)
 			_ = up.Close()
 		}()
-		p.audit(true, "passthrough allowed", "", verifiedHost, origIP.String(), origPort, "", nil)
-		go func() { _, _ = io.Copy(up, replayConn) }()
-		_, _ = io.Copy(replayConn, up)
+		if err := conn.SetDeadline(p.windowEnd); err != nil {
+			p.audit(false, fmt.Sprintf("set passthrough client deadline: %v", err), "", verifiedHost, origIP.String(), origPort, "", nil)
+			return
+		}
+		if err := up.SetDeadline(p.windowEnd); err != nil {
+			p.audit(false, fmt.Sprintf("set passthrough upstream deadline: %v", err), "", verifiedHost, origIP.String(), origPort, "", nil)
+			return
+		}
+		fromClient, toClient, reason := relayPassthrough(up, replayConn, p.cfg.PassthroughMaxBytes)
+		p.auditPassthrough(verifiedHost, origIP.String(), origPort, fromClient, toClient, reason)
 		return
 	}
 
@@ -472,6 +539,131 @@ func (p *TransparentProxy) ServeTransparentTLS(conn net.Conn, origIPStr string, 
 		if req.Close || strings.EqualFold(rw.Header().Get("Connection"), "close") {
 			return
 		}
+	}
+}
+
+type tunnelCopyResult struct {
+	fromClient bool
+	bytes      int64
+	err        error
+	limitHit   bool
+	dst        net.Conn
+}
+
+type tunnelByteBudget struct {
+	remaining atomic.Int64
+}
+
+func newTunnelByteBudget(limit int64) *tunnelByteBudget {
+	b := &tunnelByteBudget{}
+	b.remaining.Store(limit)
+	return b
+}
+
+func (b *tunnelByteBudget) consume(want int64) int64 {
+	for {
+		remaining := b.remaining.Load()
+		if remaining <= 0 {
+			return 0
+		}
+		consumed := want
+		if consumed > remaining {
+			consumed = remaining
+		}
+		if b.remaining.CompareAndSwap(remaining, remaining-consumed) {
+			return consumed
+		}
+	}
+}
+
+type budgetReader struct {
+	reader   io.Reader
+	budget   *tunnelByteBudget
+	limitHit atomic.Bool
+}
+
+func (r *budgetReader) Read(p []byte) (int, error) {
+	remaining := r.budget.remaining.Load()
+	if remaining <= 0 {
+		r.limitHit.Store(true)
+		return 0, io.EOF
+	}
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
+	}
+	n, err := r.reader.Read(p)
+	allowed := r.budget.consume(int64(n))
+	if allowed < int64(n) {
+		r.limitHit.Store(true)
+		return int(allowed), nil
+	}
+	return n, err
+}
+
+func relayPassthrough(upstream, client net.Conn, maxBytes int64) (fromClient, toClient int64, reason string) {
+	budget := newTunnelByteBudget(maxBytes)
+	results := make(chan tunnelCopyResult, 2)
+	copyDirection := func(dst, src net.Conn, fromClient bool) {
+		reader := &budgetReader{reader: src, budget: budget}
+		n, err := io.Copy(dst, reader)
+		results <- tunnelCopyResult{
+			fromClient: fromClient,
+			bytes:      n,
+			err:        err,
+			limitHit:   reader.limitHit.Load(),
+			dst:        dst,
+		}
+	}
+	go copyDirection(upstream, client, true)
+	go copyDirection(client, upstream, false)
+
+	first := <-results
+	if first.fromClient {
+		fromClient += first.bytes
+	} else {
+		toClient += first.bytes
+	}
+	reason = "passthrough complete"
+	if first.limitHit {
+		reason = "passthrough byte cap reached"
+		_ = client.Close()
+		_ = upstream.Close()
+	} else if first.err != nil {
+		reason = fmt.Sprintf("passthrough I/O ended: %v", first.err)
+		_ = client.Close()
+		_ = upstream.Close()
+	} else if err := closeWrite(first.dst); err != nil {
+		reason = fmt.Sprintf("passthrough half-close failed: %v", err)
+		_ = client.Close()
+		_ = upstream.Close()
+	}
+
+	second := <-results
+	if second.fromClient {
+		fromClient += second.bytes
+	} else {
+		toClient += second.bytes
+	}
+	if second.limitHit {
+		reason = "passthrough byte cap reached"
+	} else if second.err != nil && reason == "passthrough complete" {
+		reason = fmt.Sprintf("passthrough I/O ended: %v", second.err)
+	}
+	_ = client.Close()
+	_ = upstream.Close()
+	return fromClient, toClient, reason
+}
+
+func closeWrite(conn net.Conn) error {
+	for {
+		if wrapped, ok := conn.(*prefixConn); ok {
+			conn = wrapped.Conn
+			continue
+		}
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			return cw.CloseWrite()
+		}
+		return nil
 	}
 }
 
@@ -506,6 +698,23 @@ func (p *TransparentProxy) audit(allowed bool, reason, method, host, ip string, 
 		Port:      port,
 		URL:       rURL,
 		Headers:   rHdr,
+	})
+}
+
+func (p *TransparentProxy) auditPassthrough(host, ip string, port int, fromClient, toClient int64, reason string) {
+	if p.cfg.AuditSink == nil {
+		return
+	}
+	p.cfg.AuditSink(AuditEvent{
+		Timestamp:       p.cfg.NowFn(),
+		JobID:           p.cfg.JobID,
+		Allowed:         true,
+		Reason:          reason,
+		Host:            host,
+		IP:              ip,
+		Port:            port,
+		BytesFromClient: fromClient,
+		BytesToClient:   toClient,
 	})
 }
 

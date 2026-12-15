@@ -14,6 +14,7 @@ import (
 func naabuManifest() contracts.ToolManifest {
 	return contracts.ToolManifest{
 		Name:            "naabu",
+		AllowedFlags:    []string{"-scan-type", "-Pn", "-silent", "-json", "-rate", "-p"},
 		CommandTemplate: []string{"naabu", "-scan-type", "connect", "-Pn", "-silent", "-json", "-rate", "{{rate}}", "-p", "{{ports}}", "{{targets}}"},
 	}
 }
@@ -63,16 +64,46 @@ func TestHostileTargetRejected(t *testing.T) {
 	}
 }
 
-func TestForbiddenFlagsRejected(t *testing.T) {
+func TestFlagsMissingFromManifestAllowlistRejected(t *testing.T) {
 	cases := []string{"-o", "--output", "-list", "-config", "-proxy", "-http-proxy", "-resume"}
 	for _, flag := range cases {
 		m := contracts.ToolManifest{
+			AllowedFlags:    []string{"-safe"},
 			CommandTemplate: []string{"tool", flag, "/tmp/out"},
 		}
 		_, err := BuildArgv(m, nil, nil, 10)
 		if err == nil {
 			t.Errorf("expected error for forbidden flag %q", flag)
 		}
+	}
+}
+
+func TestManifestAllowedFlagsAreExplicit(t *testing.T) {
+	m := contracts.ToolManifest{
+		AllowedFlags:    []string{"-silent"},
+		CommandTemplate: []string{"tool", "-silent", "{{targets}}"},
+	}
+	if _, err := BuildArgv(m, nil, nil, 10); err != nil {
+		t.Fatalf("allowlisted flag rejected: %v", err)
+	}
+	m.CommandTemplate = []string{"tool", "-redirect-output", "{{targets}}"}
+	if _, err := BuildArgv(m, nil, nil, 10); err == nil {
+		t.Fatal("expected command flag absent from manifest allowlist to be rejected")
+	}
+	m.AllowedFlags = []string{"-silent", "-silent"}
+	if _, err := BuildArgv(m, nil, nil, 10); err == nil {
+		t.Fatal("expected duplicate allowed flags to be rejected")
+	}
+}
+
+func TestNormalizeInputTargetsUsesCanonicalValues(t *testing.T) {
+	domains, err := NormalizeInputTargets("domains", []string{"API.Example.COM."})
+	if err != nil || strings.Join(domains, ",") != "api.example.com" {
+		t.Fatalf("normalized domains = %v, err=%v", domains, err)
+	}
+	urls, err := NormalizeInputTargets("urls", []string{"HTTPS://Example.COM"})
+	if err != nil || strings.Join(urls, ",") != "https://Example.COM" {
+		t.Fatalf("normalized urls = %v, err=%v", urls, err)
 	}
 }
 
@@ -136,7 +167,8 @@ func TestParseTargetsEmptySkipped(t *testing.T) {
 
 func TestUnknownSlotRejected(t *testing.T) {
 	m := contracts.ToolManifest{
-		CommandTemplate: []string{"tool", "{{unknown}}"},
+		AllowedFlags:    []string{"-safe"},
+		CommandTemplate: []string{"tool", "-safe", "{{unknown}}"},
 	}
 	_, err := BuildArgv(m, nil, nil, 10)
 	if err == nil {
@@ -274,6 +306,7 @@ func TestValidateURLSecurity(t *testing.T) {
 func TestBuildDomainAndURLArgv(t *testing.T) {
 	dm := contracts.ToolManifest{
 		Name:            "subfinder",
+		AllowedFlags:    []string{"-silent", "-json", "-rate-limit"},
 		CommandTemplate: []string{"-silent", "-json", "-rate-limit", "{{rate}}", "{{targets}}"},
 	}
 	argv, err := BuildDomainArgv(dm, []string{"example.com"}, nil, 5)
@@ -286,6 +319,7 @@ func TestBuildDomainAndURLArgv(t *testing.T) {
 
 	um := contracts.ToolManifest{
 		Name:            "katana",
+		AllowedFlags:    []string{"-silent", "-jsonl", "-rl", "-u"},
 		CommandTemplate: []string{"-silent", "-jsonl", "-rl", "{{rate}}", "-u", "{{targets}}"},
 	}
 	uargv, err := BuildURLArgv(um, []string{"https://example.com/", "https://api.example.com/"}, nil, 10)
@@ -299,6 +333,7 @@ func TestBuildDomainAndURLArgv(t *testing.T) {
 
 	subm := contracts.ToolManifest{
 		Name:            "subfinder",
+		AllowedFlags:    []string{"-silent", "-json", "-d"},
 		CommandTemplate: []string{"-silent", "-json", "-d", "{{targets}}"},
 	}
 	sargv, err := BuildDomainArgv(subm, []string{"a.example.com", "b.example.com"}, nil, 5)
@@ -317,7 +352,7 @@ func TestBuildDomainAndURLArgv(t *testing.T) {
 		t.Fatal("expected scheme rejection in BuildURLArgv")
 	}
 	for _, flag := range []string{"-output", "--list", "-l", "-pc", "-oJ", "-hp", "-up", "-proxy=http://evil"} {
-		bad := contracts.ToolManifest{Name: "x", CommandTemplate: []string{flag}}
+		bad := contracts.ToolManifest{Name: "x", AllowedFlags: []string{"-safe"}, CommandTemplate: []string{flag}}
 		if _, err := BuildDomainArgv(bad, []string{"example.com"}, nil, 5); err == nil {
 			t.Errorf("expected forbidden flag %q to be rejected", flag)
 		}

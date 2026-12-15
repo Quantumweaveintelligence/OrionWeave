@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/netip"
 	"strconv"
-	"strings"
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
@@ -37,55 +36,6 @@ func NewControllerReconStepRunner(controller *JobController, loader *ManifestLoa
 		jobPrefix:  jobPrefix,
 		pinnedDNS:  pinnedDNS,
 	}
-}
-
-func buildStepCommand(m contracts.ToolManifest, targets []ScopedAsset, ports []int, rate int) ([]string, string, error) {
-	u16Ports := make([]uint16, 0, len(ports))
-	for _, p := range ports {
-		if p >= 1 && p <= 65535 {
-			u16Ports = append(u16Ports, uint16(p))
-		}
-	}
-
-	rawTargets := make([]string, len(targets))
-	for i, a := range targets {
-		rawTargets[i] = a.Value
-	}
-
-	var (
-		argv []string
-		err  error
-	)
-	switch m.InputType {
-	case "domains":
-		argv, err = BuildDomainArgv(m, rawTargets, u16Ports, rate)
-	case "urls":
-		argv, err = BuildURLArgv(m, rawTargets, u16Ports, rate)
-	case "hosts":
-		addrs, perr := ParseTargets(rawTargets)
-		if perr != nil {
-			return nil, "", perr
-		}
-		argv, err = BuildArgv(m, addrs, u16Ports, rate)
-	default:
-		return nil, "", fmt.Errorf("unsupported input_type %q for tool %s", m.InputType, m.Name)
-	}
-	if err != nil {
-		return nil, "", err
-	}
-
-	hasTargetSlot := false
-	for _, tok := range m.CommandTemplate {
-		if tok == "{{targets}}" {
-			hasTargetSlot = true
-			break
-		}
-	}
-	stdin := ""
-	if !hasTargetSlot && len(rawTargets) > 0 {
-		stdin = strings.Join(rawTargets, "\n") + "\n"
-	}
-	return argv, stdin, nil
 }
 
 func (r *ControllerReconStepRunner) RunStep(ctx context.Context, tool string, targets []ScopedAsset, _ []int, scope contracts.ScopeRecord) (ReconStepOutput, error) {

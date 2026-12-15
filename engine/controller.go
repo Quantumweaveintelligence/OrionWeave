@@ -271,6 +271,11 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	var (
 		argv []string
 	)
+	normalizedTargets, err := NormalizeInputTargets(manifest.InputType, job.Targets)
+	if err != nil {
+		c.setState(JobStateFailed)
+		return nil, fmt.Errorf("normalize targets: %w", err)
+	}
 	switch manifest.InputType {
 	case "domains":
 		argv, err = BuildDomainArgv(manifest, job.Targets, ports, rate)
@@ -289,16 +294,9 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		return nil, fmt.Errorf("build argv: %w", err)
 	}
 
-	hasTargetSlot := false
-	for _, tok := range manifest.CommandTemplate {
-		if tok == "{{targets}}" {
-			hasTargetSlot = true
-			break
-		}
-	}
 	stdinPayload := ""
-	if !hasTargetSlot && len(job.Targets) > 0 {
-		stdinPayload = strings.Join(job.Targets, "\n") + "\n"
+	if !hasTemplateTargetSlot(manifest.CommandTemplate) && len(normalizedTargets) > 0 {
+		stdinPayload = strings.Join(normalizedTargets, "\n") + "\n"
 		const maxStdinBytes = 10 << 20
 		if len(stdinPayload) > maxStdinBytes {
 			c.setState(JobStateFailed)

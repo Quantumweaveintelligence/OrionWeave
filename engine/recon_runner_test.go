@@ -68,7 +68,7 @@ func TestControllerReconStepRunnerUsesSandboxAndStdin(t *testing.T) {
 	}
 
 	out, err := stepRunner.RunStep(context.Background(), "dnsx", []ScopedAsset{
-		{Value: "lab.example.com", Kind: AssetDomain, Decision: DecisionAllowed},
+		{Value: "Lab.Example.com.", Kind: AssetDomain, Decision: DecisionAllowed},
 	}, []int{80, 443}, scope)
 	if err != nil {
 		t.Fatalf("RunStep(dnsx): %v", err)
@@ -77,7 +77,7 @@ func TestControllerReconStepRunnerUsesSandboxAndStdin(t *testing.T) {
 		t.Fatalf("unexpected resolved IPs: %+v", out.ResolvedIPs)
 	}
 	if runner.lastSpec.Stdin != "lab.example.com\n" {
-		t.Fatalf("expected ContainerSpec.Stdin = %q, got %q", "lab.example.com\n", runner.lastSpec.Stdin)
+		t.Fatalf("expected normalized ContainerSpec.Stdin = %q, got %q", "lab.example.com\n", runner.lastSpec.Stdin)
 	}
 	if !strings.HasPrefix(runner.lastSpec.NetworkMode, "container:") {
 		t.Fatalf("expected sandboxed NetworkMode container:<pauseID>, got %q", runner.lastSpec.NetworkMode)
@@ -88,53 +88,6 @@ func TestControllerReconStepRunnerUsesSandboxAndStdin(t *testing.T) {
 	if !sb.createCalled || sb.teardownCalled.Load() == 0 || sb.verifyCalled.Load() == 0 {
 		t.Fatalf("expected CreateNetns, Teardown, VerifyClean called: create=%v teardown=%d verify=%d",
 			sb.createCalled, sb.teardownCalled.Load(), sb.verifyCalled.Load())
-	}
-}
-
-func TestBuildStepCommandDNSxUsesStdin(t *testing.T) {
-	loader := NewManifestLoader(filepath.Join("..", "tools"))
-	m, err := loader.Load("dnsx")
-	if err != nil {
-		t.Fatalf("load dnsx manifest: %v", err)
-	}
-	targets := []ScopedAsset{
-		{Value: "www.example.com", Kind: AssetDomain, Decision: DecisionAllowed},
-		{Value: "api.example.com", Kind: AssetDomain, Decision: DecisionAllowed},
-	}
-	argv, stdin, err := buildStepCommand(m, targets, nil, 5)
-	if err != nil {
-		t.Fatalf("buildStepCommand(dnsx): %v", err)
-	}
-	if strings.Contains(strings.Join(argv, " "), "-d") {
-		t.Fatalf("dnsx argv must not contain -d (brute-force flag): %v", argv)
-	}
-	if strings.Contains(strings.Join(argv, " "), "www.example.com") {
-		t.Fatalf("dnsx targets must go on stdin, not argv: %v", argv)
-	}
-	wantStdin := "www.example.com\napi.example.com\n"
-	if stdin != wantStdin {
-		t.Fatalf("dnsx stdin = %q, want %q", stdin, wantStdin)
-	}
-}
-
-func TestBuildStepCommandHTTPxUsesFlagAndNoStdin(t *testing.T) {
-	loader := NewManifestLoader(filepath.Join("..", "tools"))
-	m, err := loader.Load("httpx")
-	if err != nil {
-		t.Fatalf("load httpx manifest: %v", err)
-	}
-	targets := []ScopedAsset{
-		{Value: "https://www.example.com/", Kind: AssetURL, Decision: DecisionAllowed},
-	}
-	argv, stdin, err := buildStepCommand(m, targets, []int{443}, 5)
-	if err != nil {
-		t.Fatalf("buildStepCommand(httpx): %v", err)
-	}
-	if stdin != "" {
-		t.Fatalf("httpx should not use stdin, got %q", stdin)
-	}
-	if !strings.Contains(strings.Join(argv, " "), "-u https://www.example.com/") {
-		t.Fatalf("httpx argv missing -u target: %v", argv)
 	}
 }
 

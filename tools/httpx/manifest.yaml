@@ -15,6 +15,7 @@ command_template:
   - "{{rate}}"
   - "-u"
   - "{{targets}}"
+allowed_flags: ["-json", "-silent", "-no-color", "-duc", "-title", "-status-code", "-tech-detect", "-rate-limit", "-u"]
 input_type: urls
 timeout_sec: 300
 cpu_limit: "1.0"

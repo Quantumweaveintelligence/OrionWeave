@@ -16,6 +16,7 @@ image_digest: "sha256:2d5b7a7d8bb4e590da4ad1a1674f9b95db5ab6f69b605d123df7e210ea
 command_template:
   - "-json"
   - "{{targets}}"
+allowed_flags: ["-json"]
 input_type: urls
 timeout_sec: 300
 cpu_limit: "1.0"
@@ -194,7 +195,7 @@ func TestLoadMalformedDigestRejected(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			yaml := "name: bad\nversion: \"1.0\"\nimage: \"example/bad\"\nimage_digest: \"" + tc.digest + "\"\ncommand_template: [\"run\"]\ninput_type: domains\ntimeout_sec: 60\ncpu_limit: \"1.0\"\nmem_limit: \"256m\"\noutput_format: jsonl\ntier: passive\nengine_family: test\nspeaks_http: false\nneeds_tls_passthrough: false\n"
+			yaml := "name: bad\nversion: \"1.0\"\nimage: \"example/bad\"\nimage_digest: \"" + tc.digest + "\"\ncommand_template: [\"run\"]\nallowed_flags: [\"-safe\"]\ninput_type: domains\ntimeout_sec: 60\ncpu_limit: \"1.0\"\nmem_limit: \"256m\"\noutput_format: jsonl\ntier: passive\nengine_family: test\nspeaks_http: false\nneeds_tls_passthrough: false\n"
 			dir := t.TempDir()
 			writeManifest(t, dir, "bad", yaml)
 			loader := NewManifestLoader(dir)
@@ -218,7 +219,7 @@ func TestLoadImagePathChecksApplyToRepository(t *testing.T) {
 
 func TestLoadImageFieldValidation(t *testing.T) {
 	base := func(image string) string {
-		return "name: bad\nversion: \"1.0\"\nimage: \"" + image + "\"\nimage_digest: \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\ncommand_template: [\"run\"]\ninput_type: domains\ntimeout_sec: 60\ncpu_limit: \"1.0\"\nmem_limit: \"256m\"\noutput_format: jsonl\ntier: passive\nengine_family: test\nspeaks_http: false\nneeds_tls_passthrough: false\n"
+		return "name: bad\nversion: \"1.0\"\nimage: \"" + image + "\"\nimage_digest: \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\ncommand_template: [\"run\"]\nallowed_flags: [\"-safe\"]\ninput_type: domains\ntimeout_sec: 60\ncpu_limit: \"1.0\"\nmem_limit: \"256m\"\noutput_format: jsonl\ntier: passive\nengine_family: test\nspeaks_http: false\nneeds_tls_passthrough: false\n"
 	}
 	cases := []struct {
 		name  string
@@ -257,6 +258,7 @@ version: "2.6.8"
 image: "projectdiscovery/subfinder"
 image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 command_template: ["-silent", "-json"]
+allowed_flags: ["-silent", "-json"]
 input_type: domains
 timeout_sec: 120
 cpu_limit: "0.5"
@@ -286,6 +288,7 @@ version: "2.6.8"
 image: "projectdiscovery/subfinder"
 image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 command_template: ["-silent", "-json"]
+allowed_flags: ["-silent", "-json"]
 input_type: domains
 timeout_sec: 120
 cpu_limit: "0.5"

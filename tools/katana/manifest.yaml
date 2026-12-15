@@ -16,6 +16,7 @@ command_template:
   - "-jc"
   - "-u"
   - "{{targets}}"
+allowed_flags: ["-silent", "-jsonl", "-no-color", "-depth", "-fs", "-rl", "-jc", "-u"]
 input_type: urls
 timeout_sec: 300
 cpu_limit: "1.0"

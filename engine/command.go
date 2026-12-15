@@ -11,16 +11,6 @@ import (
 	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
 
-// forbiddenFlags are canonical flag names (leading dashes stripped) that could redirect output,
-// read config, load target lists, or reroute traffic.
-var forbiddenFlags = map[string]struct{}{
-	"o": {}, "output": {}, "oj": {}, "oa": {}, "om": {},
-	"l": {}, "list": {},
-	"config": {}, "pc": {}, "provider-config": {},
-	"proxy": {}, "http-proxy": {}, "hp": {},
-	"resume": {}, "r": {}, "rl-file": {}, "resolvers": {}, "up": {}, "update": {},
-}
-
 var shellMetachars = regexp.MustCompile("[;|&$`(){}\\[\\]<>!#~*?]")
 var domainLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 var numericLabelRe = regexp.MustCompile(`^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$`)
@@ -29,9 +19,9 @@ var numericLabelRe = regexp.MustCompile(`^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$`)
 // Targets must be valid netip.Addr values (no hostnames).
 // Ports must be valid uint16 values.
 // Returns an error if any target is a hostname, contains shell metacharacters,
-// or if the template contains forbidden flags.
+// or if the template contains flags absent from the manifest's explicit allowlist.
 func BuildArgv(m contracts.ToolManifest, targets []netip.Addr, ports []uint16, rate int) ([]string, error) {
-	if err := checkForbiddenFlags(m.CommandTemplate); err != nil {
+	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags); err != nil {
 		return nil, err
 	}
 
@@ -86,20 +76,85 @@ func expandSlot(slot string, targets, ports []string, rate int) ([]string, error
 	}
 }
 
-func checkForbiddenFlags(template []string) error {
+func checkAllowedFlags(template, allowedFlags []string) error {
+	if len(allowedFlags) == 0 {
+		return fmt.Errorf("manifest allowed_flags must not be empty")
+	}
+	allowed := make(map[string]struct{}, len(allowedFlags))
+	for _, flag := range allowedFlags {
+		if !validManifestFlag(flag) {
+			return fmt.Errorf("invalid allowed flag %q", flag)
+		}
+		if _, exists := allowed[flag]; exists {
+			return fmt.Errorf("duplicate allowed flag %q", flag)
+		}
+		allowed[flag] = struct{}{}
+	}
 	for _, part := range template {
 		if !strings.HasPrefix(part, "-") || part == "-" || part == "--" {
 			continue
 		}
-		name := strings.TrimLeft(part, "-")
-		if idx := strings.IndexByte(name, '='); idx >= 0 {
-			name = name[:idx]
+		name := part
+		if idx := strings.IndexByte(part, '='); idx >= 0 {
+			name = part[:idx]
 		}
-		if _, bad := forbiddenFlags[strings.ToLower(name)]; bad {
-			return fmt.Errorf("forbidden flag %q in command template", part)
+		if _, ok := allowed[name]; !ok {
+			return fmt.Errorf("flag %q is not in manifest allowed_flags", name)
 		}
 	}
 	return nil
+}
+
+var manifestFlagRe = regexp.MustCompile(`^--?[A-Za-z][A-Za-z0-9-]*$`)
+
+func validManifestFlag(flag string) bool {
+	return manifestFlagRe.MatchString(flag)
+}
+
+func hasTemplateTargetSlot(template []string) bool {
+	for _, token := range template {
+		if token == "{{targets}}" {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeInputTargets validates inputs and returns the canonical strings used by
+// command argv and stdin, so tools cannot receive different targets through each path.
+func NormalizeInputTargets(inputType string, raw []string) ([]string, error) {
+	switch inputType {
+	case "domains":
+		out := make([]string, 0, len(raw))
+		for _, target := range raw {
+			domain, err := ValidateDomain(target)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, domain)
+		}
+		return out, nil
+	case "urls":
+		out := make([]string, 0, len(raw))
+		for _, target := range raw {
+			url, err := ValidateURL(target)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, url)
+		}
+		return out, nil
+	default:
+		addrs, err := ParseTargets(raw)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, len(addrs))
+		for i, addr := range addrs {
+			out[i] = addr.String()
+		}
+		return out, nil
+	}
 }
 
 // ValidateDomain checks that raw is a clean ASCII RFC 1123 hostname (no wildcards,
@@ -192,7 +247,7 @@ func ValidateURL(raw string) (string, error) {
 
 // BuildDomainArgv constructs argv for domain-input tools (subfinder, dnsx, tlsx, cdncheck).
 func BuildDomainArgv(m contracts.ToolManifest, domains []string, ports []uint16, rate int) ([]string, error) {
-	if err := checkForbiddenFlags(m.CommandTemplate); err != nil {
+	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags); err != nil {
 		return nil, err
 	}
 	validated := make([]string, 0, len(domains))
@@ -208,7 +263,7 @@ func BuildDomainArgv(m contracts.ToolManifest, domains []string, ports []uint16,
 
 // BuildURLArgv constructs argv for URL-input tools (httpx, katana).
 func BuildURLArgv(m contracts.ToolManifest, urls []string, ports []uint16, rate int) ([]string, error) {
-	if err := checkForbiddenFlags(m.CommandTemplate); err != nil {
+	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags); err != nil {
 		return nil, err
 	}
 	validated := make([]string, 0, len(urls))

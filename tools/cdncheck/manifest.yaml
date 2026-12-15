@@ -9,6 +9,7 @@ command_template:
   - "-no-color"
   - "-i"
   - "{{targets}}"
+allowed_flags: ["-silent", "-jsonl", "-no-color", "-i"]
 input_type: hosts
 timeout_sec: 120
 cpu_limit: "0.5"

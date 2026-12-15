@@ -54,7 +54,9 @@ Returns `len(p), nil` when capacity exceeded. Callers cannot detect truncation. 
 
 `checkForbiddenFlags` uses a denylist. A new manifest with an undiscovered redirect flag bypasses it.
 
-**Mitigation:** Manifests are committed to repo and reviewed via PR. Consider allowlist per tool in future phases.
+**Fix:** Added a required per-tool `allowed_flags` manifest field and validate every template flag against it. Go contracts, Python contracts, JSON Schema, and all production manifests carry the allowlist; duplicate or malformed entries are rejected.
+
+**Verification:** `TestManifestAllowedFlagsAreExplicit` and command-builder tests cover accepted flags, unexpected flags, malformed entries, and duplicates.
 
 ### VAPT-CMD-08 (LOW)
 
@@ -62,7 +64,11 @@ Returns `len(p), nil` when capacity exceeded. Callers cannot detect truncation. 
 **CWE:** CWE-74 (Injection)  
 **Location:** `engine/controller.go:300-301` vs `engine/controller.go:278`
 
-Stdin uses `job.Targets` (original values). `BuildDomainArgv` validates and lowercases at line 278. Stdin targets may differ from argv targets in case. No injection — validation must pass before stdin is built.
+Stdin previously used `job.Targets` (original values), while argv used normalized values.
+
+**Fix:** Added `NormalizeInputTargets`; the controller now builds stdin from the same canonical target values used by command construction.
+
+**Verification:** Controller and normalization tests cover domain case/trailing-dot normalization and URL handling through the production path.
 
 ### PROXY-VAPT-01 (LOW)
 
@@ -71,9 +77,11 @@ Stdin uses `job.Targets` (original values). `BuildDomainArgv` validates and lowe
 **OWASP:** API4:2023 Unrestricted Resource Consumption  
 **Location:** `proxy/proxy.go:417-447`
 
-`ServeTransparentTLS` passthrough path skips `p.limiter.Wait()`. HTTP path at line 333 always calls it.
+`ServeTransparentTLS` passthrough path previously skipped `p.limiter.Wait()`.
 
-**Mitigation:** Passthrough requires explicit `cfg.Passthrough = true`. OPA + SSRF + nft rules still enforced. See `docs/threat-model-passthrough-tunnel.md`.
+**Fix:** Passthrough now waits on the shared per-job limiter before OPA evaluation and upstream dialing. OPA, SSRF, and nft rules remain enforced.
+
+**Verification:** `TestPassthroughRateAndConcurrentLimitsAreEnforced` verifies that rate limiting delays dialing and that the concurrent limit rejects excess tunnels. See `docs/threat-model-passthrough-tunnel.md`.
 
 ### PROXY-VAPT-02 (LOW)
 
@@ -81,18 +89,22 @@ Stdin uses `job.Targets` (original values). `BuildDomainArgv` validates and lowe
 **CWE:** CWE-770  
 **Location:** `proxy/proxy.go:445-446`
 
-`io.Copy` in both directions runs until connection close. No `io.LimitedReader`, no tunnel-specific timeout.
+`io.Copy` in both directions previously ran until connection close without a byte cap or socket deadline.
 
-**Mitigation:** `Abort()` closes all tracked connections. Scope window backstop. See `docs/threat-model-passthrough-tunnel.md`.
+**Fix:** Each tunnel has a shared total transfer cap, defaulting to 64 MiB, and client/upstream socket deadlines at the scope-window end. The audit event records per-direction byte totals and the completion or cap reason. The proxy also limits concurrent tunnels to 64 by default.
+
+**Verification:** `TestRelayPassthroughCapsBytesAndReportsDirections` checks the shared cap and audit totals; `TestPassthroughRateAndConcurrentLimitsAreEnforced` covers concurrency and scope-window shutdown. See `docs/threat-model-passthrough-tunnel.md`.
 
 ### VAPT-PROXY-HBH (LOW)
 
 **Hop-by-hop headers forwarded to upstream**  
 **Location:** `proxy/proxy.go:370-373`
 
-All request headers forwarded, including hop-by-hop (Connection, Proxy-Authorization, etc.). RFC 7230 section 6.1 violation.
+Request and response forwarding previously passed hop-by-hop headers through, including names nominated by `Connection`.
 
-**Mitigation:** Proxy connects directly to pinned IP. No intermediary connection pooling. No direct exploit path.
+**Fix:** Request and response forwarding now strips the standard hop-by-hop headers and any additional headers named by `Connection`.
+
+**Verification:** `TestProxyStripsHopByHopHeaders` covers standard and connection-nominated headers in both directions.
 
 ### VAPT-B4 (LOW)
 
@@ -110,19 +122,19 @@ All request headers forwarded, including hop-by-hop (Connection, Proxy-Authoriza
 
 Identical detection loop in both files. The recon_runner copy is dead in production (see B4).
 
-## LOW-finding disposition tracker
+## LOW-finding remediation tracker
 
-Each LOW finding requires a named owner and a disposition before the Phase 2 tag. If accepted as risk, record the rationale, Dr. Sabu's sign-off, and a review-by date. These fields remain pending until the responsible people provide them.
+The seven LOW findings below are being fixed in code. No individual owners or accepted-risk decisions are assigned.
 
-| Finding | Owner | Disposition | Target / review-by | Dr. Sabu sign-off |
-|---------|-------|-------------|--------------------|-------------------|
-| VAPT-CMD-01 | Pending | Pending | Pending | Pending |
-| VAPT-CMD-08 | Pending | Pending | Pending | Pending |
-| PROXY-VAPT-01 | Pending | Pending | Pending | Pending |
-| PROXY-VAPT-02 | Pending | Pending | Pending | Pending |
-| VAPT-PROXY-HBH | Pending | Pending | Pending | Pending |
-| VAPT-B4 | Pending | Pending | Pending | Pending |
-| VAPT-B5 | Pending | Pending | Pending | Pending |
+| Finding | Remediation | Status |
+|---------|-------------|--------|
+| VAPT-CMD-01 | Required per-tool allowlist in contract, schema, and manifests; command-template validation. | Fixed; engine tests pass |
+| VAPT-CMD-08 | Build stdin from canonical normalized targets shared with argv. | Fixed; engine tests pass |
+| PROXY-VAPT-01 | Apply the per-job limiter before passthrough policy evaluation and dial. | Fixed; proxy integration test passes |
+| PROXY-VAPT-02 | Shared byte budget, scope-window socket deadlines, concurrency cap, and transfer audit totals. | Fixed; proxy tests pass |
+| VAPT-PROXY-HBH | Strip standard and `Connection`-nominated hop-by-hop headers in requests and responses. | Fixed; proxy test passes |
+| VAPT-B4 | Remove the unused alternate command-builder path and its tests. | Fixed; engine tests pass |
+| VAPT-B5 | Remove duplicate target-slot detection logic. | Fixed; engine tests pass |
 
 ## Clean areas (no bypass found)
 

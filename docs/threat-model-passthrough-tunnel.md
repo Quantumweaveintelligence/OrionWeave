@@ -1,11 +1,11 @@
 # Threat Model: Passthrough TLS Tunnel
 
-**Component:** `proxy/proxy.go:417-447` (`ServeTransparentTLS` passthrough path)  
+**Component:** `proxy/proxy.go` (`ServeTransparentTLS` passthrough path)
 **Status:** Internal review. Independent human review pending.
 
 ## What it does
 
-When `cfg.Passthrough = true`, the proxy peeks at the TLS ClientHello for SNI, verifies SNI against pinned DNS and the original destination IP, checks OPA policy and SSRF guard, then dials the upstream at the pinned IP:port and copies bytes bidirectionally until one side closes. No TLS termination; no HTTP inspection.
+When `cfg.Passthrough = true`, the proxy peeks at the TLS ClientHello for SNI, verifies SNI against pinned DNS and the original destination IP, applies the per-job rate limiter and concurrency limit, checks OPA policy and SSRF guard, then dials the upstream at the pinned IP:port. It relays up to the configured total byte budget for that tunnel, applies deadlines at the scope-window end, and audits byte totals and the tunnel result. No TLS termination; no HTTP inspection.
 
 ## When it is used
 
@@ -27,43 +27,43 @@ Tools that need end-to-end TLS (e.g., scanning TLS implementations, certificate 
 
 ### 1. Unrestricted connection rate
 
-**Threat:** Tool opens burst TLS connections to in-scope targets. No `limiter.Wait()` in passthrough path (compare HTTP path at line 333).
+**Threat:** Tool opens burst TLS connections to in-scope targets.
 
-**Existing controls:** OPA scope policy, SSRF guard, nft destination restrictions, explicit `Passthrough = true` flag in manifest.
+**Existing controls:** Per-job `limiter.Wait()` before OPA evaluation and dialing, OPA scope policy, SSRF guard, nft destination restrictions, explicit `Passthrough = true` flag in manifest.
 
-**Gap:** Per-job RPS not enforced on passthrough connections.
+**Gap:** The limiter controls tunnel establishment rate, not the byte rate within an established tunnel.
 
-**Recommendation:** Call `limiter.Wait()` per new passthrough connection before establishing the tunnel.
+**Recommendation:** Keep the limiter before OPA and dial, and monitor establishment-rate rejections. Use the byte budget below to bound transfer volume.
 
 ### 2. Unlimited data transfer per tunnel
 
-**Threat:** `io.Copy` in both directions has no byte cap. A long-lived tunnel within the scope window can transfer unlimited data.
+**Threat:** A long-lived tunnel can consume bandwidth and carry opaque data until its configured limits stop it.
 
-**Existing controls:** The job controller schedules abort at the scope-window end, and `Abort()` closes tracked connections. nft destination restrictions.
+**Existing controls:** Each tunnel shares a configured 64 MiB default byte budget across both directions, has client and upstream deadlines at `windowEnd`, and records per-direction byte totals in the audit event. The job controller also schedules abort at the scope-window end, and `Abort()` closes tracked connections. nft destination restrictions.
 
-**Gap:** Within the scope window, bandwidth is effectively unlimited per tunnel. The tunnel itself has no byte counter or deadline derived from `windowEnd`; it depends on the controller's abort callback to close it.
+**Gap:** The cap limits total bytes, not instantaneous bandwidth. Configuration can raise the limit, so deployments must keep it within an approved resource budget.
 
-**Recommendation:** Wrap tunnel `io.Copy` with `io.LimitedReader` (configurable per-tunnel byte cap). Log bytes transferred per tunnel for audit. Add per-tunnel deadline tied to `windowEnd`.
+**Recommendation:** Keep the configured cap bounded and review byte totals and cap-reached audit events.
 
 ### 3. File descriptor exhaustion on engine host
 
 **Threat:** Many concurrent tunnels consume file descriptors. Each tunnel holds 2 connections (client + upstream).
 
-**Existing controls:** Container PidsLimit, nft rules restrict destinations, single-job flock.
+**Existing controls:** A per-proxy semaphore limits passthrough tunnels to 64 by default. Container PidsLimit, nft rules restrict destinations, and single-job flock also apply.
 
-**Gap:** No explicit concurrent tunnel count cap within a single job.
+**Gap:** The default is configurable; an operator who raises it also raises file-descriptor and memory exposure.
 
-**Recommendation:** Add a semaphore or counter limiting concurrent passthrough tunnels (e.g., 64).
+**Recommendation:** Keep the concurrency limit bounded and monitor limit-rejection audit events.
 
 ### 4. Tunnel outlives scope window
 
 **Threat:** If `Abort()` is not called (e.g., controller crash), tunnels remain open.
 
-**Existing controls:** The job controller's scope-window timer calls abort (immediately for hard-stop jobs, or after the configured grace period otherwise). `Abort()` closes tracked tunnel connections. If the engine process exits, the operating system closes its sockets; startup reaping handles sandbox resources on a later start.
+**Existing controls:** Each tunnel gets a context deadline and both sockets get deadlines at `windowEnd`. The job controller's scope-window timer also calls abort (immediately for hard-stop jobs, or after the configured grace period otherwise). `Abort()` closes tracked tunnel connections. If the engine process exits, the operating system closes its sockets; startup reaping handles sandbox resources on a later start.
 
-**Gap:** There is no proxy-owned per-tunnel deadline. If the controller's timer/abort path is delayed or fails while the engine process remains alive, the tunnel can stay open past the scope window. Startup reaping does not provide a live deadline for tunnel sockets.
+**Gap:** A delayed scheduler can still leave a tunnel alive until its socket deadline fires. Startup reaping does not provide a live deadline for tunnel sockets.
 
-**Recommendation:** Each tunnel should have its own context deadline derived from `windowEnd`, independent of Abort.
+**Recommendation:** Keep and test the socket deadlines as an independent backstop to controller abort.
 
 ### 5. Data exfiltration within scope
 
@@ -71,30 +71,30 @@ Tools that need end-to-end TLS (e.g., scanning TLS implementations, certificate 
 
 **Existing controls:** OPA policy, scope restrictions, nft rules.
 
-**Gap:** By design, passthrough cannot inspect content. All traffic to scope targets is allowed. This is an inherent tradeoff of passthrough mode.
+**Gap:** By design, passthrough cannot inspect content. OPA and scope checks authorize the destination, while arbitrary protocol data can still be sent to that in-scope destination within the tunnel limits.
 
-**Recommendation:** Document as accepted risk. Per-tunnel byte caps and audit logging provide after-the-fact visibility. Alert on anomalous byte volumes.
+**Recommendation:** Treat content opacity as a residual design risk. Use byte caps and audit totals for after-the-fact visibility, and alert on anomalous byte volumes.
 
 ### 6. SNI mismatch / protocol confusion
 
 **Threat:** Tool sends a ClientHello with a valid in-scope SNI but tunnels a non-TLS protocol (or TLS to a different host via ALPN tricks).
 
-**Existing controls:** SNI is verified against pinned DNS and original destination IP.
+**Existing controls:** SNI is verified against pinned DNS and original destination IP before dialing; the tunnel audit event records the verified host and destination.
 
 **Gap:** Passthrough is opaque by design. After SNI extraction, content is unverified.
 
-**Recommendation:** Accepted risk. If content inspection is needed, disable passthrough (use TLS-terminating mode). Log SNI per tunnel for forensic correlation.
+**Recommendation:** Treat post-ClientHello opacity as a residual design risk. If content inspection is needed, disable passthrough (use TLS-terminating mode). Preserve SNI and destination audit records for forensic correlation.
 
 ## Summary of recommendations
 
 | # | Control | Priority | Effort |
 |---|---------|----------|--------|
-| 1 | Rate limit passthrough connections | Medium | Low |
-| 2 | Per-tunnel byte cap + audit logging | Medium | Medium |
-| 3 | Concurrent tunnel cap (semaphore) | Medium | Low |
-| 4 | Per-tunnel deadline from windowEnd | Medium | Low |
-| 5 | Document data-in-scope as accepted | Low | Low |
-| 6 | Log SNI per tunnel | Low | Low |
+| 1 | Per-job tunnel establishment rate limit | Implemented | Verified in proxy tests |
+| 2 | Shared tunnel byte cap and audit totals | Implemented | Verified in proxy tests |
+| 3 | Concurrent tunnel cap | Implemented | Verified in proxy tests |
+| 4 | Per-tunnel deadline from windowEnd | Implemented | Verified in proxy tests |
+| 5 | Record content opacity as residual risk | Documented | Review pending |
+| 6 | Record verified SNI and destination in audit event | Implemented | Code reviewed |
 
 ## Limitation
 

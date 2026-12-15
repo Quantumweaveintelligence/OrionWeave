@@ -53,13 +53,13 @@ type OutOfScope struct {
 }
 
 type ScopeRecord struct {
-	Version       string      `json:"version"`
-	EngagementID  string      `json:"engagement_id"`
-	ConsentSHA256 string      `json:"consent_sha256,omitempty"`
-	InScope       InScope     `json:"in_scope"`
-	OutOfScope    OutOfScope  `json:"out_of_scope"`
-	TiersAllowed  []Tier      `json:"tiers_allowed"`
-	Limits        ScopeLimits `json:"limits"`
+	Version          string      `json:"version"`
+	EngagementID     string      `json:"engagement_id"`
+	ConsentSHA256    string      `json:"consent_sha256,omitempty"`
+	InScope          InScope     `json:"in_scope"`
+	OutOfScope       OutOfScope  `json:"out_of_scope"`
+	TiersAllowed     []Tier      `json:"tiers_allowed"`
+	Limits           ScopeLimits `json:"limits"`
 	WAF              string      `json:"waf,omitempty"`
 	AllowIntelEgress bool        `json:"allow_intel_egress,omitempty"`
 }
@@ -80,6 +80,7 @@ type ToolManifest struct {
 	Image               string   `json:"image" yaml:"image"`
 	ImageDigest         string   `json:"image_digest" yaml:"image_digest"`
 	CommandTemplate     []string `json:"command_template" yaml:"command_template"`
+	AllowedFlags        []string `json:"allowed_flags" yaml:"allowed_flags"`
 	InputType           string   `json:"input_type" yaml:"input_type"`
 	TimeoutSec          int      `json:"timeout_sec" yaml:"timeout_sec"`
 	CPULimit            string   `json:"cpu_limit" yaml:"cpu_limit"`

@@ -5,6 +5,7 @@ image_digest: "sha256:2d5b7a7d8bb4e590da4ad1a1674f9b95db5ab6f69b605d123df7e210ea
 command_template:
   - "-json"
   - "{{targets}}"
+allowed_flags: ["-json"]
 input_type: urls
 timeout_sec: 300
 cpu_limit: "1.0"

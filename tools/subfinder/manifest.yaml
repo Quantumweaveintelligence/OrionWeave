@@ -11,6 +11,7 @@ command_template:
   - "{{rate}}"
   - "-d"
   - "{{targets}}"
+allowed_flags: ["-silent", "-json", "-no-color", "-rate-limit", "-d"]
 input_type: domains
 timeout_sec: 300
 cpu_limit: "0.5"

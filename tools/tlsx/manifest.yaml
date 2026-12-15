@@ -13,6 +13,7 @@ command_template:
   - "{{ports}}"
   - "-u"
   - "{{targets}}"
+allowed_flags: ["-silent", "-json", "-no-color", "-san", "-cn", "-p", "-u"]
 input_type: hosts
 timeout_sec: 300
 cpu_limit: "0.5"
