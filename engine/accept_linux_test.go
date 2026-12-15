@@ -315,11 +315,13 @@ func TestAcceptLoopConcurrentConnLimit(t *testing.T) {
 	}
 }
 
-// TestServeAcceptLoop_RejectsNonDNATConnections verifies the accept loop
-// silently rejects connections where SO_ORIGINAL_DST extraction fails
-// (non-DNAT'd), without crashing or accepting invalid destinations.
-// Requires Linux (getsockopt SO_ORIGINAL_DST).
-func TestServeAcceptLoop_RejectsNonDNATConnections(t *testing.T) {
+// TestServeAcceptLoop_NonDNATPassesThrough verifies that on real Linux,
+// a non-DNAT'd connection to the listener succeeds — SO_ORIGINAL_DST returns
+// the actual destination (127.0.0.1:port), which is valid IPv4 and not
+// GatewayIP, so the connection is accepted. The handler receives the real
+// destination as OrigIP. This is correct: the GatewayIP check is the
+// security gate, not the presence of a DNAT rule.
+func TestServeAcceptLoop_NonDNATPassesThrough(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -333,9 +335,11 @@ func TestServeAcceptLoop_RejectsNonDNATConnections(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var accepted atomic.Int32
+	var gotIP netip.Addr
 
 	go odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
 		accepted.Add(1)
+		gotIP = conn.OrigIP
 		_ = conn.Close()
 	})
 
@@ -348,8 +352,12 @@ func TestServeAcceptLoop_RejectsNonDNATConnections(t *testing.T) {
 
 	time.Sleep(200 * time.Millisecond)
 
-	if accepted.Load() != 0 {
-		t.Fatalf("expected 0 accepted (non-DNAT'd), got %d", accepted.Load())
+	if accepted.Load() != 1 {
+		t.Fatalf("expected 1 accepted (SO_ORIGINAL_DST returns real dest on non-DNAT'd), got %d", accepted.Load())
+	}
+
+	if gotIP != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("expected OrigIP=127.0.0.1, got %v", gotIP)
 	}
 
 	cancel()
