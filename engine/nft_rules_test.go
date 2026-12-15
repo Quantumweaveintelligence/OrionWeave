@@ -289,3 +289,31 @@ func TestRenderIntelRulesetSecurity(t *testing.T) {
 		t.Fatal("expected intel IP overlapping client target IP to be rejected")
 	}
 }
+
+func TestNftRulesTLSToolsPassthroughNoDNAT(t *testing.T) {
+	loader := NewManifestLoader(filepath.Join("..", "tools"))
+	for _, tool := range []string{"testssl", "sslyze"} {
+		t.Run(tool, func(t *testing.T) {
+			m, err := loader.Load(tool)
+			if err != nil {
+				t.Fatalf("load %s: %v", tool, err)
+			}
+			spec := testHttpxSpec(t)
+			spec.SpeaksHTTP = m.SpeaksHTTP
+			spec.NeedsTLSPassthrough = m.NeedsTLSPassthrough
+			rules, err := RenderSetupRuleset(spec)
+			if err != nil {
+				t.Fatalf("RenderSetupRuleset(%s): %v", tool, err)
+			}
+			if strings.Contains(rules, "redirect to") || strings.Contains(rules, "dnat") {
+				t.Fatalf("%s passthrough ruleset must not contain DNAT/redirect:\n%s", tool, rules)
+			}
+			if !strings.Contains(rules, "default_drop_fwd drop") {
+				t.Fatalf("%s passthrough ruleset must contain default_drop_fwd drop:\n%s", tool, rules)
+			}
+			if !strings.Contains(rules, "allow_target_fwd accept") && !strings.Contains(rules, "ip daddr 93.184.216.34") {
+				t.Fatalf("%s passthrough ruleset missing target allowlist rule:\n%s", tool, rules)
+			}
+		})
+	}
+}

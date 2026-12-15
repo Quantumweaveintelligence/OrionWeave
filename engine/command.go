@@ -80,32 +80,67 @@ func checkAllowedFlags(template, allowedFlags []string) error {
 	if len(allowedFlags) == 0 {
 		return fmt.Errorf("manifest allowed_flags must not be empty")
 	}
-	allowed := make(map[string]struct{}, len(allowedFlags))
-	for _, flag := range allowedFlags {
-		if !validManifestFlag(flag) {
-			return fmt.Errorf("invalid allowed flag %q", flag)
+	bareAllowed := make(map[string]struct{}, len(allowedFlags))
+	pinnedAllowed := make(map[string]map[string]struct{})
+	seenEntries := make(map[string]struct{}, len(allowedFlags))
+
+	for _, entry := range allowedFlags {
+		if !validManifestFlag(entry) {
+			return fmt.Errorf("invalid allowed flag %q", entry)
 		}
-		if _, exists := allowed[flag]; exists {
-			return fmt.Errorf("duplicate allowed flag %q", flag)
+		if _, exists := seenEntries[entry]; exists {
+			return fmt.Errorf("duplicate allowed flag %q", entry)
 		}
-		allowed[flag] = struct{}{}
+		seenEntries[entry] = struct{}{}
+
+		if idx := strings.IndexByte(entry, '='); idx >= 0 {
+			name := entry[:idx]
+			val := entry[idx+1:]
+			if strings.Contains(val, "..") {
+				return fmt.Errorf("invalid allowed flag value in %q", entry)
+			}
+			if pinnedAllowed[name] == nil {
+				pinnedAllowed[name] = make(map[string]struct{})
+			}
+			pinnedAllowed[name][entry] = struct{}{}
+		} else {
+			bareAllowed[entry] = struct{}{}
+		}
 	}
+
+	seenPinned := make(map[string]struct{})
 	for _, part := range template {
 		if !strings.HasPrefix(part, "-") || part == "-" || part == "--" {
 			continue
 		}
-		name := part
 		if idx := strings.IndexByte(part, '='); idx >= 0 {
-			name = part[:idx]
+			name := part[:idx]
+			allowedVals, hasPinned := pinnedAllowed[name]
+			if !hasPinned {
+				return fmt.Errorf("flag %q with '=' value is not explicitly pinned in manifest allowed_flags", name)
+			}
+			if _, ok := allowedVals[part]; !ok {
+				return fmt.Errorf("flag %q value is not in manifest allowed_flags", part)
+			}
+			if _, dup := seenPinned[name]; dup {
+				return fmt.Errorf("duplicate pinned flag %q in command_template", name)
+			}
+			seenPinned[name] = struct{}{}
+			continue
 		}
-		if _, ok := allowed[name]; !ok {
-			return fmt.Errorf("flag %q is not in manifest allowed_flags", name)
+		if _, hasPinned := pinnedAllowed[part]; hasPinned {
+			return fmt.Errorf("pinned flag %q must use exact flag=value form from manifest allowed_flags", part)
+		}
+		if _, ok := bareAllowed[part]; !ok {
+			return fmt.Errorf("flag %q is not in manifest allowed_flags", part)
 		}
 	}
 	return nil
 }
 
-var manifestFlagRe = regexp.MustCompile(`^--?[A-Za-z][A-Za-z0-9-]*$`)
+// manifestFlagRe allows either a bare flag (-x, --flag, --json_out) or an exact
+// pinned flag=value entry with a strict value charset (no '/', ':', whitespace, or '..').
+var manifestFlagRe = regexp.MustCompile(`^--?[A-Za-z][A-Za-z0-9_-]*(?:=[A-Za-z0-9._-]+)?$`)
 
 func validManifestFlag(flag string) bool {
 	return manifestFlagRe.MatchString(flag)
