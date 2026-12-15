@@ -334,12 +334,10 @@ func TestServeAcceptLoop_NonDNATPassesThrough(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	var accepted atomic.Int32
-	var gotIP netip.Addr
+	ipCh := make(chan netip.Addr, 1)
 
 	go odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
-		accepted.Add(1)
-		gotIP = conn.OrigIP
+		ipCh <- conn.OrigIP
 		_ = conn.Close()
 	})
 
@@ -350,14 +348,13 @@ func TestServeAcceptLoop_NonDNATPassesThrough(t *testing.T) {
 	}
 	_ = c.Close()
 
-	time.Sleep(200 * time.Millisecond)
-
-	if accepted.Load() != 1 {
-		t.Fatalf("expected 1 accepted (SO_ORIGINAL_DST returns real dest on non-DNAT'd), got %d", accepted.Load())
-	}
-
-	if gotIP != netip.MustParseAddr("127.0.0.1") {
-		t.Fatalf("expected OrigIP=127.0.0.1, got %v", gotIP)
+	select {
+	case gotIP := <-ipCh:
+		if gotIP != netip.MustParseAddr("127.0.0.1") {
+			t.Fatalf("expected OrigIP=127.0.0.1, got %v", gotIP)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for accepted connection")
 	}
 
 	cancel()
