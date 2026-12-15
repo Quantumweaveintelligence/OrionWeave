@@ -459,4 +459,23 @@ func TestTLSToolsDockerfilesHardened(t *testing.T) {
 			t.Errorf("testssl Dockerfile missing %q", want)
 		}
 	}
+
+	wrapperBytes, err := os.ReadFile(filepath.Join("..", "tools", "testssl", "run_testssl.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := string(wrapperBytes)
+	for _, want := range []string{
+		`out="$(mktemp /tmp/testssl-json.XXXXXX)"`,
+		`trap 'rm -f "$out"' EXIT`,
+		`/opt/testssl/testssl.sh --quiet --color 0 --jsonfile "$out" "$@" >&2 || rc=$?`,
+		`cat "$out"`,
+	} {
+		if !strings.Contains(wrapper, want) {
+			t.Errorf("testssl wrapper missing safe-output behavior %q", want)
+		}
+	}
+	if strings.Contains(wrapper, `cat "$@"`) {
+		t.Fatal("testssl wrapper must not pass caller-controlled arguments as the cat path")
+	}
 }

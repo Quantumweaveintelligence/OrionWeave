@@ -27,6 +27,7 @@ _SEVERITY_MAP = {
 
 
 def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list[Observation]:
+    # Contract: malformed or unknown tool output raises ValueError so callers can fail the job closed.
     if not raw_path.exists():
         raise ValueError(f"testssl output file not found: {raw_path}")
     size = raw_path.stat().st_size
@@ -43,7 +44,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
         raise ValueError(f"testssl output is not valid JSON: {exc}") from exc
 
     if not isinstance(payload, list):
-        raise TypeError(f"testssl output schema invalid: expected JSON array, got {type(payload).__name__}")
+        raise ValueError(f"testssl output schema invalid: expected JSON array, got {type(payload).__name__}")  # noqa: TRY004 - schema errors are parse failures by contract
 
     sha = compute_file_sha256(raw_path)
     ref = evidence_ref or f"evidence/{job.job_id}/{raw_path.name}"
@@ -53,9 +54,13 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
         if len(observations) >= job.max_observations:
             break
         if not isinstance(rec, dict):
-            raise TypeError("testssl output schema invalid: array element is not an object")
-        finding_id = safe_text(rec.get("id"), max_len=128)
-        raw_sev = safe_text(rec.get("severity"), max_len=32).upper()
+            raise ValueError("testssl output schema invalid: array element is not an object")  # noqa: TRY004 - schema errors are parse failures by contract
+        raw_id = rec.get("id")
+        severity = rec.get("severity")
+        if not isinstance(raw_id, str) or not isinstance(severity, str):
+            raise ValueError("testssl output schema invalid: 'id' and 'severity' must be strings")  # noqa: TRY004 - schema errors are parse failures by contract
+        finding_id = safe_text(raw_id, max_len=128)
+        raw_sev = safe_text(severity, max_len=32).upper()
         if not finding_id or not raw_sev:
             raise ValueError("testssl output schema invalid: missing required 'id' or 'severity'")
 

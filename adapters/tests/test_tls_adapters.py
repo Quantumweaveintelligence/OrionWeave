@@ -53,8 +53,13 @@ def test_testssl_adapter_valid_empty_vs_invalid(tmp_path: Path) -> None:
 
     wrong_schema = tmp_path / "wrong.json"
     wrong_schema.write_text(json.dumps({"not": "an array"}), encoding="utf-8")
-    with pytest.raises(TypeError, match="schema invalid"):
+    with pytest.raises(ValueError, match="schema invalid"):
         testssl_adapter.parse(wrong_schema, _job("testssl"))
+
+    wrong_typed_field = tmp_path / "wrong_typed_field.json"
+    wrong_typed_field.write_text(json.dumps([{"id": [], "severity": "INFO"}]), encoding="utf-8")
+    with pytest.raises(ValueError, match="'id' and 'severity' must be strings"):
+        testssl_adapter.parse(wrong_typed_field, _job("testssl"))
 
 
 def test_testssl_adapter_caps_observations(tmp_path: Path) -> None:
@@ -88,8 +93,13 @@ def test_sslyze_adapter_valid_empty_vs_invalid(tmp_path: Path) -> None:
 
     wrong_schema = tmp_path / "wrong.json"
     wrong_schema.write_text(json.dumps({"other": []}), encoding="utf-8")
-    with pytest.raises(TypeError, match="schema invalid"):
+    with pytest.raises(ValueError, match="schema invalid"):
         sslyze_adapter.parse(wrong_schema, _job("sslyze"))
+
+    wrong_typed_field = tmp_path / "wrong_typed_field.json"
+    wrong_typed_field.write_text(json.dumps({"server_scan_results": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="'server_scan_results' list"):
+        sslyze_adapter.parse(wrong_typed_field, _job("sslyze"))
 
 
 def test_sslyze_adapter_sanitizes_and_caps(tmp_path: Path) -> None:

@@ -1,7 +1,7 @@
 """Defensive SSLyze JSON adapter for OrionWeave Phase 3.
 
 Distinguishes valid scans with zero findings (returns []) from malformed JSON
-or invalid schema types (raises an exception so callers fail closed).
+or invalid schemas (raises ValueError so callers fail closed).
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ _PROTOCOL_KEYS = (
 
 
 def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list[Observation]:
+    # Contract: malformed or unknown tool output raises ValueError so callers can fail the job closed.
     if not raw_path.exists():
         raise ValueError(f"sslyze output file not found: {raw_path}")
     size = raw_path.stat().st_size
@@ -41,7 +42,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
         raise ValueError(f"sslyze output is not valid JSON: {exc}") from exc
 
     if not isinstance(payload, dict) or not isinstance(payload.get("server_scan_results"), list):
-        raise TypeError("sslyze output schema invalid: missing 'server_scan_results' list")
+        raise ValueError("sslyze output schema invalid: missing 'server_scan_results' list")  # noqa: TRY004 - schema errors are parse failures by contract
 
     sha = compute_file_sha256(raw_path)
     ref = evidence_ref or f"evidence/{job.job_id}/{raw_path.name}"
@@ -51,7 +52,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
         if len(observations) >= job.max_observations:
             break
         if not isinstance(entry, dict):
-            raise TypeError("sslyze output schema invalid: scan result entry is not an object")
+            raise ValueError("sslyze output schema invalid: scan result entry is not an object")  # noqa: TRY004 - schema errors are parse failures by contract
 
         loc = entry.get("server_location") or {}
         host = safe_text(loc.get("hostname"), max_len=253) or safe_text(loc.get("ip_address"), max_len=253)
