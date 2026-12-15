@@ -35,6 +35,64 @@ import (
 	"github.com/quantumweave/orionweave/proxy"
 )
 
+const (
+	minToolRunTimeout = 60 * time.Second
+	maxToolRunTimeout = 120 * time.Second // strictly below the 10m CI step timeout even summed across tools
+	imagePullTimeout  = 120 * time.Second
+)
+
+// toolRunTimeout derives a bounded per-tool execution timeout from the manifest.
+// Production manifests keep their own timeout_sec; the test helper clamps to [60s, 120s].
+func toolRunTimeout(m *contracts.ToolManifest) time.Duration {
+	if m == nil || m.TimeoutSec <= 0 {
+		return minToolRunTimeout
+	}
+	d := time.Duration(m.TimeoutSec) * time.Second
+	if d < minToolRunTimeout {
+		return minToolRunTimeout
+	}
+	if d > maxToolRunTimeout {
+		return maxToolRunTimeout
+	}
+	return d
+}
+
+// runCommandWithTimeout executes name args with a bounded context timeout and
+// wraps context.DeadlineExceeded so callers can match it via errors.Is.
+func runCommandWithTimeout(parent context.Context, timeout time.Duration, stdin string, name string, args ...string) (string, string, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return stdout.String(), stderr.String(), fmt.Errorf("%s timed out after %s: %w", name, timeout, context.DeadlineExceeded)
+	}
+	return stdout.String(), stderr.String(), err
+}
+
+// ensureImageLocal pulls a digest-pinned image outside the tool execution timer
+// so cold pulls are measured separately from tool runtime.
+func ensureImageLocal(t *testing.T, manifestName, ref string) {
+	t.Helper()
+	if _, _, err := runCommandWithTimeout(context.Background(), 15*time.Second, "", "docker", "image", "inspect", ref); err == nil {
+		t.Logf("tool %s image already local (pull_ms=0)", manifestName)
+		return
+	}
+	start := time.Now()
+	_, stderr, err := runCommandWithTimeout(context.Background(), imagePullTimeout, "", "docker", "pull", ref)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("image pull failed or timed out for %s (%s) after %s: %v\nstderr: %s", manifestName, ref, elapsed, err, stderr)
+	}
+	t.Logf("tool %s pull_ms=%d", manifestName, elapsed.Milliseconds())
+}
+
 func runPinnedToolDocker(t *testing.T, manifestName string, args []string, stdin string, network string, extraArgs ...string) string {
 	t.Helper()
 	loader := NewManifestLoader(filepath.Join("..", "tools"))
@@ -43,8 +101,10 @@ func runPinnedToolDocker(t *testing.T, manifestName string, args []string, stdin
 		t.Fatalf("load manifest %s: %v", manifestName, err)
 	}
 	ref := ImageRef(m)
+	ensureImageLocal(t, manifestName, ref)
+
 	dockerArgs := []string{
-		"run", "--rm", "-i",
+		"run", "--rm", "--pull=never", "-i",
 		"--network", network,
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
@@ -56,23 +116,55 @@ func runPinnedToolDocker(t *testing.T, manifestName string, args []string, stdin
 	dockerArgs = append(dockerArgs, ref)
 	dockerArgs = append(dockerArgs, args...)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", dockerArgs...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
+	timeout := toolRunTimeout(&m)
+	start := time.Now()
+	stdout, stderr, err := runCommandWithTimeout(context.Background(), timeout, stdin, "docker", dockerArgs...)
+	elapsed := time.Since(start)
+	t.Logf("tool %s exec_ms=%d timeout=%s", manifestName, elapsed.Milliseconds(), timeout)
+	if err != nil {
+		t.Fatalf("docker run %s %v failed after %s: %v\nstdout: %s\nstderr: %s", manifestName, args, elapsed, err, stdout, stderr)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("docker run %s %v failed: %v\nstdout: %s\nstderr: %s", manifestName, args, err, stdout.String(), stderr.String())
-	}
-	out := strings.TrimSpace(stdout.String())
+	out := strings.TrimSpace(stdout)
 	if out == "" {
-		t.Fatalf("%s exited 0 with EMPTY stdout (silent no-targets failure!); stderr=%s", manifestName, stderr.String())
+		t.Fatalf("%s exited 0 with EMPTY stdout (silent no-targets failure!); stderr=%s", manifestName, stderr)
 	}
 	return out
+}
+
+func TestToolRunTimeout_Bounds(t *testing.T) {
+	cases := []struct {
+		name string
+		m    *contracts.ToolManifest
+		want time.Duration
+	}{
+		{"nil manifest", nil, minToolRunTimeout},
+		{"zero timeout", &contracts.ToolManifest{TimeoutSec: 0}, minToolRunTimeout},
+		{"negative timeout", &contracts.ToolManifest{TimeoutSec: -10}, minToolRunTimeout},
+		{"below floor", &contracts.ToolManifest{TimeoutSec: 30}, minToolRunTimeout},
+		{"exact floor", &contracts.ToolManifest{TimeoutSec: 60}, 60 * time.Second},
+		{"within bounds", &contracts.ToolManifest{TimeoutSec: 90}, 90 * time.Second},
+		{"exact cap", &contracts.ToolManifest{TimeoutSec: 120}, maxToolRunTimeout},
+		{"above cap (katana 300s)", &contracts.ToolManifest{TimeoutSec: 300}, maxToolRunTimeout},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := toolRunTimeout(tc.m); got != tc.want {
+				t.Fatalf("toolRunTimeout(%+v) = %s, want %s", tc.m, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunCommandWithTimeout_KillsHang(t *testing.T) {
+	start := time.Now()
+	_, _, err := runCommandWithTimeout(context.Background(), 50*time.Millisecond, "", "sleep", "5")
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("hang was not killed promptly: elapsed=%s", elapsed)
+	}
 }
 
 func startLabHTTPSServer(t *testing.T, addr string) (int, func()) {
