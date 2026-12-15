@@ -358,3 +358,105 @@ func TestBuildDomainAndURLArgv(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckAllowedFlags_ExactPinning(t *testing.T) {
+	allowed := []string{"--json_out=-", "--tls_config=disable", "--quiet"}
+
+	// Exact pinned tokens pass.
+	if err := checkAllowedFlags([]string{"--tls_config=disable", "--quiet", "--json_out=-"}, allowed); err != nil {
+		t.Fatalf("expected pinned flags to pass: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		template []string
+		allowed  []string
+	}{
+		{"wrong pinned value with slash", []string{"--json_out=/tmp/x"}, allowed},
+		{"wrong pinned value plain", []string{"--json_out=out.json"}, allowed},
+		{"space-separated form of pinned flag", []string{"--json_out", "-"}, allowed},
+		{"repeated pinned flag exact", []string{"--json_out=-", "--json_out=-"}, allowed},
+		{"pinned flag followed by evil override", []string{"--json_out=-", "--json_out=/tmp/x"}, allowed},
+		{"bare flag with =value rejected", []string{"--quiet=1"}, allowed},
+		{"dot-dot in allowed pinned value rejected", []string{"--json_out=.."}, []string{"--json_out=.."}},
+		{"slash in allowed pinned value rejected", []string{"--json_out=/tmp/x"}, []string{"--json_out=/tmp/x"}},
+		{"colon in allowed pinned value rejected", []string{"--https_tunnel=http:x"}, []string{"--https_tunnel=http:x"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkAllowedFlags(tc.template, tc.allowed); err == nil {
+				t.Fatalf("%s: expected rejection, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestAllRepoManifestsLoadAndTLSSafety(t *testing.T) {
+	loader := NewManifestLoader(filepath.Join("..", "tools"))
+	tools := []string{"cdncheck", "dnsx", "httpx", "katana", "naabu", "sslyze", "subfinder", "testssl", "tlsx"}
+	for _, name := range tools {
+		m, err := loader.Load(name)
+		if err != nil {
+			t.Fatalf("manifest %s failed to load: %v", name, err)
+		}
+		if name == "testssl" || name == "sslyze" {
+			if !m.NeedsTLSPassthrough || m.SpeaksHTTP {
+				t.Fatalf("%s must have needs_tls_passthrough=true and speaks_http=false", name)
+			}
+			if m.Tier != contracts.TierSafeActive {
+				t.Fatalf("%s must be safe-active, got %s", name, m.Tier)
+			}
+			if _, err := BuildArgv(m, []netip.Addr{netip.MustParseAddr("93.184.216.34")}, []uint16{443}, 10); err != nil {
+				t.Fatalf("%s BuildArgv failed on valid IP: %v", name, err)
+			}
+		}
+	}
+
+	// Out-of-scope hostname must be rejected by ParseTargets before container start.
+	if _, err := ParseTargets([]string{"evil.example.com"}); err == nil {
+		t.Fatal("expected hostname rejected by ParseTargets for hosts-input TLS tools")
+	}
+
+	// Disallowed dangerous flags must be rejected.
+	testssl, _ := loader.Load("testssl")
+	for _, bad := range []string{"--jsonfile", "--logfile", "--csvfile", "--outfile", "--file", "--proxy", "--add-ca", "--heartbleed", "--ccs"} {
+		badM := testssl
+		badM.CommandTemplate = append(append([]string(nil), testssl.CommandTemplate...), bad)
+		if _, err := BuildArgv(badM, []netip.Addr{netip.MustParseAddr("93.184.216.34")}, []uint16{443}, 10); err == nil {
+			t.Errorf("testssl: expected disallowed flag %q rejected", bad)
+		}
+	}
+
+	sslyze, _ := loader.Load("sslyze")
+	for _, bad := range []string{"--targets_in", "--https_tunnel", "--heartbleed", "--openssl_ccs", "--reneg", "--robot", "--json_out=/tmp/x", "--json_out"} {
+		badM := sslyze
+		badM.CommandTemplate = append(append([]string(nil), sslyze.CommandTemplate...), bad)
+		if _, err := BuildArgv(badM, []netip.Addr{netip.MustParseAddr("93.184.216.34")}, []uint16{443}, 10); err == nil {
+			t.Errorf("sslyze: expected disallowed flag %q rejected", bad)
+		}
+	}
+}
+
+func TestTLSToolsDockerfilesHardened(t *testing.T) {
+	sslyzeDF, err := os.ReadFile(filepath.Join("..", "tools", "sslyze", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(sslyzeDF)
+	for _, want := range []string{"@sha256:", "--require-hashes", "--only-binary=:all:", "USER 10001:10001"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("sslyze Dockerfile missing %q", want)
+		}
+	}
+
+	testsslDF, err := os.ReadFile(filepath.Join("..", "tools", "testssl", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := string(testsslDF)
+	for _, want := range []string{"@sha256:", "TESTSSL_COMMIT=", "sha256sum -c -", "USER 10001:10001", "run_testssl.sh"} {
+		if !strings.Contains(ts, want) {
+			t.Errorf("testssl Dockerfile missing %q", want)
+		}
+	}
+}

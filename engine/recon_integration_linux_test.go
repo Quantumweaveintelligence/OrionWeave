@@ -1215,3 +1215,123 @@ func TestLinuxRunnerStdinAndStdoutCap(t *testing.T) {
 		}
 	})
 }
+
+// TestLinuxTLSToolsPassthroughIntegration runs the self-built, hardened
+// testssl.sh and sslyze containers against a local lab HTTPS server with
+// --pull=never and verifies pure JSON stdout, deterministic TLS findings,
+// and truncation-free capture through limitedWriter.
+func TestLinuxTLSToolsPassthroughIntegration(t *testing.T) {
+	requireRealSandboxDepsOrFatal(t)
+	loader := NewManifestLoader(filepath.Join("..", "tools"))
+
+	port, stop := startLabHTTPSServer(t, "127.0.0.1:0")
+	defer stop()
+	target := fmt.Sprintf("127.0.0.1:%d", port)
+
+	runLocal := func(t *testing.T, image string, timeout time.Duration, args ...string) string {
+		t.Helper()
+		dockerArgs := append([]string{
+			"run", "--rm", "--pull=never",
+			"--network", "host",
+			"--cap-drop=ALL",
+			"--security-opt=no-new-privileges",
+			"--read-only",
+			"--tmpfs", "/tmp:size=64m",
+			"-e", "HOME=/tmp",
+			image,
+		}, args...)
+		start := time.Now()
+		stdout, stderr, err := runCommandWithTimeout(context.Background(), timeout, "", "docker", dockerArgs...)
+		t.Logf("image %s exec_ms=%d timeout=%s", image, time.Since(start).Milliseconds(), timeout)
+		if err != nil {
+			t.Fatalf("%s failed: %v\nstdout: %s\nstderr: %s", image, err, stdout, stderr)
+		}
+		var buf bytes.Buffer
+		lw, err := newLimitedWriter(&buf, 4*1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lw.Write([]byte(stdout)); err != nil {
+			t.Fatal(err)
+		}
+		if lw.truncated {
+			t.Fatalf("%s stdout unexpectedly truncated at %d bytes", image, buf.Len())
+		}
+		return strings.TrimSpace(buf.String())
+	}
+
+	t.Run("sslyze", func(t *testing.T) {
+		m, err := loader.Load("sslyze")
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv, err := BuildArgv(m, nil, []uint16{uint16(port)}, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv = append(argv, target)
+		out := runLocal(t, "orionweave/sslyze:7.0.1", toolRunTimeout(&m), argv...)
+
+		var parsed struct {
+			ServerScanResults []struct {
+				ScanResult struct {
+					TLS12 struct {
+						Result struct {
+							Accepted []json.RawMessage `json:"accepted_cipher_suites"`
+						} `json:"result"`
+					} `json:"tls_1_2_cipher_suites"`
+					TLS13 struct {
+						Result struct {
+							Accepted []json.RawMessage `json:"accepted_cipher_suites"`
+						} `json:"result"`
+					} `json:"tls_1_3_cipher_suites"`
+				} `json:"scan_result"`
+			} `json:"server_scan_results"`
+		}
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatalf("sslyze stdout is not pure valid JSON: %v\noutput: %s", err, out)
+		}
+		if len(parsed.ServerScanResults) != 1 {
+			t.Fatalf("expected 1 server_scan_result, got %d", len(parsed.ServerScanResults))
+		}
+		sr := parsed.ServerScanResults[0].ScanResult
+		if len(sr.TLS12.Result.Accepted) == 0 && len(sr.TLS13.Result.Accepted) == 0 {
+			t.Fatalf("expected lab TLS server to accept TLS 1.2 or 1.3 cipher suites, got none")
+		}
+	})
+
+	t.Run("testssl", func(t *testing.T) {
+		m, err := loader.Load("testssl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv, err := BuildArgv(m, nil, []uint16{uint16(port)}, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv = append(argv, target)
+		out := runLocal(t, "orionweave/testssl:3.2.5", toolRunTimeout(&m), argv...)
+
+		var findings []struct {
+			ID       string `json:"id"`
+			Severity string `json:"severity"`
+			Finding  string `json:"finding"`
+		}
+		if err := json.Unmarshal([]byte(out), &findings); err != nil {
+			t.Fatalf("testssl stdout is not pure valid JSON array: %v\noutput: %s", err, out)
+		}
+		if len(findings) == 0 {
+			t.Fatal("testssl returned empty findings array")
+		}
+		foundTLS := false
+		for _, f := range findings {
+			if f.ID == "TLS1_2" || f.ID == "TLS1_3" || f.ID == "cert_trust" {
+				foundTLS = true
+				break
+			}
+		}
+		if !foundTLS {
+			t.Fatalf("testssl output missing deterministic TLS1_2/TLS1_3/cert_trust finding: %+v", findings[:min(len(findings), 10)])
+		}
+	})
+}

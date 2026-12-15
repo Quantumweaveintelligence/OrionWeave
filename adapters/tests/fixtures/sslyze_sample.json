@@ -1,0 +1,42 @@
+{
+  "sslyze_version": "7.0.1",
+  "server_scan_results": [
+    {
+      "server_location": {
+        "hostname": "127.0.0.1",
+        "port": 8443,
+        "ip_address": "127.0.0.1"
+      },
+      "scan_result": {
+        "tls_1_2_cipher_suites": {
+          "status": "COMPLETED",
+          "result": {
+            "accepted_cipher_suites": [
+              {"cipher_suite": {"name": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}}
+            ]
+          }
+        },
+        "tls_1_3_cipher_suites": {
+          "status": "COMPLETED",
+          "result": {
+            "accepted_cipher_suites": [
+              {"cipher_suite": {"name": "TLS_AES_256_GCM_SHA384"}}
+            ]
+          }
+        },
+        "certificate_info": {
+          "status": "COMPLETED",
+          "result": {
+            "certificate_deployments": [
+              {
+                "received_certificate_chain": [
+                  {"subject": "CN=lab.local"}
+                ]
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+[
+  {
+    "id": "TLS1_2",
+    "ip": "127.0.0.1",
+    "port": "8443",
+    "severity": "OK",
+    "finding": "offered"
+  },
+  {
+    "id": "TLS1_0",
+    "ip": "127.0.0.1",
+    "port": "8443",
+    "severity": "MEDIUM",
+    "finding": "offered (deprecated)"
+  },
+  {
+    "id": "cert_trust",
+    "ip": "127.0.0.1",
+    "port": "8443",
+    "severity": "HIGH",
+    "finding": "NOT ok (self signed)"
+  }
+]

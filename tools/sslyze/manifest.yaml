@@ -1,0 +1,47 @@
+name: sslyze
+version: "7.0.1"
+image: "orionweave/sslyze"
+image_digest: "sha256:9aa68353e8a8ae14b460f21c5b5508da8b71e3283746c592db828fbf9d080081"  # source-tag: 7.0.1
+# Tiering rationale (safe-active):
+#   --tls_config=disable prevents sslyze's default 'intermediate' preset from queuing extra probes.
+#   Only protocol support checks and certificate retrieval are allowlisted.
+#   Intrusive checks (--heartbleed, --openssl_ccs, --reneg, --robot), file input/output
+#   (--targets_in, arbitrary --json_out paths), trust-store updates, and proxy flags
+#   (--https_tunnel) are excluded. --json_out=- is pinned as an exact flag=value entry.
+# SNI limitation:
+#   input_type: hosts enforces IP literals only via ParseTargets (no DNS inside tool container),
+#   so virtual-hosted TLS targets are inspected without SNI unless a future slot passes SNI explicitly.
+command_template:
+  - "--tls_config=disable"
+  - "--quiet"
+  - "--json_out=-"
+  - "--sslv2"
+  - "--sslv3"
+  - "--tlsv1"
+  - "--tlsv1_1"
+  - "--tlsv1_2"
+  - "--tlsv1_3"
+  - "--certinfo"
+  - "{{targets}}"
+allowed_flags:
+  - "--tls_config=disable"
+  - "--quiet"
+  - "--json_out=-"
+  - "--sslv2"
+  - "--sslv3"
+  - "--tlsv1"
+  - "--tlsv1_1"
+  - "--tlsv1_2"
+  - "--tlsv1_3"
+  - "--certinfo"
+input_type: hosts
+timeout_sec: 120
+cpu_limit: "1.0"
+mem_limit: "512m"
+output_format: json
+tier: safe-active
+engine_family: nablac0d3-sslyze
+speaks_http: false
+needs_tls_passthrough: true
+network_profile: target
+licence: AGPL-3.0
