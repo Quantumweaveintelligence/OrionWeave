@@ -539,6 +539,7 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		if rmErr := removeContainer(); rmErr != nil {
 			removeFailed = true
 		}
+		// Defense-in-depth alongside defer c.release(), which also forces non-Done states to Failed.
 		c.setState(JobStateFailed)
 		// Return partial stdout alongside ErrStdoutTruncated so callers can inspect if needed.
 		// ReconStepRunner.RunStep discards partial stdout on any non-nil error (fail closed).

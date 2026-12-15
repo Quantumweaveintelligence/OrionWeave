@@ -187,7 +187,12 @@ func TestCaptureStdout_CachedPathTruncation(t *testing.T) {
 	t.Run("negative_maxBytes_rejected", func(t *testing.T) {
 		r := NewDockerContainerRunner()
 		if _, _, err := r.CaptureStdout(ctx, "cid", -1); err == nil {
-			t.Fatal("expected error for negative maxBytes")
+			t.Fatal("expected error for negative maxBytes on logs path")
+		}
+		// Also verify cached path rejects negative maxBytes instead of slicing out[:-1].
+		r.runOutputs["cached"] = capturedOutput{data: []byte("abc"), truncated: false}
+		if _, _, err := r.CaptureStdout(ctx, "cached", -1); err == nil {
+			t.Fatal("expected error for negative maxBytes on cached path")
 		}
 	})
 
