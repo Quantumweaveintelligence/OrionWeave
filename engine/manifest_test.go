@@ -180,23 +180,39 @@ func TestImageRefNoTag(t *testing.T) {
 }
 
 func TestLoadMalformedDigestRejected(t *testing.T) {
-	cases := []string{
-		"sha256:abc123",
-		"sha256:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
-		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		"latest",
-		" sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-		"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	cases := []struct {
+		name   string
+		digest string
+	}{
+		{name: "short-digest", digest: "sha256:abc123"},
+		{name: "non-hex", digest: "sha256:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"},
+		{name: "missing-prefix", digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{name: "tag-instead-of-digest", digest: "latest"},
+		{name: "leading-whitespace", digest: " sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{name: "trailing-whitespace", digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "},
+		{name: "uppercase-hex", digest: "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
 	}
-	for _, digest := range cases {
-		yaml := "name: bad\nversion: \"1.0\"\nimage: \"example/bad\"\nimage_digest: \"" + digest + "\"\ncommand_template: [\"run\"]\ninput_type: domains\ntimeout_sec: 60\ncpu_limit: \"1.0\"\nmem_limit: \"256m\"\noutput_format: jsonl\ntier: passive\nengine_family: test\nspeaks_http: false\nneeds_tls_passthrough: false\n"
-		dir := t.TempDir()
-		writeManifest(t, dir, "bad", yaml)
-		loader := NewManifestLoader(dir)
-		if _, err := loader.Load("bad"); err == nil {
-			t.Errorf("expected error for malformed digest %q", digest)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			yaml := "name: bad\nversion: \"1.0\"\nimage: \"example/bad\"\nimage_digest: \"" + tc.digest + "\"\ncommand_template: [\"run\"]\ninput_type: domains\ntimeout_sec: 60\ncpu_limit: \"1.0\"\nmem_limit: \"256m\"\noutput_format: jsonl\ntier: passive\nengine_family: test\nspeaks_http: false\nneeds_tls_passthrough: false\n"
+			dir := t.TempDir()
+			writeManifest(t, dir, "bad", yaml)
+			loader := NewManifestLoader(dir)
+			if _, err := loader.Load("bad"); err == nil {
+				t.Errorf("expected error for malformed digest %q", tc.digest)
+			}
+		})
+	}
+}
+
+func TestLoadImagePathChecksApplyToRepository(t *testing.T) {
+	yaml := strings.Replace(validManifestYAML,
+		`image: "projectdiscovery/httpx"`,
+		`image: "registry.example/httpx:v1..2"`, 1)
+	dir := t.TempDir()
+	writeManifest(t, dir, "httpx", yaml)
+	if _, err := NewManifestLoader(dir).Load("httpx"); err != nil {
+		t.Fatalf("valid tag punctuation should not be treated as repository traversal: %v", err)
 	}
 }
 

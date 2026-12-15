@@ -51,13 +51,17 @@ func (l *ManifestLoader) Load(toolName string) (contracts.ToolManifest, error) {
 
 // ImageRef returns the image reference in image@sha256:... form for Docker create.
 func ImageRef(m contracts.ToolManifest) string {
-	img := m.Image
-	lastSlash := strings.LastIndex(img, "/")
-	lastColon := strings.LastIndex(img, ":")
+	return imageRepository(m.Image) + "@" + m.ImageDigest
+}
+
+// imageRepository removes a tag while preserving a registry port.
+func imageRepository(image string) string {
+	lastSlash := strings.LastIndex(image, "/")
+	lastColon := strings.LastIndex(image, ":")
 	if lastColon > lastSlash {
-		img = img[:lastColon]
+		return image[:lastColon]
 	}
-	return img + "@" + m.ImageDigest
+	return image
 }
 
 func validateManifest(m contracts.ToolManifest) error {
@@ -73,7 +77,8 @@ func validateManifest(m contracts.ToolManifest) error {
 	if !reImageField.MatchString(m.Image) {
 		return fmt.Errorf("image %q contains invalid characters (allowed: [a-z0-9./_:-], no digest)", m.Image)
 	}
-	if strings.Contains(m.Image, "..") || strings.Contains(m.Image, "//") {
+	repo := imageRepository(m.Image)
+	if strings.Contains(repo, "..") || strings.Contains(repo, "//") {
 		return fmt.Errorf("image %q contains path traversal or empty segment", m.Image)
 	}
 	if err := m.ValidateDigest(); err != nil {

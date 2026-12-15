@@ -125,13 +125,6 @@ Identical detection loop in both files. The recon_runner copy is dead in product
 | Domain validation | Strict ASCII, numeric-label catch, punycode labels accepted as ASCII only |
 | Digest handling | `^sha256:[a-f0-9]{64}$`, all-zero rejected, tag stripped before digest append |
 
-## govulncheck results (Go 1.27.4)
+## govulncheck results (Go 1.27.5)
 
-All 4 findings are **reachable** from our code (govulncheck confirmed with call traces). All fixed in Go 1.27.5.
-
-| ID | Description | Reachable via | Practical risk |
-|----|-------------|---------------|----------------|
-| GO-2026-7052 | CPU DoS via h2 trailer forwarding | `HandleHTTP` via `http.Client.Do` | Low — h2 disabled via `ForceAttemptHTTP2: false` |
-| GO-2026-7051 | CPU DoS via IDNA processing | `HandleHTTP` via `http.Client.Do` | Low — proxy uses IP-pinned URLs |
-| GO-2026-7049 | h2 connection pooling under target authority | `HandleHTTP` via `http.Client.Do` | Low — h2 disabled |
-| GO-2026-7038 | Memory DoS via JSON error accumulation | `InspectGraphQL` via `json.Unmarshal` | Low — 2 MiB body limit bounds input |
+`govulncheck ./...`: **No vulnerabilities found.** No reachable vulnerabilities were reported.
