@@ -28,10 +28,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
 	"github.com/quantumweave/orionweave/proxy"
@@ -471,49 +469,6 @@ func resolveImageDigest(t *testing.T, image string) string {
 	return ref
 }
 
-// getOriginalDst extracts the original destination IP:port from a DNAT'd
-// TCP connection using SO_ORIGINAL_DST (Linux getsockopt const 80).
-// This is a test prototype for the production listener (Phase 3 deliverable).
-// NOTE(#4): production must bind to GatewayIP only, not 0.0.0.0, to limit
-// the trust boundary. See issue #4 for full hardening requirements.
-func getOriginalDst(conn net.Conn) (string, int, error) {
-	const soOriginalDst = 80
-	tc, ok := conn.(*net.TCPConn)
-	if !ok {
-		return "", 0, fmt.Errorf("not a TCP connection")
-	}
-	raw, err := tc.SyscallConn()
-	if err != nil {
-		return "", 0, err
-	}
-	var addr [16]byte
-	var sockErr error
-	err = raw.Control(func(fd uintptr) {
-		addrLen := uint32(16)
-		_, _, errno := syscall.Syscall6(
-			syscall.SYS_GETSOCKOPT,
-			fd,
-			uintptr(syscall.SOL_IP),
-			soOriginalDst,
-			uintptr(unsafe.Pointer(&addr[0])),
-			uintptr(unsafe.Pointer(&addrLen)),
-			0,
-		)
-		if errno != 0 {
-			sockErr = errno
-		}
-	})
-	if err != nil {
-		return "", 0, err
-	}
-	if sockErr != nil {
-		return "", 0, sockErr
-	}
-	port := int(binary.BigEndian.Uint16(addr[2:4]))
-	ip := fmt.Sprintf("%d.%d.%d.%d", addr[4], addr[5], addr[6], addr[7])
-	return ip, port, nil
-}
-
 func loadRegoSourceForIntegration(t *testing.T) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
@@ -659,33 +614,19 @@ func (s *testLabSandbox) captureNftCounters(jobID string) {
 	}
 }
 
-// startSOOrigDstProxyLoop accepts connections on ln, extracts the original
-// destination via SO_ORIGINAL_DST, and dispatches each connection through
-// the TransparentProxy's HTTP handler.
-func startSOOrigDstProxyLoop(ln net.Listener, tp *proxy.TransparentProxy, stats *proxyLoopStats) {
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			stats.mu.Lock()
-			stats.accepted++
-			stats.mu.Unlock()
-			origIP, origPort, err := getOriginalDst(conn)
-			if err != nil {
-				stats.mu.Lock()
-				stats.originalDstErrs = append(stats.originalDstErrs, err.Error())
-				stats.mu.Unlock()
-				_ = conn.Close()
-				continue
-			}
-			stats.mu.Lock()
-			stats.originalDests = append(stats.originalDests, net.JoinHostPort(origIP, strconv.Itoa(origPort)))
-			stats.mu.Unlock()
-			go serveProxyConn(conn, tp, origIP, origPort, stats)
-		}
-	}()
+// startProductionProxyLoop uses the production OriginalDstListener.ServeAcceptLoop
+// to dispatch DNAT'd connections to the transparent proxy. Replaces the test-only
+// startSOOrigDstProxyLoop with the hardened production path.
+func startProductionProxyLoop(odl *OriginalDstListener, tp *proxy.TransparentProxy, stats *proxyLoopStats) {
+	ctx, cancel := context.WithCancel(context.Background())
+	_ = cancel // ServeAcceptLoop exits when odl.Close() is called
+	go odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
+		stats.mu.Lock()
+		stats.accepted++
+		stats.originalDests = append(stats.originalDests, net.JoinHostPort(conn.OrigIP.String(), strconv.Itoa(conn.OrigPort)))
+		stats.mu.Unlock()
+		serveProxyConn(conn.Conn, tp, conn.OrigIP.String(), conn.OrigPort, stats)
+	})
 }
 
 func serveProxyConn(c net.Conn, tp *proxy.TransparentProxy, origIP string, origPort int, stats *proxyLoopStats) {
@@ -721,15 +662,21 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	// Bind proxy listener on 0.0.0.0:0 BEFORE constructing JobController.
-	// 0.0.0.0 accepts DNAT'd traffic aimed at GatewayIP.
-	// NOTE(#4): production must bind to GatewayIP only. See issue #4.
-	proxyLn, err := net.Listen("tcp4", "0.0.0.0:0")
+	// Reserve a port on 0.0.0.0 (DNAT'd traffic arrives addressed to GatewayIP,
+	// which resolves to the bridge; 0.0.0.0 catches it in the test netns).
+	// Wrap with OriginalDstListener for production SO_ORIGINAL_DST extraction,
+	// GatewayIP rejection, IPv6 fail-closed, and bounded concurrency.
+	rawLn, err := net.Listen("tcp4", "0.0.0.0:0")
 	if err != nil {
 		t.Fatalf("listen proxy: %v", err)
 	}
-	defer proxyLn.Close()
-	proxyPort := proxyLn.Addr().(*net.TCPAddr).Port
+	proxyPort := rawLn.Addr().(*net.TCPAddr).Port
+	odl, err := WrapListener(rawLn, netip.MustParseAddr("172.31.0.1"), AcceptLoopConfig{ConnLimit: 64})
+	if err != nil {
+		rawLn.Close()
+		t.Fatalf("wrap listener: %v", err)
+	}
+	defer odl.Close()
 
 	sb := &testLabSandbox{
 		LinuxSandbox: NewLinuxSandbox(),
@@ -790,7 +737,7 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 	}
 
 	proxyStats := &proxyLoopStats{}
-	startSOOrigDstProxyLoop(proxyLn, tp, proxyStats)
+	startProductionProxyLoop(odl, tp, proxyStats)
 
 	reconRunner := NewControllerReconStepRunner(
 		ctrl, loader, "chain",
