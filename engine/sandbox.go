@@ -67,6 +67,7 @@ type ContainerRunner interface {
 type ContainerSpec struct {
 	Image       string            // image@sha256:... (digest, not tag)
 	Command     []string          // built by BuildArgv, never a shell
+	Stdin       string            // optional stdin payload (e.g. hostnames for dnsx)
 	Env         map[string]string // SSL_CERT_FILE, etc.
 	NetworkMode string            // container:<pause-container-id>
 	Runtime     string            // runsc

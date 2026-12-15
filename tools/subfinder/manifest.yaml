@@ -1,0 +1,29 @@
+name: subfinder
+version: "2.17.0"
+image: "projectdiscovery/subfinder"
+# Unpinned placeholder: run .github/workflows/pin-images.yml (workflow_dispatch) to resolve real sha256 digest.
+image_digest: "sha256:2f5ddea311db2a8b848e40f1b669fc655d0eb78b74a74ead93d3850e372b12bf"  # source-tag: v2.17.0
+command_template:
+  - "-silent"
+  - "-json"
+  - "-no-color"
+  - "-rate-limit"
+  - "{{rate}}"
+  - "-d"
+  - "{{targets}}"
+allowed_flags: ["-silent", "-json", "-no-color", "-rate-limit", "-d"]
+input_type: domains
+timeout_sec: 300
+cpu_limit: "0.5"
+mem_limit: "256m"
+output_format: jsonl
+tier: passive
+engine_family: projectdiscovery-subfinder
+speaks_http: false
+needs_tls_passthrough: false
+network_profile: intel
+intel_hosts:
+  - "crt.sh"
+  - "api.certspotter.com"
+  - "api.hackertarget.com"
+licence: MIT

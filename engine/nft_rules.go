@@ -314,3 +314,148 @@ func ConntrackDeleteArgs(pauseIP netip.Addr, jobMark uint32) ([][]string, error)
 		{"-D", "-m", markHex},
 	}, nil
 }
+
+var deniedIntelPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+var nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+
+func isDeniedIntelIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		return true
+	}
+	for _, p := range deniedIntelPrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDeniedOrNonPublicIP rejects invalid, IPv4-mapped non-public, loopback, RFC1918,
+// CGNAT, link-local, multicast, unspecified, TEST-NET, metadata, and NAT64 addresses.
+func isDeniedOrNonPublicIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	ip = ip.Unmap()
+	if ip.Is4() {
+		return isDeniedIntelIP(ip)
+	}
+	if nat64Prefix.Contains(ip) {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+// RenderIntelRuleset generates an atomic `nft -f -` transaction for passive intel tools
+// (such as subfinder). It permits outbound TCP 443 only to pinned public intel API IPs,
+// explicitly rejects private/loopback/link-local/metadata IPs and any client target IPs,
+// and drops all other IPv4/IPv6 traffic.
+func RenderIntelRuleset(s NftRuleSpec, intelIPs []netip.Addr, targetIPs []netip.Addr) (string, error) {
+	if err := s.Validate(); err != nil {
+		return "", err
+	}
+	blocked := make(map[netip.Addr]struct{}, len(targetIPs))
+	normalizedTargets := make([]netip.Addr, 0, len(targetIPs))
+	for _, tip := range targetIPs {
+		if tip.IsValid() {
+			u := tip.Unmap()
+			blocked[u] = struct{}{}
+			if u.Is4() {
+				normalizedTargets = append(normalizedTargets, u)
+			}
+		}
+	}
+	allowed := make([]netip.Addr, 0, len(intelIPs))
+	seen := make(map[netip.Addr]struct{}, len(intelIPs))
+	for _, ip := range intelIPs {
+		ip = ip.Unmap()
+		if isDeniedIntelIP(ip) {
+			return "", fmt.Errorf("intel allowlist IP %v is private, reserved, or invalid", ip)
+		}
+		if _, isTarget := blocked[ip]; isTarget {
+			return "", fmt.Errorf("intel allowlist IP %v overlaps with client target IP", ip)
+		}
+		if _, dup := seen[ip]; !dup {
+			seen[ip] = struct{}{}
+			allowed = append(allowed, ip)
+		}
+	}
+	sort.Slice(allowed, func(i, j int) bool { return allowed[i].Compare(allowed[j]) < 0 })
+
+	markHex := fmt.Sprintf("0x%08x", s.JobMark)
+	var b strings.Builder
+	fmt.Fprintf(&b, "create table inet %s\n", s.TableName)
+	fmt.Fprintf(&b, "table inet %s {\n", s.TableName)
+	b.WriteString("  counter antispoof_drop { }\n")
+	b.WriteString("  counter allow_intel_fwd { }\n")
+	b.WriteString("  counter default_drop_fwd { }\n")
+	b.WriteString("  counter default_drop_input { }\n")
+	b.WriteString("  counter default_drop_output { }\n")
+	b.WriteString("  counter default_drop_v6 { }\n")
+	if s.DNSStubPort > 0 {
+		b.WriteString("  counter allow_dns_in { }\n")
+	}
+
+	b.WriteString("\n  chain forward {\n")
+	b.WriteString("    type filter hook forward priority -10; policy accept;\n")
+	b.WriteString("    ct state established,related accept\n")
+	fmt.Fprintf(&b, "    iifname %q meta nfproto ipv6 counter name default_drop_v6 drop\n", s.BridgeName)
+	fmt.Fprintf(&b, "    iifname %q ip saddr != %s counter name antispoof_drop drop\n", s.BridgeName, s.PauseIP)
+	fmt.Fprintf(&b, "    iifname %q ct mark set %s\n", s.BridgeName, markHex)
+	for _, tip := range normalizedTargets {
+		fmt.Fprintf(&b, "    iifname %q ip daddr %s counter name default_drop_fwd drop\n", s.BridgeName, tip)
+	}
+	for _, ip := range allowed {
+		fmt.Fprintf(&b, "    iifname %q ip saddr %s ip daddr %s tcp dport 443 counter name allow_intel_fwd accept\n",
+			s.BridgeName, s.PauseIP, ip)
+	}
+	fmt.Fprintf(&b, "    iifname %q counter name default_drop_fwd drop\n", s.BridgeName)
+	b.WriteString("  }\n")
+
+	b.WriteString("\n  chain input {\n")
+	b.WriteString("    type filter hook input priority -10; policy accept;\n")
+	b.WriteString("    ct state established,related accept\n")
+	fmt.Fprintf(&b, "    iifname %q meta nfproto ipv6 counter name default_drop_v6 drop\n", s.BridgeName)
+	fmt.Fprintf(&b, "    iifname %q ip saddr != %s counter name antispoof_drop drop\n", s.BridgeName, s.PauseIP)
+	fmt.Fprintf(&b, "    iifname %q ct mark set %s\n", s.BridgeName, markHex)
+	if s.DNSStubPort > 0 {
+		fmt.Fprintf(&b, "    iifname %q ip saddr %s ip daddr %s udp dport %d counter name allow_dns_in accept\n",
+			s.BridgeName, s.PauseIP, s.DNSStubIP, s.DNSStubPort)
+		fmt.Fprintf(&b, "    iifname %q ip saddr %s ip daddr %s tcp dport %d counter name allow_dns_in accept\n",
+			s.BridgeName, s.PauseIP, s.DNSStubIP, s.DNSStubPort)
+	}
+	fmt.Fprintf(&b, "    iifname %q counter name default_drop_input drop\n", s.BridgeName)
+	b.WriteString("  }\n")
+
+	b.WriteString("\n  chain output {\n")
+	b.WriteString("    type filter hook output priority -10; policy accept;\n")
+	fmt.Fprintf(&b, "    meta skuid %d counter name default_drop_output drop\n", s.ProxyUID)
+	b.WriteString("  }\n")
+
+	b.WriteString("\n  chain prerouting {\n")
+	b.WriteString("    type nat hook prerouting priority dstnat - 10; policy accept;\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+	return b.String(), nil
+}

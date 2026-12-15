@@ -19,26 +19,26 @@ import (
 // --- Mock Sandbox ---
 
 type mockSandbox struct {
-	mu              sync.Mutex
-	createErr       error
-	setupErr        error
-	addToolErr      error
-	removeToolErr   error
-	abortErr        error
-	teardownErr     error
-	verifyErr       error
-	abortCalled     atomic.Int32
-	teardownCalled  atomic.Int32
-	verifyCalled    atomic.Int32
-	abortOrder      []string
-	createCalled    bool
-	reapErrors          []error
-	reapSwept           []string
-	reapCallCount       int
-	reapConcurrent      int32
-	reapMaxConcurrent   int32
-	abortHook       func()
-	verifyHook      func()
+	mu                sync.Mutex
+	createErr         error
+	setupErr          error
+	addToolErr        error
+	removeToolErr     error
+	abortErr          error
+	teardownErr       error
+	verifyErr         error
+	abortCalled       atomic.Int32
+	teardownCalled    atomic.Int32
+	verifyCalled      atomic.Int32
+	abortOrder        []string
+	createCalled      bool
+	reapErrors        []error
+	reapSwept         []string
+	reapCallCount     int
+	reapConcurrent    int32
+	reapMaxConcurrent int32
+	abortHook         func()
+	verifyHook        func()
 }
 
 func (m *mockSandbox) CreateNetns(_ context.Context, _ string) (string, error) {
@@ -115,17 +115,17 @@ func (m *mockSandbox) Reap(_ context.Context, _ bool) ([]string, error) {
 // --- Mock Runner ---
 
 type mockRunner struct {
-	mu              sync.Mutex
-	createErr       error
-	startErr        error
-	waitResult      ContainerResult
-	waitErr         error
-	waitDelay       time.Duration
-	captureData     []byte
-	captureErr      error
-	removeErr       error
-	removeCalled    atomic.Int32
-	removeCtxErr    error
+	mu           sync.Mutex
+	createErr    error
+	startErr     error
+	waitResult   ContainerResult
+	waitErr      error
+	waitDelay    time.Duration
+	captureData  []byte
+	captureErr   error
+	removeErr    error
+	removeCalled atomic.Int32
+	removeCtxErr error
 }
 
 func (m *mockRunner) Create(_ context.Context, _ ContainerSpec) (string, error) {
@@ -168,8 +168,8 @@ func testScope(hardStop bool) contracts.ScopeRecord {
 			WildcardPolicy: "queue_for_admin",
 		},
 		OutOfScope: contracts.OutOfScope{
-			Hosts:     []string{},
-			Paths:     []string{},
+			Hosts:          []string{},
+			Paths:          []string{},
 			DangerousURLs:  []string{},
 			MethodsBlocked: []string{},
 		},
@@ -197,7 +197,7 @@ func testJob() contracts.ScanJob {
 		Tier:         contracts.TierSafeActive,
 		ScopeSHA256:  "abc123",
 		PinnedDNS:    map[string][]string{"example.com": {"93.184.216.34"}},
-		Targets:      []string{"93.184.216.34"},
+		Targets:      []string{"https://93.184.216.34/"},
 	}
 }
 
@@ -874,7 +874,8 @@ func TestRunJobTimeoutRemoveGetsLiveContext(t *testing.T) {
 version: "1.6.10"
 image: "projectdiscovery/httpx"
 image_digest: "sha256:2d5b7a7d8bb4e590da4ad1a1674f9b95db5ab6f69b605d123df7e210ea91a64b"
-command_template: ["-l", "/work/targets.txt", "-json"]
+command_template: ["-json", "{{targets}}"]
+allowed_flags: ["-json"]
 input_type: urls
 timeout_sec: 1
 cpu_limit: "1.0"

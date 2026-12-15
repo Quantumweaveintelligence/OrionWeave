@@ -252,3 +252,40 @@ func TestConntrackDeleteArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderIntelRulesetSecurity(t *testing.T) {
+	spec := testNaabuSpec(t)
+	intelIPs := []netip.Addr{netip.MustParseAddr("104.21.48.1")}
+	targetIPs := []netip.Addr{netip.MustParseAddr("93.184.216.34")}
+
+	rules, err := RenderIntelRuleset(spec, intelIPs, targetIPs)
+	if err != nil {
+		t.Fatalf("RenderIntelRuleset: %v", err)
+	}
+	if !strings.Contains(rules, "ip daddr 93.184.216.34 counter name default_drop_fwd drop") {
+		t.Fatal("expected explicit drop rule for client target IP")
+	}
+	if !strings.Contains(rules, "ip daddr 104.21.48.1 tcp dport 443 counter name allow_intel_fwd accept") {
+		t.Fatal("expected TCP 443 allow rule for pinned intel IP")
+	}
+	if !strings.Contains(rules, "meta nfproto ipv6 counter name default_drop_v6 drop") {
+		t.Fatal("expected IPv6 drop rule")
+	}
+	if !strings.Contains(rules, "antispoof_drop drop") {
+		t.Fatal("expected anti-spoof drop rule")
+	}
+	if strings.Contains(rules, "dnat") {
+		t.Fatal("intel ruleset must not contain dnat rules")
+	}
+
+	// Reject private/metadata/loopback IPs.
+	for _, bad := range []string{"127.0.0.1", "169.254.169.254", "10.0.0.1", "192.168.1.1"} {
+		if _, err := RenderIntelRuleset(spec, []netip.Addr{netip.MustParseAddr(bad)}, targetIPs); err == nil {
+			t.Errorf("expected private/reserved intel IP %s to be rejected", bad)
+		}
+	}
+	// Reject overlap with client target IP.
+	if _, err := RenderIntelRuleset(spec, targetIPs, targetIPs); err == nil {
+		t.Fatal("expected intel IP overlapping client target IP to be rejected")
+	}
+}

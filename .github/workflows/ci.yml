@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -25,11 +25,12 @@ jobs:
           go test -bench=BenchmarkOPAEvaluationMeanLatency -benchmem ./proxy
           go vet ./...
 
-      - name: Python contract & adapter tests + ruff
+      - name: Python contract, adapter & pinning tests + ruff + digest pin check
         run: |
           pip install pydantic jsonschema pytest ruff
-          PYTHONPATH=.:contracts/python:adapters pytest contracts/python/tests adapters/tests -v
-          ruff check contracts adapters
+          PYTHONPATH=.:contracts/python:adapters pytest contracts/python/tests adapters/tests scripts/test_pin_images.py -v
+          ruff check contracts adapters scripts
+          python3 scripts/pin_images.py --tools-dir tools --check
 
   linux-spikes:
     runs-on: ubuntu-latest
@@ -65,16 +66,40 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
 
       - name: Run Linux-gated Go sandbox & nft tests
         timeout-minutes: 5
         run: |
+          set -o pipefail
           nft --version
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP'
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP|TestLinuxReconRealToolsIntegration|TestLinuxReconChainEndToEnd|TestLinuxReconChainRealSandbox|TestLinuxReconNegativeScopeBlocked|TestLinuxRunnerCleanupOnError|TestLinuxRunnerStdinAndStdoutCap' 2>&1 | tee /tmp/linux-spike-tests.log
+
+      - name: Fail if any test was silently skipped
+        run: |
+          if grep -qF -- '--- SKIP' /tmp/linux-spike-tests.log; then
+            echo "ERROR: One or more tests were silently skipped:"
+            grep -F -- '--- SKIP' /tmp/linux-spike-tests.log
+            exit 1
+          fi
+
+      - name: Assert every required test name passed
+        run: |
+          rc=0
+          for name in \
+            TestLinuxReconChainRealSandbox \
+            TestLinuxReconNegativeScopeBlocked \
+            TestLinuxRunnerCleanupOnError \
+            TestLinuxRunnerStdinAndStdoutCap; do
+            if ! grep -qF -- "--- PASS: ${name} (" /tmp/linux-spike-tests.log; then
+              echo "ERROR: ${name} not found as --- PASS in test log"
+              rc=1
+            fi
+          done
+          exit $rc
 
       - name: Ruleset fail-closed self-test (must fail)
         timeout-minutes: 3

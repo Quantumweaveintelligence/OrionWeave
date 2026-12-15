@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -253,12 +254,6 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		return nil, err
 	}
 
-	targets, err := ParseTargets(job.Targets)
-	if err != nil {
-		c.setState(JobStateFailed)
-		return nil, fmt.Errorf("parse targets: %w", err)
-	}
-
 	ports := make([]uint16, len(scope.InScope.Ports))
 	for i, p := range scope.InScope.Ports {
 		if p < 1 || p > 65535 {
@@ -273,10 +268,40 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		rate = 1
 	}
 
-	argv, err := BuildArgv(manifest, targets, ports, rate)
+	var (
+		argv []string
+	)
+	normalizedTargets, err := NormalizeInputTargets(manifest.InputType, job.Targets)
+	if err != nil {
+		c.setState(JobStateFailed)
+		return nil, fmt.Errorf("normalize targets: %w", err)
+	}
+	switch manifest.InputType {
+	case "domains":
+		argv, err = BuildDomainArgv(manifest, job.Targets, ports, rate)
+	case "urls":
+		argv, err = BuildURLArgv(manifest, job.Targets, ports, rate)
+	default:
+		targets, perr := ParseTargets(job.Targets)
+		if perr != nil {
+			c.setState(JobStateFailed)
+			return nil, fmt.Errorf("parse targets: %w", perr)
+		}
+		argv, err = BuildArgv(manifest, targets, ports, rate)
+	}
 	if err != nil {
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("build argv: %w", err)
+	}
+
+	stdinPayload := ""
+	if !hasTemplateTargetSlot(manifest.CommandTemplate) && len(normalizedTargets) > 0 {
+		stdinPayload = strings.Join(normalizedTargets, "\n") + "\n"
+		const maxStdinBytes = 10 << 20
+		if len(stdinPayload) > maxStdinBytes {
+			c.setState(JobStateFailed)
+			return nil, fmt.Errorf("stdin payload %d bytes exceeds %d limit", len(stdinPayload), maxStdinBytes)
+		}
 	}
 
 	windowEnd, err := time.Parse(time.RFC3339, scope.Limits.Window.End)
@@ -422,6 +447,7 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	spec := ContainerSpec{
 		Image:       ImageRef(manifest),
 		Command:     argv,
+		Stdin:       stdinPayload,
 		Env:         buildEnv(manifest),
 		NetworkMode: fmt.Sprintf("container:%s", pauseID),
 		Runtime:     "runsc",

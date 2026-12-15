@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -313,6 +316,155 @@ func TestProxyEndToEndHTTPAndLogRedaction(t *testing.T) {
 	}
 }
 
+func TestProxyStripsHopByHopHeaders(t *testing.T) {
+	ln := newMemListener()
+	gotHeaders := make(chan http.Header, 1)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders <- r.Header.Clone()
+		w.Header().Set("Connection", "X-Response-Secret")
+		w.Header().Set("X-Response-Secret", "drop-me")
+		w.Header().Set("Proxy-Authenticate", "Basic")
+		w.Header().Set("X-Keep", "keep-me")
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:      "job-hop-headers",
+		Tier:       contracts.TierSafeActive,
+		Scope:      testScope(),
+		PinnedDNS:  map[string][]string{"www.example.com": {"127.0.0.1"}},
+		RegoSource: loadRegoSource(t),
+		NowFn:      func() time.Time { return time.Date(2026, 11, 1, 1, 30, 0, 0, time.FixedZone("EST", -5*3600)) },
+		DialFn:     ln.DialContext,
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://www.example.com/", nil)
+	req.Host = "www.example.com"
+	req.Header.Set("Connection", "keep-alive, X-Request-Secret")
+	req.Header.Set("X-Request-Secret", "drop-me")
+	req.Header.Set("Proxy-Authorization", "Basic secret")
+	req.Header.Set("X-Keep", "keep-me")
+	rec := httptest.NewRecorder()
+	p.HandleHTTP(rec, req, "127.0.0.1", 80, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	forwarded := <-gotHeaders
+	for _, name := range []string{"Connection", "Proxy-Authorization", "X-Request-Secret"} {
+		if forwarded.Get(name) != "" {
+			t.Errorf("hop-by-hop request header %s was forwarded: %q", name, forwarded.Get(name))
+		}
+	}
+	if forwarded.Get("X-Keep") != "keep-me" {
+		t.Fatalf("ordinary request header was dropped: %q", forwarded.Get("X-Keep"))
+	}
+	for _, name := range []string{"Connection", "Proxy-Authenticate", "X-Response-Secret"} {
+		if rec.Header().Get(name) != "" {
+			t.Errorf("hop-by-hop response header %s was forwarded: %q", name, rec.Header().Get(name))
+		}
+	}
+	if rec.Header().Get("X-Keep") != "keep-me" {
+		t.Fatalf("ordinary response header was dropped: %q", rec.Header().Get("X-Keep"))
+	}
+}
+
+func TestProxyRejectsWriteMethodsInSafeActive(t *testing.T) {
+	ln := newMemListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:      "job-readonly",
+		Tier:       contracts.TierSafeActive,
+		Scope:      testScope(),
+		PinnedDNS:  map[string][]string{"www.example.com": {"127.0.0.1"}},
+		RegoSource: loadRegoSource(t),
+		NowFn:      func() time.Time { return time.Date(2026, 11, 1, 1, 30, 0, 0, time.FixedZone("EST", -5*3600)) },
+		DialFn:     ln.DialContext,
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "http://www.example.com/items", nil)
+	getReq.Host = "www.example.com"
+	getRec := httptest.NewRecorder()
+	p.HandleHTTP(getRec, getReq, "127.0.0.1", 80, "")
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET expected 200, got %d", getRec.Code)
+	}
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		req := httptest.NewRequest(method, "http://www.example.com/items", strings.NewReader(`{"x":1}`))
+		req.Host = "www.example.com"
+		rec := httptest.NewRecorder()
+		p.HandleHTTP(rec, req, "127.0.0.1", 80, "")
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s in safe-active expected 403, got %d", method, rec.Code)
+		}
+	}
+}
+
+func TestProxyOutOfScopeDeniesZeroHitsAndAudits(t *testing.T) {
+	var hits atomic.Int32
+	ln := newMemListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var events []AuditEvent
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:      "job-oos",
+		Tier:       contracts.TierSafeActive,
+		Scope:      testScope(),
+		PinnedDNS:  map[string][]string{"www.example.com": {"127.0.0.1"}},
+		RegoSource: loadRegoSource(t),
+		NowFn:      func() time.Time { return time.Date(2026, 11, 1, 1, 30, 0, 0, time.FixedZone("EST", -5*3600)) },
+		DialFn:     ln.DialContext,
+		AuditSink: func(e AuditEvent) {
+			mu.Lock()
+			events = append(events, e)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://evil.example.org/secret", nil)
+	req.Host = "evil.example.org"
+	rec := httptest.NewRecorder()
+	p.HandleHTTP(rec, req, "198.51.100.99", 80, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("out-of-scope target expected 403, got %d", rec.Code)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("out-of-scope target received %d hit(s), want 0", hits.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) == 0 || events[len(events)-1].Allowed {
+		t.Fatalf("expected denied audit event recorded, got %+v", events)
+	}
+}
+
 func TestRateLimiterMaxWaitReturns429(t *testing.T) {
 	lim := NewDelayRateLimiter(2, 5, 50*time.Millisecond)
 	if err := lim.Wait(context.Background()); err != nil {
@@ -529,6 +681,185 @@ func TestPassthroughSNICheck(t *testing.T) {
 	_, err = p.VerifySNIMatchesPinnedIP("evil.com", netip.MustParseAddr("1.2.3.4"))
 	if err == nil {
 		t.Fatal("expected unknown SNI in passthrough to be blocked")
+	}
+}
+
+func TestRelayPassthroughCapsBytesAndReportsDirections(t *testing.T) {
+	client, clientApp := net.Pipe()
+	upstream, upstreamApp := net.Pipe()
+	defer client.Close()
+	defer upstream.Close()
+	type relayResult struct {
+		fromClient int64
+		toClient   int64
+		reason     string
+	}
+	done := make(chan relayResult, 1)
+	go func() {
+		fromClient, toClient, reason := relayPassthrough(upstream, client, 16)
+		done <- relayResult{fromClient: fromClient, toClient: toClient, reason: reason}
+	}()
+
+	clientWrite := make(chan error, 1)
+	go func() {
+		_, err := clientApp.Write([]byte("abcdefghijklmnopqrst"))
+		clientWrite <- err
+		_ = clientApp.Close()
+	}()
+
+	gotTarget, readErr := io.ReadAll(upstreamApp)
+	_ = upstreamApp.Close()
+	if readErr != nil {
+		t.Fatalf("read target side: %v", readErr)
+	}
+	select {
+	case <-clientWrite:
+	case <-time.After(time.Second):
+		t.Fatal("client writer did not unblock after the tunnel cap")
+	}
+	result := <-done
+	if string(gotTarget) != "abcdefghijklmnop" {
+		t.Fatalf("target received %q; expected exactly the shared 16-byte tunnel cap", gotTarget)
+	}
+	if result.fromClient != 16 || result.toClient != 0 || result.reason != "passthrough byte cap reached" {
+		t.Fatalf("unexpected relay result: %+v", result)
+	}
+	var audited AuditEvent
+	p := &TransparentProxy{cfg: Config{JobID: "job-byte-cap", NowFn: time.Now, AuditSink: func(event AuditEvent) { audited = event }}}
+	p.auditPassthrough("www.example.com", "127.0.0.1", 443, result.fromClient, result.toClient, result.reason)
+	if audited.BytesFromClient != 16 || audited.BytesToClient != 0 || audited.Reason != "passthrough byte cap reached" {
+		t.Fatalf("unexpected passthrough audit totals: %+v", audited)
+	}
+}
+
+func TestPassthroughRateAndConcurrentLimitsAreEnforced(t *testing.T) {
+	scope := testScope()
+	now := time.Now().UTC()
+	scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+	scope.Limits.Window.End = now.Add(4 * time.Second).Format(time.RFC3339)
+	scope.Limits.MaxRPS = 2
+	scope.Limits.MaxQueueDepth = 4
+	scope.Limits.MaxWaitMS = 5000
+
+	upstream, target := net.Pipe()
+	defer target.Close()
+	go func() { _, _ = io.Copy(io.Discard, target) }()
+	dialed := make(chan time.Time, 1)
+	var dialCalls atomic.Int32
+	var mu sync.Mutex
+	var events []AuditEvent
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:                 "job-passthrough-controls",
+		Tier:                  contracts.TierSafeActive,
+		Scope:                 scope,
+		PinnedDNS:             map[string][]string{"www.example.com": {"127.0.0.1"}},
+		RegoSource:            loadRegoSource(t),
+		NowFn:                 time.Now,
+		Passthrough:           true,
+		PassthroughMaxBytes:   1024,
+		PassthroughMaxTunnels: 1,
+		DialFn: func(context.Context, string, string) (net.Conn, error) {
+			dialCalls.Add(1)
+			dialed <- time.Now()
+			return upstream, nil
+		},
+		AuditSink: func(event AuditEvent) {
+			mu.Lock()
+			events = append(events, event)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+	defer p.Abort()
+
+	// Reserve one rate slot so the tunnel must wait before dialing upstream.
+	if err := p.limiter.Wait(context.Background()); err != nil {
+		t.Fatalf("reserve initial limiter slot: %v", err)
+	}
+	limiterReservedAt := time.Now()
+
+	proxyConn1, toolConn1 := net.Pipe()
+	defer toolConn1.Close()
+	serve1 := make(chan struct{})
+	go func() {
+		p.ServeTransparentTLS(proxyConn1, "127.0.0.1", 443)
+		close(serve1)
+	}()
+	client1 := tls.Client(toolConn1, &tls.Config{ServerName: "www.example.com", InsecureSkipVerify: true})
+	handshake1 := make(chan error, 1)
+	go func() { handshake1 <- client1.Handshake() }()
+
+	deadline := time.After(time.Second)
+	for len(p.tunnelSlots) != 1 {
+		select {
+		case <-deadline:
+			t.Fatal("first tunnel did not acquire the concurrent slot")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	proxyConn2, toolConn2 := net.Pipe()
+	defer toolConn2.Close()
+	serve2 := make(chan struct{})
+	go func() {
+		p.ServeTransparentTLS(proxyConn2, "127.0.0.1", 443)
+		close(serve2)
+	}()
+	client2 := tls.Client(toolConn2, &tls.Config{ServerName: "www.example.com", InsecureSkipVerify: true})
+	go func() { _ = client2.Handshake() }()
+	select {
+	case <-serve2:
+	case <-time.After(time.Second):
+		t.Fatal("second tunnel did not fail fast at the concurrency limit")
+	}
+	if got := dialCalls.Load(); got != 0 {
+		t.Fatalf("upstream dial started before rate slot was available, dial calls=%d", got)
+	}
+
+	var dialAt time.Time
+	select {
+	case dialAt = <-dialed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("rate-limited tunnel never dialed upstream")
+	}
+	if elapsed := dialAt.Sub(limiterReservedAt); elapsed < 300*time.Millisecond {
+		t.Fatalf("passthrough dial ignored the per-job rate limiter: elapsed %v", elapsed)
+	}
+	select {
+	case <-serve1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first tunnel did not stop at the scope-window deadline")
+	}
+	_ = target.Close()
+	_ = client1.Close()
+	select {
+	case <-handshake1:
+	case <-time.After(time.Second):
+		t.Fatal("first client handshake did not finish after tunnel close")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var rejected, auditedTunnel bool
+	for _, event := range events {
+		if !event.Allowed && strings.Contains(event.Reason, "concurrent tunnel limit") {
+			rejected = true
+		}
+		if event.Allowed && event.Port == 443 && event.Reason != "" {
+			auditedTunnel = true
+		}
+	}
+	if !rejected {
+		t.Fatal("concurrent tunnel rejection was not audited")
+	}
+	if !auditedTunnel {
+		t.Fatal("allowed passthrough tunnel was not audited")
+	}
+	if dialAt.IsZero() {
+		t.Fatal("expected upstream dial timestamp")
 	}
 }
 

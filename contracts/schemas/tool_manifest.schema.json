@@ -9,6 +9,7 @@
     "image",
     "image_digest",
     "command_template",
+    "allowed_flags",
     "input_type",
     "timeout_sec",
     "cpu_limit",
@@ -26,7 +27,8 @@
     "image": { "type": "string", "minLength": 1 },
     "image_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
     "command_template": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-    "input_type": { "type": "string", "enum": ["urls", "hosts", "cidr", "openapi", "none"] },
+    "allowed_flags": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^--?[A-Za-z][A-Za-z0-9-]*$" } },
+    "input_type": { "type": "string", "enum": ["urls", "hosts", "domains", "cidr", "openapi", "none"] },
     "timeout_sec": { "type": "integer", "minimum": 1 },
     "cpu_limit": { "type": "string", "minLength": 1 },
     "mem_limit": { "type": "string", "minLength": 1 },
@@ -36,6 +38,8 @@
     "speaks_http": { "type": "boolean" },
     "needs_tls_passthrough": { "type": "boolean" },
     "requires_http2": { "type": "boolean", "default": false },
+    "network_profile": { "type": "string", "enum": ["target", "intel", "offline"], "default": "target" },
+    "intel_hosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "unsupported_reason": { "type": "string" },
     "licence": { "type": "string" }
   }

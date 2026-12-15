@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 )
+
+var validDigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 type Tier string
 
@@ -50,14 +53,15 @@ type OutOfScope struct {
 }
 
 type ScopeRecord struct {
-	Version       string      `json:"version"`
-	EngagementID  string      `json:"engagement_id"`
-	ConsentSHA256 string      `json:"consent_sha256,omitempty"`
-	InScope       InScope     `json:"in_scope"`
-	OutOfScope    OutOfScope  `json:"out_of_scope"`
-	TiersAllowed  []Tier      `json:"tiers_allowed"`
-	Limits        ScopeLimits `json:"limits"`
-	WAF           string      `json:"waf,omitempty"`
+	Version          string      `json:"version"`
+	EngagementID     string      `json:"engagement_id"`
+	ConsentSHA256    string      `json:"consent_sha256,omitempty"`
+	InScope          InScope     `json:"in_scope"`
+	OutOfScope       OutOfScope  `json:"out_of_scope"`
+	TiersAllowed     []Tier      `json:"tiers_allowed"`
+	Limits           ScopeLimits `json:"limits"`
+	WAF              string      `json:"waf,omitempty"`
+	AllowIntelEgress bool        `json:"allow_intel_egress,omitempty"`
 }
 
 // SHA256 returns the hex-encoded SHA-256 digest of the canonical JSON encoding of the ScopeRecord.
@@ -76,6 +80,7 @@ type ToolManifest struct {
 	Image               string   `json:"image" yaml:"image"`
 	ImageDigest         string   `json:"image_digest" yaml:"image_digest"`
 	CommandTemplate     []string `json:"command_template" yaml:"command_template"`
+	AllowedFlags        []string `json:"allowed_flags" yaml:"allowed_flags"`
 	InputType           string   `json:"input_type" yaml:"input_type"`
 	TimeoutSec          int      `json:"timeout_sec" yaml:"timeout_sec"`
 	CPULimit            string   `json:"cpu_limit" yaml:"cpu_limit"`
@@ -86,15 +91,17 @@ type ToolManifest struct {
 	SpeaksHTTP          bool     `json:"speaks_http" yaml:"speaks_http"`
 	NeedsTLSPassthrough bool     `json:"needs_tls_passthrough" yaml:"needs_tls_passthrough"`
 	RequiresHTTP2       bool     `json:"requires_http2,omitempty" yaml:"requires_http2,omitempty"`
+	NetworkProfile      string   `json:"network_profile,omitempty" yaml:"network_profile,omitempty"`
+	IntelHosts          []string `json:"intel_hosts,omitempty" yaml:"intel_hosts,omitempty"`
 	UnsupportedReason   string   `json:"unsupported_reason,omitempty" yaml:"unsupported_reason,omitempty"`
 	Licence             string   `json:"licence,omitempty" yaml:"licence,omitempty"`
 }
 
-// ValidateDigest rejects unpinned or all-zero sha256 digests.
+// ValidateDigest rejects missing, malformed, or all-zero sha256 digests.
 func (m ToolManifest) ValidateDigest() error {
 	const zeroDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-	if m.ImageDigest == "" || m.ImageDigest == zeroDigest {
-		return fmt.Errorf("tool %q has unpinned or placeholder image_digest", m.Name)
+	if !validDigestPattern.MatchString(m.ImageDigest) || m.ImageDigest == zeroDigest {
+		return fmt.Errorf("tool %q has unpinned, malformed, or placeholder image_digest %q", m.Name, m.ImageDigest)
 	}
 	return nil
 }
