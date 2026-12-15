@@ -633,6 +633,19 @@ http.server.HTTPServer(("0.0.0.0",80),H).serve_forever()`,
 }
 
 func (s *testLabSandbox) Teardown(ctx context.Context, jobID string) error {
+	s.captureNftCounters(jobID)
+	return s.LinuxSandbox.Teardown(ctx, jobID)
+}
+
+// RemoveToolRules is called immediately after the runner captures tool output.
+// Capture counters first because RemoveToolRules atomically replaces the setup
+// ruleset, including redirect_cnt, with the drop-only abort ruleset.
+func (s *testLabSandbox) RemoveToolRules(ctx context.Context, jobID, tool string) error {
+	s.captureNftCounters(jobID)
+	return s.LinuxSandbox.RemoveToolRules(ctx, jobID, tool)
+}
+
+func (s *testLabSandbox) captureNftCounters(jobID string) {
 	_, table, _, err := JobNetworkIDs(jobID)
 	if err == nil && !s.countersCaptured {
 		s.countersCaptured = true
@@ -644,7 +657,6 @@ func (s *testLabSandbox) Teardown(ctx context.Context, jobID string) error {
 			s.rulesDump = fmt.Sprintf("nft dump failed: %v: %s", dumpErr, strings.TrimSpace(string(out)))
 		}
 	}
-	return s.LinuxSandbox.Teardown(ctx, jobID)
 }
 
 // startSOOrigDstProxyLoop accepts connections on ln, extracts the original
