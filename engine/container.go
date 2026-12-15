@@ -15,20 +15,25 @@ import (
 
 var rePinnedImageRef = regexp.MustCompile(`^.+@sha256:[a-f0-9]{64}$`)
 
+type capturedOutput struct {
+	data      []byte
+	truncated bool
+}
+
 // DockerContainerRunner implements ContainerRunner using the Docker CLI.
 // It enforces digest-pinned images, dropped capabilities, read-only rootfs,
 // no-new-privileges, explicit memory/CPU/PID limits, and optional stdin piping.
 type DockerContainerRunner struct {
 	mu          sync.Mutex
 	stdins      map[string]string
-	runOutputs  map[string][]byte
+	runOutputs  map[string]capturedOutput
 	stdoutLimit int64
 }
 
 func NewDockerContainerRunner() *DockerContainerRunner {
 	return &DockerContainerRunner{
 		stdins:      make(map[string]string),
-		runOutputs:  make(map[string][]byte),
+		runOutputs:  make(map[string]capturedOutput),
 		stdoutLimit: 4 * 1024 * 1024, // 4 MiB default cap
 	}
 }
@@ -132,13 +137,26 @@ func (r *DockerContainerRunner) Start(ctx context.Context, containerID string) e
 	cmd := exec.CommandContext(ctx, "docker", "start", "-a", "-i", containerID)
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &limitedWriter{w: &stdout, limit: r.stdoutLimit}
-	cmd.Stderr = &limitedWriter{w: &stderr, limit: 64 * 1024}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("docker start -a -i %s failed: %w (stderr: %s)", containerID, err, strings.TrimSpace(stderr.String()))
+	stdoutLW, err := newLimitedWriter(&stdout, r.stdoutLimit)
+	if err != nil {
+		return err
 	}
+	stderrLW, err := newLimitedWriter(&stderr, 64*1024)
+	if err != nil {
+		return err
+	}
+	cmd.Stdout = stdoutLW
+	cmd.Stderr = stderrLW
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("docker start -a -i %s failed: %w (stderr: %s)", containerID, err, formatTruncatedStderr(stderr.String(), stderrLW.truncated))
+	}
+	// cmd.Run waits for stdout/stderr copy goroutines before returning, so reading
+	// stdoutLW.truncated here is race-free.
 	r.mu.Lock()
-	r.runOutputs[containerID] = stdout.Bytes()
+	r.runOutputs[containerID] = capturedOutput{
+		data:      stdout.Bytes(),
+		truncated: stdoutLW.truncated,
+	}
 	r.mu.Unlock()
 	return nil
 }
@@ -163,30 +181,47 @@ func (r *DockerContainerRunner) Wait(ctx context.Context, containerID string) (C
 	return ContainerResult{ExitCode: code}, nil
 }
 
-func (r *DockerContainerRunner) CaptureStdout(ctx context.Context, containerID string, maxBytes int64) ([]byte, error) {
+func (r *DockerContainerRunner) CaptureStdout(ctx context.Context, containerID string, maxBytes int64) ([]byte, bool, error) {
+	if maxBytes < 0 {
+		return nil, false, fmt.Errorf("CaptureStdout maxBytes must be >= 0, got %d", maxBytes)
+	}
+	limit := maxBytes
+	if limit == 0 {
+		limit = r.stdoutLimit
+	}
+
 	r.mu.Lock()
 	cached, ok := r.runOutputs[containerID]
 	delete(r.runOutputs, containerID)
 	r.mu.Unlock()
 	if ok {
-		if maxBytes > 0 && int64(len(cached)) > maxBytes {
-			return cached[:maxBytes], nil
+		out := cached.data
+		trunc := cached.truncated
+		if int64(len(out)) > limit {
+			out = out[:limit]
+			trunc = true
 		}
-		return cached, nil
+		return out, trunc, nil
 	}
 
-	limit := maxBytes
-	if limit <= 0 {
-		limit = r.stdoutLimit
-	}
 	cmd := exec.CommandContext(ctx, "docker", "logs", containerID)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &limitedWriter{w: &stdout, limit: limit}
-	cmd.Stderr = &limitedWriter{w: io.Discard, limit: 64 * 1024}
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("docker logs %s failed: %w (stderr: %s)", containerID, err, strings.TrimSpace(stderr.String()))
+	var stdout bytes.Buffer
+	stdoutLW, err := newLimitedWriter(&stdout, limit)
+	if err != nil {
+		return nil, false, err
 	}
-	return stdout.Bytes(), nil
+	stderrLW, err := newLimitedWriter(io.Discard, 64*1024)
+	if err != nil {
+		return nil, false, err
+	}
+	cmd.Stdout = stdoutLW
+	cmd.Stderr = stderrLW
+	if err := cmd.Run(); err != nil {
+		return nil, false, fmt.Errorf("docker logs %s failed: %w", containerID, err)
+	}
+	// cmd.Run waits for stdout/stderr copy goroutines before returning, so reading
+	// stdoutLW.truncated here is race-free.
+	return stdout.Bytes(), stdoutLW.truncated, nil
 }
 
 func (r *DockerContainerRunner) Remove(ctx context.Context, containerID string) error {
@@ -202,25 +237,51 @@ func (r *DockerContainerRunner) Remove(ctx context.Context, containerID string) 
 	return nil
 }
 
+func formatTruncatedStderr(raw string, truncated bool) string {
+	s := strings.TrimSpace(raw)
+	if truncated {
+		return s + " [stderr truncated]"
+	}
+	return s
+}
+
 type limitedWriter struct {
-	w       io.Writer
-	limit   int64
-	written int64
+	w         io.Writer
+	limit     int64
+	written   int64
+	truncated bool
+}
+
+func newLimitedWriter(w io.Writer, limit int64) (*limitedWriter, error) {
+	if limit < 0 {
+		return nil, fmt.Errorf("limitedWriter limit must be >= 0, got %d", limit)
+	}
+	return &limitedWriter{w: w, limit: limit}, nil
 }
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
+	if l.limit < 0 {
+		return 0, fmt.Errorf("limitedWriter limit must be >= 0, got %d", l.limit)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
 	rem := l.limit - l.written
 	if rem <= 0 {
+		l.truncated = true
 		return len(p), nil
 	}
-	chunk := p
-	if int64(len(chunk)) > rem {
-		chunk = chunk[:rem]
+	if int64(len(p)) > rem {
+		n, err := l.w.Write(p[:rem])
+		l.written += int64(n)
+		if err != nil {
+			// Underlying write error takes precedence over truncation flag.
+			return n, err
+		}
+		l.truncated = true
+		return len(p), nil
 	}
-	n, err := l.w.Write(chunk)
+	n, err := l.w.Write(p)
 	l.written += int64(n)
-	if err != nil {
-		return n, err
-	}
-	return len(p), nil
+	return n, err
 }

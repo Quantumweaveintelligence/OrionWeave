@@ -1172,8 +1172,8 @@ func (r *noopLinuxRunner) Start(_ context.Context, _ string) error { return nil 
 func (r *noopLinuxRunner) Wait(_ context.Context, _ string) (ContainerResult, error) {
 	return ContainerResult{ExitCode: 0}, nil
 }
-func (r *noopLinuxRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, error) {
-	return []byte("{}"), nil
+func (r *noopLinuxRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, bool, error) {
+	return []byte("{}"), false, nil
 }
 func (r *noopLinuxRunner) Remove(_ context.Context, _ string) error {
 	r.removeCalled.Add(1)

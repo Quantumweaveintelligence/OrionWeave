@@ -59,7 +59,7 @@ type ContainerRunner interface {
 	Create(ctx context.Context, spec ContainerSpec) (containerID string, err error)
 	Start(ctx context.Context, containerID string) error
 	Wait(ctx context.Context, containerID string) (ContainerResult, error)
-	CaptureStdout(ctx context.Context, containerID string, maxBytes int64) ([]byte, error)
+	CaptureStdout(ctx context.Context, containerID string, maxBytes int64) (stdout []byte, truncated bool, err error)
 	Remove(ctx context.Context, containerID string) error
 }
 
