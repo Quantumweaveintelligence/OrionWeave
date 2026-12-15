@@ -298,6 +298,15 @@ func TestNftRulesTLSToolsPassthroughNoDNAT(t *testing.T) {
 			if err != nil {
 				t.Fatalf("load %s: %v", tool, err)
 			}
+			if !m.NeedsTLSPassthrough {
+				t.Fatalf("%s manifest must explicitly set needs_tls_passthrough: true", tool)
+			}
+			if m.SpeaksHTTP {
+				t.Fatalf("%s manifest must explicitly set speaks_http: false", tool)
+			}
+
+			// Keep the runtime network fixture, but source both policy switches from
+			// the real manifest so flag mutations are caught by this passthrough test.
 			spec := testHttpxSpec(t)
 			spec.SpeaksHTTP = m.SpeaksHTTP
 			spec.NeedsTLSPassthrough = m.NeedsTLSPassthrough
