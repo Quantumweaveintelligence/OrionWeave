@@ -7,6 +7,18 @@
 
 ## Findings
 
+| Finding ID | Severity | Status | Fix commit | Verification |
+|------------|----------|--------|------------|--------------|
+| VAPT-CMD-01 | LOW | Fixed | `85b242d` | Engine unit tests and CI passed |
+| VAPT-CMD-08 | LOW | Fixed | `85b242d` | Engine controller tests and CI passed |
+| PROXY-VAPT-01 | LOW | Fixed | `85b242d` | Proxy rate/concurrency test and CI passed |
+| PROXY-VAPT-02 | LOW | Fixed | `85b242d` | Proxy byte-cap/audit/deadline tests and CI passed |
+| VAPT-PROXY-HBH | LOW | Fixed | `85b242d` | Hop-by-hop header test and CI passed |
+| VAPT-B4 | LOW | Fixed | `85b242d` | Engine tests and CI passed |
+| VAPT-B5 | LOW | Fixed | `85b242d` | Engine tests and CI passed |
+
+Reviewer fields are omitted from this disposition per the team's direction.
+
 ### VAPT-B1 (MEDIUM, FIXED)
 
 **Image field lacked format validation**  
@@ -57,6 +69,8 @@ Returns `len(p), nil` when capacity exceeded. Callers cannot detect truncation. 
 **Fix:** Added a required per-tool `allowed_flags` manifest field and validate every template flag against it. Go contracts, Python contracts, JSON Schema, and all production manifests carry the allowlist; duplicate or malformed entries are rejected.
 
 **Verification:** `TestManifestAllowedFlagsAreExplicit` and command-builder tests cover accepted flags, unexpected flags, malformed entries, and duplicates.
+**Fix commit:** `85b242d`
+**Verification status:** Passed locally and in CI run [49478613596](https://github.com/Quantumweaveintelligence/OrionWeave/actions/runs/49478613596).
 
 ### VAPT-CMD-08 (LOW)
 
@@ -69,6 +83,8 @@ Stdin previously used `job.Targets` (original values), while argv used normalize
 **Fix:** Added `NormalizeInputTargets`; the controller now builds stdin from the same canonical target values used by command construction.
 
 **Verification:** Controller and normalization tests cover domain case/trailing-dot normalization and URL handling through the production path.
+**Fix commit:** `85b242d`
+**Verification status:** Passed locally and in CI run [49478613596](https://github.com/Quantumweaveintelligence/OrionWeave/actions/runs/49478613596).
 
 ### PROXY-VAPT-01 (LOW)
 
@@ -82,6 +98,8 @@ Stdin previously used `job.Targets` (original values), while argv used normalize
 **Fix:** Passthrough now waits on the shared per-job limiter before OPA evaluation and upstream dialing. OPA, SSRF, and nft rules remain enforced.
 
 **Verification:** `TestPassthroughRateAndConcurrentLimitsAreEnforced` verifies that rate limiting delays dialing and that the concurrent limit rejects excess tunnels. See `docs/threat-model-passthrough-tunnel.md`.
+**Fix commit:** `85b242d`
+**Verification status:** Passed locally and in CI run [49478613596](https://github.com/Quantumweaveintelligence/OrionWeave/actions/runs/49478613596).
 
 ### PROXY-VAPT-02 (LOW)
 
@@ -94,6 +112,8 @@ Stdin previously used `job.Targets` (original values), while argv used normalize
 **Fix:** Each tunnel has a shared total transfer cap, defaulting to 64 MiB, and client/upstream socket deadlines at the scope-window end. The audit event records per-direction byte totals and the completion or cap reason. The proxy also limits concurrent tunnels to 64 by default.
 
 **Verification:** `TestRelayPassthroughCapsBytesAndReportsDirections` checks the shared cap and audit totals; `TestPassthroughRateAndConcurrentLimitsAreEnforced` covers concurrency and scope-window shutdown. See `docs/threat-model-passthrough-tunnel.md`.
+**Fix commit:** `85b242d`
+**Verification status:** Passed locally and in CI run [49478613596](https://github.com/Quantumweaveintelligence/OrionWeave/actions/runs/49478613596).
 
 ### VAPT-PROXY-HBH (LOW)
 
@@ -105,6 +125,8 @@ Request and response forwarding previously passed hop-by-hop headers through, in
 **Fix:** Request and response forwarding now strips the standard hop-by-hop headers and any additional headers named by `Connection`.
 
 **Verification:** `TestProxyStripsHopByHopHeaders` covers standard and connection-nominated headers in both directions.
+**Fix commit:** `85b242d`
+**Verification status:** Passed locally and in CI run [49478613596](https://github.com/Quantumweaveintelligence/OrionWeave/actions/runs/49478613596).
 
 ### VAPT-B4 (LOW)
 
@@ -112,7 +134,12 @@ Request and response forwarding previously passed hop-by-hop headers through, in
 **CWE:** CWE-561 (Dead Code)  
 **Location:** `engine/recon_runner.go:60-88`
 
-`buildStepCommand` exists but production `RunStep` does not call it. Command building happens in `controller.go:278-302`. Tests using `buildStepCommand` validate a different path than production.
+The unused alternate command-building helper and tests previously validated a path not used by production.
+
+**Fix:** Removed the unused `buildStepCommand` helper and its tests.
+
+**Fix commit:** `85b242d`
+**Verification status:** Engine tests passed locally and in CI run [49478613596](https://github.com/Quantumweaveintelligence/OrionWeave/actions/runs/49478613596).
 
 ### VAPT-B5 (LOW)
 
@@ -120,11 +147,16 @@ Request and response forwarding previously passed hop-by-hop headers through, in
 **CWE:** CWE-1041 (Use of Redundant Code)  
 **Location:** `engine/controller.go:292-298` and `engine/recon_runner.go:77-83`
 
-Identical detection loop in both files. The recon_runner copy is dead in production (see B4).
+Target-slot detection was duplicated between the controller and the unused command-builder path.
+
+**Fix:** Removed the duplicate helper with the unused command-builder path.
+
+**Fix commit:** `85b242d`
+**Verification status:** Engine tests passed locally and in CI run [49478613596](https://github.com/Quantumweaveintelligence/OrionWeave/actions/runs/49478613596).
 
 ## LOW-finding remediation tracker
 
-The seven LOW findings below are being fixed in code. No individual owners or accepted-risk decisions are assigned.
+The seven LOW findings below are fixed in code. No individual owners or accepted-risk decisions are assigned.
 
 | Finding | Remediation | Status |
 |---------|-------------|--------|
