@@ -91,6 +91,7 @@ func startNucleiFixtureServer(t *testing.T, jobID string) (string, func() []fixt
 import http.server, json, time
 LOG = "/log/hits.jsonl"
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def _rec(self):
         rec = {"ts": time.time(), "path": self.path.split("?", 1)[0], "host": self.headers.get("Host", "")}
@@ -101,12 +102,16 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/ow-redirect-hop"):
             self.send_response(302)
             self.send_header("Location", "/ow-redirect-dest")
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        body = b"ok\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(b"ok\n")
+        if self.command != "HEAD":
+            self.wfile.write(body)
     do_POST = do_GET
     do_HEAD = do_GET
     do_PUT = do_GET

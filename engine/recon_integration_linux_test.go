@@ -737,6 +737,9 @@ func serveProxyConn(c net.Conn, tp *proxy.TransparentProxy, origIP string, origP
 		rec := httptest.NewRecorder()
 		tp.HandleHTTP(rec, req, origIP, origPort, "")
 		resp := rec.Result()
+		if resp.ContentLength < 0 && len(resp.TransferEncoding) == 0 && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
+			resp.ContentLength = int64(rec.Body.Len())
+		}
 		_ = resp.Write(c)
 		_ = resp.Body.Close()
 		if req.Close || resp.Close {
