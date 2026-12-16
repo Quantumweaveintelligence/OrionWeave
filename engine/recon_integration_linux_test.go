@@ -723,6 +723,8 @@ func startProductionProxyLoop(odl *OriginalDstListener, tp *proxy.TransparentPro
 
 func serveProxyConn(c net.Conn, tp *proxy.TransparentProxy, origIP string, origPort int, stats *proxyLoopStats) {
 	defer c.Close()
+	untrack := tp.TrackInterceptedConnection(c)
+	defer untrack()
 	br := bufio.NewReader(c)
 	for {
 		req, err := http.ReadRequest(br)
@@ -827,6 +829,12 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create proxy: %v", err)
 	}
+	if err := ctrl.SetProxyTrafficMonitor(tp); err != nil {
+		t.Fatalf("wire proxy traffic monitor: %v", err)
+	}
+	if err := ctrl.SetProxyCACertPEM(tp.CACertPEM()); err != nil {
+		t.Fatalf("wire proxy CA trust: %v", err)
+	}
 
 	proxyStats := &proxyLoopStats{}
 	startProductionProxyLoop(odl, tp, proxyStats)
@@ -848,6 +856,9 @@ func TestLinuxReconChainRealSandbox(t *testing.T) {
 	// Evidence (a): httpx produced URL output.
 	if len(out.URLs) == 0 {
 		t.Fatal("httpx produced no URLs in JSONL output")
+	}
+	if out.ProxyTraffic.InterceptedConnections == 0 || out.ProxyTraffic.PassthroughConnections != 0 {
+		t.Fatalf("job result does not prove intercepted-only proxy path: %+v", out.ProxyTraffic)
 	}
 
 	// Evidence (b): proxy recorded allowed audit events.
@@ -1334,4 +1345,33 @@ func TestLinuxTLSToolsPassthroughIntegration(t *testing.T) {
 			t.Fatalf("testssl output missing deterministic TLS1_2/TLS1_3/cert_trust finding: %+v", findings[:min(len(findings), 10)])
 		}
 	})
+}
+
+// TestLinuxCreateNetnsColdPausePull exercises CreateNetns against a real cold
+// pause-image pull. Opt-in because it removes the local pause image and needs
+// network access to pull it back.
+func TestLinuxCreateNetnsColdPausePull(t *testing.T) {
+	if os.Getenv("ORIONWEAVE_TEST_COLD_PAUSE_PULL") != "1" {
+		t.Skip("set ORIONWEAVE_TEST_COLD_PAUSE_PULL=1 to run real cold pause-image pull test")
+	}
+	requireRealSandboxDepsOrFatal(t)
+	ctx := context.Background()
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "cold-pull.lock")
+	jobID := "cold-pull-01"
+	t.Cleanup(func() { _ = sb.Teardown(ctx, jobID) })
+
+	// Best-effort removal so docker run must pull the pause image and emit pull
+	// diagnostics while returning the container ID.
+	_ = exec.CommandContext(ctx, "docker", "rmi", "-f", sb.PauseImage).Run()
+
+	pauseID, err := sb.CreateNetns(ctx, jobID)
+	if err != nil {
+		t.Fatalf("CreateNetns with cold pause image failed: %v", err)
+	}
+	parsedID, err := parseContainerID(pauseID)
+	if err != nil || parsedID != pauseID {
+		t.Fatalf("CreateNetns returned invalid pause container ID %q (err=%v)", pauseID, err)
+	}
 }

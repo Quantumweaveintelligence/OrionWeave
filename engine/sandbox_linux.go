@@ -22,24 +22,24 @@ import (
 )
 
 const (
-	defaultLockPath   = "/run/orionweave/job.lock"
-	defaultJobSubnet  = "172.31.0.0/24"
-	defaultGatewayIP  = "172.31.0.1"
-	defaultPauseIP    = "172.31.0.3"
-	defaultPauseImage = "alpine:3.21"
+	defaultLockPath    = "/run/orionweave/job.lock"
+	defaultJobSubnet   = "172.31.0.0/24"
+	defaultGatewayIP   = "172.31.0.1"
+	defaultPauseIP     = "172.31.0.3"
+	defaultPauseImage  = "alpine:3.21"
 	defaultDNSStubPort = 5353
-	minProxyUID       = 10100
-	maxProxyUID       = 10999
+	minProxyUID        = 10100
+	maxProxyUID        = 10999
 )
 
 type jobState struct {
-	jobID     string
-	netName   string
-	pauseID   string
-	pausePID  int
-	spec      NftRuleSpec
-	dnsStub   *proxy.PinnedDNSStub
-	lock      *JobLock
+	jobID    string
+	netName  string
+	pauseID  string
+	pausePID int
+	spec     NftRuleSpec
+	dnsStub  *proxy.PinnedDNSStub
+	lock     *JobLock
 }
 
 // LinuxSandbox implements Sandbox using dedicated per-job Docker bridges,
@@ -205,20 +205,11 @@ func (s *LinuxSandbox) CreateNetns(ctx context.Context, jobID string) (string, e
 
 	// Start pinned pause container with explicit IPv4 (--ip) on the dedicated job bridge.
 	pauseName := "ow-pause-" + strings.TrimPrefix(bridge, "ow-br-")
-	out, err := exec.CommandContext(ctx, "docker", "run", "-d", "--rm",
-		"--name", pauseName,
-		"--network", netName,
-		"--ip", s.PauseIP.String(),
-		"--label", "orionweave.job="+jobID,
-		"--label", "orionweave.role=pause",
-		s.PauseImage, "sleep", "3600",
-	).CombinedOutput()
+	pauseID, err := s.startPauseContainer(ctx, pauseName, netName, jobID)
 	if err != nil {
-		_ = exec.Command("docker", "network", "rm", netName).Run()
 		_ = lock.Release()
-		return "", fmt.Errorf("start pause container: %w (%s)", err, strings.TrimSpace(string(out)))
+		return "", err
 	}
-	pauseID := strings.TrimSpace(string(out))
 
 	pidOut, err := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Pid}}", pauseID).Output()
 	pausePID := 0
@@ -677,4 +668,48 @@ func findHostVeth(ifIndex string) string {
 		}
 	}
 	return ""
+}
+
+func (s *LinuxSandbox) startPauseContainer(ctx context.Context, pauseName, netName, jobID string) (string, error) {
+	cmd := exec.CommandContext(ctx, "docker", "run", "-d", "--rm",
+		"--name", pauseName,
+		"--network", netName,
+		"--ip", s.PauseIP.String(),
+		"--label", "orionweave.job="+jobID,
+		"--label", "orionweave.role=pause",
+		s.PauseImage, "sleep", "3600",
+	)
+	var pauseStdout, pauseStderr bytes.Buffer
+	cmd.Stdout = &pauseStdout
+	cmd.Stderr = &pauseStderr
+	if err := cmd.Run(); err != nil {
+		_ = exec.Command("docker", "network", "rm", netName).Run()
+		return "", fmt.Errorf("start pause container: %w (%s)", err, strings.TrimSpace(pauseStderr.String()))
+	}
+	// Keep stderr separate: docker run can pull the pause image here, and
+	// CombinedOutput would append its progress text to the container ID.
+	pauseID, err := parseContainerID(pauseStdout.String())
+	if err != nil {
+		_ = exec.Command("docker", "rm", "-f", pauseName).Run()
+		_ = exec.Command("docker", "network", "rm", netName).Run()
+		return "", fmt.Errorf("start pause container: %w", err)
+	}
+	return pauseID, nil
+}
+
+func parseContainerID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", errors.New("returned an empty container ID")
+	}
+	if len(id) < 12 || len(id) > 64 {
+		return "", fmt.Errorf("returned invalid container ID length %d", len(id))
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return "", fmt.Errorf("returned non-hex container ID %q", id)
+		}
+	}
+	return id, nil
 }

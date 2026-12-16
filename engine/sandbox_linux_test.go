@@ -1336,3 +1336,141 @@ func TestLinuxControllerVerifyCleanRecoveryWithRealFlock(t *testing.T) {
 		t.Fatalf("VerifyClean after recovery: %v", err)
 	}
 }
+
+func TestParseContainerID(t *testing.T) {
+	id64 := strings.Repeat("a1b2c3d4", 8)
+	cases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "valid_64", raw: id64 + "\n", want: id64},
+		{name: "valid_12", raw: "  0123456789ab\r\n", want: "0123456789ab"},
+		{name: "empty", raw: "  \n", wantErr: true},
+		{name: "too_short", raw: "0123456789a", wantErr: true},
+		{name: "too_long", raw: id64 + "0", wantErr: true},
+		{name: "non_hex", raw: "zzzzzzzzzzzz", wantErr: true},
+		{name: "multiline_pull_output", raw: "Unable to find image 'alpine:3.21' locally\n" + id64 + "\n", wantErr: true},
+		{name: "trailing_extra_line", raw: id64 + "\nextra\n", wantErr: true},
+		{name: "internal_whitespace", raw: "012345 6789ab", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseContainerID(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseContainerID(%q) succeeded with %q, want error", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseContainerID(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("parseContainerID(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLinuxCreateNetnsPauseIDShim(t *testing.T) {
+	id64 := strings.Repeat("deadbeef", 8)
+	cases := []struct {
+		name          string
+		runStdout     string
+		runStderr     string
+		wantID        string
+		wantErr       bool
+		wantCleanupRm bool
+	}{
+		{
+			name:      "stderr_pull_noise_clean_id",
+			runStdout: id64 + "\n",
+			runStderr: "Unable to find image 'alpine:3.21' locally\n3.21: Pulling from library/alpine\n",
+			wantID:    id64,
+		},
+		{
+			name:          "empty_stdout_fails_and_cleans_up",
+			runStdout:     "\n",
+			runStderr:     "pull output only\n",
+			wantErr:       true,
+			wantCleanupRm: true,
+		},
+		{
+			name:          "multiline_stdout_fails_and_cleans_up",
+			runStdout:     "3.21: Pulling from library/alpine\n" + id64 + "\n",
+			wantErr:       true,
+			wantCleanupRm: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			logPath := filepath.Join(binDir, "docker.log")
+			outFile := filepath.Join(binDir, "run.out")
+			errFile := filepath.Join(binDir, "run.err")
+			if err := os.WriteFile(outFile, []byte(tc.runStdout), 0o600); err != nil {
+				t.Fatalf("write run.out: %v", err)
+			}
+			if err := os.WriteFile(errFile, []byte(tc.runStderr), 0o600); err != nil {
+				t.Fatalf("write run.err: %v", err)
+			}
+			shim := fmt.Sprintf(`#!/bin/sh
+echo "$*" >> %q
+case "$1" in
+  network)
+    exit 0
+    ;;
+  run)
+    cat %q
+    cat %q >&2
+    exit 0
+    ;;
+  inspect)
+    echo 0
+    exit 0
+    ;;
+  rm)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`, logPath, outFile, errFile)
+			shimPath := filepath.Join(binDir, "docker")
+			if err := os.WriteFile(shimPath, []byte(shim), 0o700); err != nil {
+				t.Fatalf("write docker shim: %v", err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			sb := NewLinuxSandbox()
+			gotID, err := sb.startPauseContainer(context.Background(), "ow-pause-shim01", "ow-net-shim01", "shim-pause-01")
+			logBytes, _ := os.ReadFile(logPath)
+			logText := string(logBytes)
+
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("startPauseContainer succeeded with %q, want error", gotID)
+				}
+				if tc.wantCleanupRm {
+					if !strings.Contains(logText, "rm -f ow-pause-shim01") || !strings.Contains(logText, "network rm ow-net-shim01") {
+						t.Fatalf("expected pause container and network cleanup, got:\n%s", logText)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("startPauseContainer unexpected error: %v\nlog:\n%s", err, logText)
+			}
+			if gotID != tc.wantID {
+				t.Fatalf("startPauseContainer pauseID = %q, want %q", gotID, tc.wantID)
+			}
+			if strings.Contains(logText, "rm -f") || strings.Contains(logText, "network rm") {
+				t.Fatalf("unexpected cleanup on valid pause ID:\n%s", logText)
+			}
+		})
+	}
+}
