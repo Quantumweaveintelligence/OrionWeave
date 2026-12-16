@@ -322,7 +322,7 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 	jobID := "acc-nuclei-1"
 	t.Cleanup(func() { _ = baseSB.Teardown(context.Background(), jobID) })
 	sb := &nucleiAcceptanceSandbox{LinuxSandbox: baseSB, t: t}
-	runner := NewDockerContainerRunner()
+	runner := &diagnosticContainerRunner{DockerContainerRunner: NewDockerContainerRunner(), t: t}
 	ctrl := NewJobController(sb, runner, loader, proxyPort)
 	if err := ctrl.Start(ctx); err != nil {
 		t.Fatalf("controller start: %v", err)
@@ -391,17 +391,18 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 		Targets:      []string{"http://172.31.0.2"},
 	}
 
-	_, _ = ctrl.RunJob(ctx, job, scope)
+	res, runErr := ctrl.RunJob(ctx, job, scope)
+	t.Logf("RunJob finished: err=%v res=%+v", runErr, res)
 
 	sb.mu.Lock()
 	fn := sb.readHits
 	sb.mu.Unlock()
 	if fn == nil {
-		t.Fatal("fixture server never started on job bridge")
+		t.Fatalf("fixture server never started on job bridge (RunJob err=%v)", runErr)
 	}
 	hits := fn()
 	if len(hits) == 0 {
-		t.Fatal("fixture target recorded zero HTTP requests from Nuclei")
+		t.Fatalf("fixture target recorded zero HTTP requests from Nuclei (RunJob err=%v)", runErr)
 	}
 
 	var timestamps []time.Time
