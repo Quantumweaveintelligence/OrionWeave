@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-var rePinnedImageRef = regexp.MustCompile(`^.+@sha256:[a-f0-9]{64}$`)
+var rePinnedImageRef = regexp.MustCompile(`^(.+@)?sha256:[a-f0-9]{64}$`)
 
 type capturedOutput struct {
 	data      []byte
@@ -46,8 +46,8 @@ func NewDockerContainerRunner() *DockerContainerRunner {
 }
 
 func buildDockerCreateArgs(spec ContainerSpec) ([]string, error) {
-	if !rePinnedImageRef.MatchString(spec.Image) {
-		return nil, fmt.Errorf("refusing unpinned container image %q (must be image@sha256:<64 hex>)", spec.Image)
+	if !rePinnedImageRef.MatchString(spec.Image) || strings.HasSuffix(spec.Image, zeroImageDigest) {
+		return nil, fmt.Errorf("refusing unpinned container image %q (must be image@sha256:<64 hex> or sha256:<64 hex>)", spec.Image)
 	}
 	if spec.NetworkMode == "" {
 		return nil, fmt.Errorf("NetworkMode is required (must be container:<pauseID> or none)")
