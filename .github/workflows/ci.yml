@@ -25,6 +25,12 @@ jobs:
           go test -bench=BenchmarkOPAEvaluationMeanLatency -benchmem ./proxy
           go vet ./...
 
+      - name: Proxy target limiter and abort race gate
+        timeout-minutes: 8
+        run: |
+          go test -race -count=10 -timeout 7m ./proxy -run '^(TestTargetRateLimiterSeparatesTargetsAndCapsBucketAtOne|TestTargetRateLimitIPKeyNormalization|TestTargetRateLimiterAbortReleasesWaiters|TestTargetRateLimiterBoundsBucketMap|TestRateLimiterQueueFull|TestRateLimiterMaxWaitReturns429)$'
+          go test -race -count=1 -timeout 7m ./proxy -run '^(TestProxyTargetRateBoundAtFixtureAcrossRatesConcurrencyAndRedirects|TestProxyHTTPSRateLimitsRequestsInsideOneTLSConnection|TestTransparentTLSDoesNotNegotiateHTTP2|TestAbortKillsActiveConnectionsQuickly)$'
+
       - name: Python contract, adapter & pinning tests + ruff + digest pin check
         run: |
           pip install pydantic jsonschema pytest ruff
