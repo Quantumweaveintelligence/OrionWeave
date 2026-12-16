@@ -5,8 +5,8 @@ image: "orionweave/nuclei"
 # NOT reproducible across machines. Preflight verifies the runtime Docker .Id
 # matches image_id and launches the container by that verified sha256 ID.
 # Update both fields when CI builds and publishes the image.
-image_digest: "sha256:f49ee5f0146779952344da6c915799f189fcc525aa508b0004a3ad518326678f"  # source-tag: v3.11.1 (provisional local)
-image_id: "sha256:f49ee5f0146779952344da6c915799f189fcc525aa508b0004a3ad518326678f"  # local Docker .Id
+image_digest: "sha256:5314a61bf4d57ecc4d1dd8e65fe4030633045f53e5899c8079413e195773e5ce"  # source-tag: v3.11.1 (provisional local)
+image_id: "sha256:5314a61bf4d57ecc4d1dd8e65fe4030633045f53e5899c8079413e195773e5ce"  # local Docker .Id
 # Policy rationale:
 #   - HTTP-only (-type=http, ssl dropped): Nuclei ssl templates open raw TLS
 #     connections (passthrough), which violate the interception guard and bypass
