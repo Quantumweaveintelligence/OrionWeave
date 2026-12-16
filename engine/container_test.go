@@ -129,6 +129,29 @@ func TestProxyCACertificateIsMountedReadOnlyAndValidated(t *testing.T) {
 	if err := validateProxyCACertPEM([]byte("not a certificate")); err == nil {
 		t.Fatal("invalid proxy CA certificate was accepted")
 	}
+
+	// Verified local Docker .Id (bare sha256:<64 hex>) must be accepted as immutable.
+	bare := spec
+	bare.Image = "sha256:" + strings.Repeat("b", 64)
+	if _, err := buildDockerCreateArgs(bare); err != nil {
+		t.Fatalf("expected bare sha256 image ID to be accepted: %v", err)
+	}
+
+	// Unpinned tags, short hashes, and all-zero digests must fail closed.
+	for _, badImg := range []string{
+		"orionweave/nuclei:3.11.1",
+		"orionweave/nuclei:latest",
+		"orionweave/nuclei",
+		"sha256:abcd",
+		"sha256:" + strings.Repeat("0", 64),
+		"orionweave/nuclei@sha256:" + strings.Repeat("0", 64),
+	} {
+		badSpec := spec
+		badSpec.Image = badImg
+		if _, err := buildDockerCreateArgs(badSpec); err == nil {
+			t.Fatalf("expected unpinned/zero image %q to be rejected", badImg)
+		}
+	}
 }
 
 func fileMode(path string) os.FileMode {
