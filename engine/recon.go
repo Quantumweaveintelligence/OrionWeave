@@ -107,14 +107,15 @@ type ReconStepResult struct {
 
 // ReconStepOutput holds structured discoveries returned by a tool step adapter.
 type ReconStepOutput struct {
-	Domains     []string
-	ResolvedIPs map[string][]string // domain -> IP strings
-	CNAMEs      map[string][]string // domain -> CNAME targets
-	SharedCDNs  map[string]bool     // ip -> true if shared CDN
-	OpenPorts   map[string][]int    // ip -> open ports
-	CertSANs    []string
-	URLs        []string
-	Obs         []contracts.Observation
+	Domains      []string
+	ResolvedIPs  map[string][]string // domain -> IP strings
+	CNAMEs       map[string][]string // domain -> CNAME targets
+	SharedCDNs   map[string]bool     // ip -> true if shared CDN
+	OpenPorts    map[string][]int    // ip -> open ports
+	CertSANs     []string
+	URLs         []string
+	Obs          []contracts.Observation
+	ProxyTraffic contracts.ProxyTrafficStats `json:"proxy_traffic"`
 }
 
 // ScopeGate evaluates whether a discovered asset is allowed under the engagement scope.

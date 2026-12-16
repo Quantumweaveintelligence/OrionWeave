@@ -3,9 +3,14 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -27,6 +32,7 @@ type DockerContainerRunner struct {
 	mu          sync.Mutex
 	stdins      map[string]string
 	runOutputs  map[string]capturedOutput
+	mountFiles  map[string][]string
 	stdoutLimit int64
 }
 
@@ -34,6 +40,7 @@ func NewDockerContainerRunner() *DockerContainerRunner {
 	return &DockerContainerRunner{
 		stdins:      make(map[string]string),
 		runOutputs:  make(map[string]capturedOutput),
+		mountFiles:  make(map[string][]string),
 		stdoutLimit: 4 * 1024 * 1024, // 4 MiB default cap
 	}
 }
@@ -84,6 +91,18 @@ func buildDockerCreateArgs(spec ContainerSpec) ([]string, error) {
 	if spec.TmpfsSize != "" {
 		args = append(args, "--tmpfs", "/tmp:size="+spec.TmpfsSize)
 	}
+	for _, mount := range spec.Mounts {
+		if !mount.ReadOnly || mount.Target != "/etc/orionweave/ca.pem" {
+			return nil, fmt.Errorf("only the read-only proxy CA mount at /etc/orionweave/ca.pem is allowed")
+		}
+		if !filepath.IsAbs(mount.Source) || strings.ContainsAny(mount.Source, ",\r\n") {
+			return nil, fmt.Errorf("invalid proxy CA mount source %q", mount.Source)
+		}
+		if info, err := os.Stat(mount.Source); err != nil || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("proxy CA mount source %q is not a regular file", mount.Source)
+		}
+		args = append(args, "--mount", fmt.Sprintf("type=bind,src=%s,dst=%s,readonly", filepath.Clean(mount.Source), mount.Target))
+	}
 	for k, v := range spec.Env {
 		args = append(args, "-e", k+"="+v)
 	}
@@ -95,7 +114,66 @@ func buildDockerCreateArgs(spec ContainerSpec) ([]string, error) {
 	return args, nil
 }
 
+func validateProxyCACertPEM(certPEM []byte) error {
+	block, rest := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+		return fmt.Errorf("proxy CA must contain exactly one PEM certificate")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("parse proxy CA certificate: %w", err)
+	}
+	if !cert.IsCA || !cert.BasicConstraintsValid || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return fmt.Errorf("proxy certificate is not a valid CA certificate")
+	}
+	return nil
+}
+
+func writeProxyCACertTempFile(certPEM []byte) (string, error) {
+	if err := validateProxyCACertPEM(certPEM); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp("", "orionweave-proxy-ca-*.pem")
+	if err != nil {
+		return "", fmt.Errorf("create proxy CA temp file: %w", err)
+	}
+	path := f.Name()
+	cleanup := func(err error) (string, error) {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		return cleanup(fmt.Errorf("set proxy CA file mode: %w", err))
+	}
+	if _, err := f.Write(certPEM); err != nil {
+		return cleanup(fmt.Errorf("write proxy CA file: %w", err))
+	}
+	if err := f.Sync(); err != nil {
+		return cleanup(fmt.Errorf("sync proxy CA file: %w", err))
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("close proxy CA file: %w", err)
+	}
+	return path, nil
+}
+
 func (r *DockerContainerRunner) Create(ctx context.Context, spec ContainerSpec) (string, error) {
+	caPath := ""
+	if len(spec.ProxyCACertPEM) > 0 {
+		var err error
+		caPath, err = writeProxyCACertTempFile(spec.ProxyCACertPEM)
+		if err != nil {
+			return "", err
+		}
+		defer func() {
+			if caPath != "" {
+				_ = os.Remove(caPath)
+			}
+		}()
+		spec.Mounts = append(spec.Mounts, ContainerMount{Source: caPath, Target: "/etc/orionweave/ca.pem", ReadOnly: true})
+	}
 	args, err := buildDockerCreateArgs(spec)
 	if err != nil {
 		return "", err
@@ -111,11 +189,15 @@ func (r *DockerContainerRunner) Create(ctx context.Context, spec ContainerSpec) 
 	if id == "" {
 		return "", fmt.Errorf("docker create returned empty container ID")
 	}
+	r.mu.Lock()
 	if spec.Stdin != "" {
-		r.mu.Lock()
 		r.stdins[id] = spec.Stdin
-		r.mu.Unlock()
 	}
+	if caPath != "" {
+		r.mountFiles[id] = append(r.mountFiles[id], caPath)
+		caPath = "" // Remove deletes it only after Docker has unmounted it.
+	}
+	r.mu.Unlock()
 	return id, nil
 }
 
@@ -225,14 +307,20 @@ func (r *DockerContainerRunner) CaptureStdout(ctx context.Context, containerID s
 }
 
 func (r *DockerContainerRunner) Remove(ctx context.Context, containerID string) error {
-	r.mu.Lock()
-	delete(r.stdins, containerID)
-	delete(r.runOutputs, containerID)
-	r.mu.Unlock()
-
 	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", containerID)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("docker rm -f %s failed: %w (%s)", containerID, err, strings.TrimSpace(string(out)))
+	}
+	r.mu.Lock()
+	delete(r.stdins, containerID)
+	delete(r.runOutputs, containerID)
+	files := append([]string(nil), r.mountFiles[containerID]...)
+	delete(r.mountFiles, containerID)
+	r.mu.Unlock()
+	for _, path := range files {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove mounted proxy CA file: %w", err)
+		}
 	}
 	return nil
 }

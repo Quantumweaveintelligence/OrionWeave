@@ -104,6 +104,7 @@ type ToolManifest struct {
 	Version             string   `json:"version" yaml:"version"`
 	Image               string   `json:"image" yaml:"image"`
 	ImageDigest         string   `json:"image_digest" yaml:"image_digest"`
+	ImageID             string   `json:"image_id,omitempty" yaml:"image_id,omitempty"`
 	CommandTemplate     []string `json:"command_template" yaml:"command_template"`
 	AllowedFlags        []string `json:"allowed_flags" yaml:"allowed_flags"`
 	InputType           string   `json:"input_type" yaml:"input_type"`

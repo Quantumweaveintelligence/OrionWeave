@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -74,6 +77,66 @@ func TestBuildDockerCreateArgsHardening(t *testing.T) {
 			t.Errorf("expected disallowed NetworkMode %q to be rejected", netMode)
 		}
 	}
+}
+
+func TestProxyCACertificateIsMountedReadOnlyAndValidated(t *testing.T) {
+	certPEM := testProxyCACertPEM(t)
+	path, err := writeProxyCACertTempFile(certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, certPEM) {
+		t.Fatal("mounted CA temp file contents differ from the proxy CA")
+	}
+	if runtime.GOOS != "windows" {
+		if runtimeMode := fileMode(path); runtimeMode.Perm() != 0o644 {
+			t.Fatalf("proxy CA mode=%#o, want 0644 so the unprivileged tool can read it", runtimeMode.Perm())
+		}
+	}
+
+	spec := ContainerSpec{
+		Image:          "projectdiscovery/nuclei@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Command:        []string{"-silent", "-jsonl"},
+		NetworkMode:    "container:pause-abc",
+		ProxyCACertPEM: certPEM,
+	}
+	spec.Mounts = []ContainerMount{{Source: path, Target: "/etc/orionweave/ca.pem", ReadOnly: true}}
+	args, err := buildDockerCreateArgs(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "type=bind,src="+filepath.Clean(path)+",dst=/etc/orionweave/ca.pem,readonly") {
+		t.Fatalf("proxy CA is not mounted read-only at the expected path: %q", joined)
+	}
+
+	for _, bad := range []ContainerMount{
+		{Source: path, Target: "/etc/orionweave/ca.pem", ReadOnly: false},
+		{Source: path, Target: "/etc/ssl/certs/ca.pem", ReadOnly: true},
+	} {
+		invalid := spec
+		invalid.Mounts = []ContainerMount{bad}
+		if _, err := buildDockerCreateArgs(invalid); err == nil {
+			t.Fatalf("invalid proxy CA mount was accepted: %+v", bad)
+		}
+	}
+	if err := validateProxyCACertPEM([]byte("not a certificate")); err == nil {
+		t.Fatal("invalid proxy CA certificate was accepted")
+	}
+}
+
+func fileMode(path string) os.FileMode {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.Mode()
 }
 
 type failingWriter struct {

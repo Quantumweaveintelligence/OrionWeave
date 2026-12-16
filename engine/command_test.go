@@ -367,6 +367,17 @@ func TestCheckAllowedFlags_ExactPinning(t *testing.T) {
 		t.Fatalf("expected pinned flags to pass: %v", err)
 	}
 
+	// Single-dash flags and exact comma-separated policy lists are valid pins.
+	listFlags := []string{
+		"-type=http,ssl",
+		"-exclude-type=code,file,headless,javascript",
+		"-tags=cve,misconfig,exposure,ssl,tech",
+		"-exclude-tags=dos,fuzz,intrusive",
+	}
+	if err := checkAllowedFlags(listFlags, listFlags); err != nil {
+		t.Fatalf("expected single-dash comma-list pins to pass: %v", err)
+	}
+
 	cases := []struct {
 		name     string
 		template []string
@@ -381,6 +392,9 @@ func TestCheckAllowedFlags_ExactPinning(t *testing.T) {
 		{"dot-dot in allowed pinned value rejected", []string{"--json_out=.."}, []string{"--json_out=.."}},
 		{"slash in allowed pinned value rejected", []string{"--json_out=/tmp/x"}, []string{"--json_out=/tmp/x"}},
 		{"colon in allowed pinned value rejected", []string{"--https_tunnel=http:x"}, []string{"--https_tunnel=http:x"}},
+		{"single-dash comma-list space-separated rejected", []string{"-tags", "cve,misconfig"}, []string{"-tags=cve,misconfig"}},
+		{"single-dash repeated tags rejected", []string{"-tags=cve,misconfig", "-tags=intrusive"}, []string{"-tags=cve,misconfig", "-tags=intrusive"}},
+		{"empty comma-list item rejected", []string{"-tags=cve,,intrusive"}, []string{"-tags=cve,,intrusive"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
