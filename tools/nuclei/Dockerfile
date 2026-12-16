@@ -2,7 +2,7 @@
 # source-tag: v3.11.1
 # templates-commit: e7a2f7f0267cc447568b0463bf398a85685e6793 (v10.5.4)
 
-FROM python:3.12-alpine AS template-curator
+FROM python:3.12-alpine@sha256:7e8fa302a22b218fe786f6ec9eb7c04398282d58c6b95cc43147aad869d295b5 AS template-curator
 
 ARG TEMPLATES_COMMIT=e7a2f7f0267cc447568b0463bf398a85685e6793
 RUN apk add --no-cache git && pip install --no-cache-dir PyYAML==6.0.2
