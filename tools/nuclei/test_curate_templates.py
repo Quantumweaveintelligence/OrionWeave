@@ -131,12 +131,26 @@ def test_rejects_interactsh_url_and_oast_markers(snippet: str) -> None:
 def test_check_baseline_allows_small_delta_and_flags_sharp_shift(tmp_path: Path) -> None:
     bp = tmp_path / "baseline.json"
     bp.write_text(
-        json.dumps({"tolerance_abs": 5, "tolerance_pct": 0.05, "kept": 1000, "drops": {"interactsh": 100}}),
+        json.dumps(
+            {
+                "kept_tolerance_abs": 50,
+                "kept_tolerance_pct": 0.05,
+                "drop_tolerance_abs": 5,
+                "drop_tolerances_abs": {"interactsh": 5, "deny_tag:intrusive": 5, "deny_tag:dos": 2},
+                "kept": 8835,
+                "drops": {"interactsh": 691, "deny_tag:intrusive": 378, "deny_tag:dos": 4},
+            }
+        ),
         encoding="utf-8",
     )
-    assert check_baseline(1020, Counter({"interactsh": 104}), bp) == []
-    errs = check_baseline(800, Counter({"interactsh": 300}), bp)
-    assert len(errs) == 2
+    # Kept tolerates broader upstream drift while drop counts stay tight.
+    assert check_baseline(8900, Counter({"interactsh": 695, "deny_tag:intrusive": 380, "deny_tag:dos": 5}), bp) == []
+    # An interactsh swing of ~70 (like the missed-marker bug) must fail loudly.
+    errs = check_baseline(8835, Counter({"interactsh": 621, "deny_tag:intrusive": 378, "deny_tag:dos": 4}), bp)
+    assert len(errs) == 1
+    assert "drop[interactsh]" in errs[0]
+    errs_dos = check_baseline(8835, Counter({"interactsh": 691, "deny_tag:intrusive": 378, "deny_tag:dos": 7}), bp)
+    assert any("drop[deny_tag:dos]" in e for e in errs_dos)
 
 
 def test_rejects_duplicate_keys() -> None:

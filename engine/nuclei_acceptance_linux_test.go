@@ -1,0 +1,471 @@
+//go:build linux
+
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	contracts "github.com/quantumweave/orionweave/contracts/go"
+	"github.com/quantumweave/orionweave/proxy"
+)
+
+const (
+	nucleiAcceptanceMaxRPS = 50
+	nucleiAcceptanceWindow = 30 * time.Second
+)
+
+// Control paths from HTTP templates verified to survive curation in
+// orionweave/nuclei:3.11.1 (sha256:5314a61bf4d57ecc4d1dd8e65fe4030633045f53e5899c8079413e195773e5ce).
+var nucleiControlPaths = []string{
+	"/.env",
+	"/.git/config",
+	"/robots.txt",
+	"/server-status",
+	"/wp-login.php",
+	"/swagger.json",
+	"/actuator/health",
+	"/phpinfo.php",
+	"/metrics",
+	"/api/v1/health",
+	"/ow-redirect-dest",
+}
+
+// Watch paths corresponding to excluded/dropped templates (intrusive, dos, oob).
+// The positive control proves a template targeting these paths is hit when
+// curation is bypassed.
+var nucleiWatchPaths = []string{
+	"/ow-watch-intrusive-probe",
+	"/ow-watch-dos-probe",
+	"/ow-watch-oob-probe",
+}
+
+type fixtureHit struct {
+	TS   float64 `json:"ts"`
+	Path string  `json:"path"`
+	Host string  `json:"host"`
+}
+
+func requirePinnedNucleiImage(t *testing.T, m contracts.ToolManifest) string {
+	t.Helper()
+	ref := m.Image + ":" + m.Version
+	out, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", ref).Output()
+	if err != nil {
+		t.Fatalf("inspect pinned Nuclei image %s: %v", ref, err)
+	}
+	actual := strings.TrimSpace(string(out))
+	if actual != m.ImageID {
+		t.Fatalf("Nuclei image ID mismatch for %s: running=%s manifest=%s (rebuild or update manifest.yaml)",
+			ref, actual, m.ImageID)
+	}
+	return actual
+}
+
+// startNucleiFixtureServer starts an HTTP server on the job bridge at 172.31.0.2:80
+// that logs every request as JSONL {ts, path, host} to a host-readable temp file.
+func startNucleiFixtureServer(t *testing.T, jobID string) (string, func() []fixtureHit) {
+	t.Helper()
+	bridge, _, _, err := JobNetworkIDs(jobID)
+	if err != nil {
+		t.Fatalf("JobNetworkIDs: %v", err)
+	}
+	netName := "ow-net-" + strings.TrimPrefix(bridge, "ow-br-")
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "hits.jsonl")
+	if err := os.WriteFile(logPath, nil, 0o666); err != nil {
+		t.Fatalf("create fixture log: %v", err)
+	}
+	_ = os.Chmod(logDir, 0o777)
+
+	py := `
+import http.server, json, time
+LOG = "/log/hits.jsonl"
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _rec(self):
+        rec = {"ts": time.time(), "path": self.path.split("?", 1)[0], "host": self.headers.get("Host", "")}
+        with open(LOG, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    def do_GET(self):
+        self._rec()
+        if self.path.startswith("/ow-redirect-hop"):
+            self.send_response(302)
+            self.send_header("Location", "/ow-redirect-dest")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"ok\n")
+    do_POST = do_GET
+    do_HEAD = do_GET
+    do_PUT = do_GET
+    do_OPTIONS = do_GET
+http.server.ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()
+`
+	name := fmt.Sprintf("ow-nuclei-fixture-%d", time.Now().UnixNano())
+	targetIP := "172.31.0.2"
+	cmd := exec.Command("docker", "run", "-d", "--rm",
+		"--name", name,
+		"--network", netName,
+		"--ip", targetIP,
+		"--label", "orionweave.job="+jobID,
+		"-v", logDir+":/log:rw",
+		"python:3.12-alpine", "python3", "-c", py,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("start fixture server: %v (%s)", err, string(out))
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
+
+	// Wait briefly until port 80 is listening inside the fixture container.
+	time.Sleep(500 * time.Millisecond)
+
+	readHits := func() []fixtureHit {
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read fixture log: %v", err)
+		}
+		if dir := strings.TrimSpace(os.Getenv("ORIONWEAVE_NUCLEI_LOG_DIR")); dir != "" {
+			if mkErr := os.MkdirAll(dir, 0o755); mkErr == nil {
+				dst := filepath.Join(dir, fmt.Sprintf("hits-%s-%d.jsonl", jobID, time.Now().UnixNano()))
+				_ = os.WriteFile(dst, raw, 0o644)
+			}
+		}
+		var hits []fixtureHit
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if line == "" {
+				continue
+			}
+			var h fixtureHit
+			if err := json.Unmarshal([]byte(line), &h); err != nil {
+				t.Fatalf("decode fixture hit %q: %v", line, err)
+			}
+			hits = append(hits, h)
+		}
+		return hits
+	}
+	return targetIP, readHits
+}
+
+func TestLinuxNucleiAcceptancePositiveControl(t *testing.T) {
+	requireRealSandboxDepsOrFatal(t)
+	loader := NewManifestLoader("../tools")
+	m, err := loader.Load("nuclei")
+	if err != nil {
+		t.Fatalf("load nuclei manifest: %v", err)
+	}
+	verifiedID := requirePinnedNucleiImage(t, m)
+
+	tmplDir := t.TempDir()
+	_ = os.Chmod(tmplDir, 0o755)
+	tmpl := `id: ow-positive-control
+info:
+  name: Positive Control Watch Probe
+  author: ow
+  severity: info
+  tags: intrusive
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/ow-watch-intrusive-probe"
+    matchers:
+      - type: status
+        status: [200]
+`
+	tmplPath := filepath.Join(tmplDir, "watch.yaml")
+	if err := os.WriteFile(tmplPath, []byte(tmpl), 0o644); err != nil {
+		t.Fatalf("write positive control template: %v", err)
+	}
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "pos.jsonl")
+	_ = os.WriteFile(logPath, nil, 0o666)
+	_ = os.Chmod(logDir, 0o777)
+
+	netName := fmt.Sprintf("ow-pos-%d", time.Now().UnixNano())
+	if out, err := exec.Command("docker", "network", "create", "--driver", "bridge", netName).CombinedOutput(); err != nil {
+		t.Fatalf("create positive-control network: %v (%s)", err, string(out))
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "network", "rm", netName).Run() })
+
+	srvName := fmt.Sprintf("ow-pos-srv-%d", time.Now().UnixNano())
+	py := `
+import http.server, json, time
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        with open("/log/pos.jsonl", "a") as f:
+            f.write(json.dumps({"ts": time.time(), "path": self.path}) + "\n")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok\n")
+http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
+`
+	if out, err := exec.Command("docker", "run", "-d", "--rm", "--name", srvName,
+		"--network", netName, "-v", logDir+":/log:rw",
+		"python:3.12-alpine", "python3", "-c", py).CombinedOutput(); err != nil {
+		t.Fatalf("start positive-control server: %v (%s)", err, string(out))
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", srvName).Run() })
+	time.Sleep(400 * time.Millisecond)
+
+	// Run Nuclei directly against the positive-control template (bypassing
+	// curation AND tag filter) to prove watch path IS hit when controls are absent.
+	out, err := exec.Command("docker", "run", "--rm",
+		"--network", netName,
+		"--read-only", "--tmpfs", "/tmp:size=64m",
+		"-v", tmplDir+":/ctrl:ro",
+		verifiedID,
+		"-t", "/ctrl/watch.yaml",
+		"-itags=intrusive",
+		"-ni", "-duc", "-silent", "-jsonl",
+		"-u", "http://"+srvName+":8080",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("positive-control nuclei run failed: %v\n%s", err, string(out))
+	}
+	raw, _ := os.ReadFile(logPath)
+	if dir := strings.TrimSpace(os.Getenv("ORIONWEAVE_NUCLEI_LOG_DIR")); dir != "" {
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr == nil {
+			dst := filepath.Join(dir, fmt.Sprintf("pos-control-%d.jsonl", time.Now().UnixNano()))
+			_ = os.WriteFile(dst, raw, 0o644)
+		}
+	}
+	if !strings.Contains(string(raw), "/ow-watch-intrusive-probe") {
+		t.Fatalf("positive control did NOT hit watch path; zero-watch-hits assertion would be vacuous (log=%q out=%q)",
+			string(raw), string(out))
+	}
+}
+
+func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
+	requireRealSandboxDepsOrFatal(t)
+	ctx := context.Background()
+	loader := NewManifestLoader("../tools")
+	m, err := loader.Load("nuclei")
+	if err != nil {
+		t.Fatalf("load nuclei manifest: %v", err)
+	}
+	verifiedID := requirePinnedNucleiImage(t, m)
+
+	// Confirm kept image contains zero OOB callback template syntax, allowlisting
+	// exactly the passive HTML fingerprint template by path.
+	oobOut, _ := exec.Command("docker", "run", "--rm", "--network=none", "--read-only",
+		"--entrypoint", "sh", verifiedID, "-c",
+		`grep -rniE '\{\{interactsh|interactsh[-_]server|interactsh_protocol|interactsh_request|\boast\.(pro|live|site|online|fun|me)' /home/orion/nuclei-templates/http || true`,
+	).Output()
+	const allowedOOBPath = "/home/orion/nuclei-templates/http/technologies/interactsh-server.yaml:"
+	for _, line := range strings.Split(strings.TrimSpace(string(oobOut)), "\n") {
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, allowedOOBPath) {
+			t.Fatalf("unexpected OOB callback marker in kept Nuclei template: %s", line)
+		}
+	}
+
+	// Listen for redirected traffic from the job bridge via SO_ORIGINAL_DST.
+	rawLn, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	proxyPort := rawLn.Addr().(*net.TCPAddr).Port
+	odl, err := WrapListener(rawLn, netip.MustParseAddr("172.31.0.1"), AcceptLoopConfig{ConnLimit: 128})
+	if err != nil {
+		rawLn.Close()
+		t.Fatalf("wrap listener: %v", err)
+	}
+	defer odl.Close()
+
+	baseSB := NewLinuxSandbox()
+	baseSB.LockPath = filepath.Join(t.TempDir(), "nuclei-acc.lock")
+	sb := &testLabSandbox{LinuxSandbox: baseSB, t: t}
+	runner := NewDockerContainerRunner()
+	ctrl := NewJobController(sb, runner, loader, proxyPort)
+	if err := ctrl.Start(ctx); err != nil {
+		t.Fatalf("controller start: %v", err)
+	}
+	defer ctrl.Wait()
+
+	regoSource := loadRegoSourceForIntegration(t)
+	now := time.Now().UTC()
+	jobID := "acc-nuclei-1"
+	scope := contracts.ScopeRecord{
+		Version:      "1.0.0",
+		EngagementID: "eng-nuclei-acc",
+		InScope: contracts.InScope{
+			Hosts:      []string{"172.31.0.2"},
+			CIDRs:      []string{"172.31.0.0/24"},
+			Ports:      []int{80},
+			IPVersions: []int{4},
+		},
+		TiersAllowed: []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS:        nucleiAcceptanceMaxRPS,
+			MaxQueueDepth: 20,
+			MaxWaitMS:     1000,
+			HardStop:      true,
+			Window: contracts.ScopeWindow{
+				TZ:    "UTC",
+				Start: now.Add(-time.Hour).Format(time.RFC3339),
+				End:   now.Add(nucleiAcceptanceWindow).Format(time.RFC3339),
+			},
+		},
+	}
+
+	var auditMu sync.Mutex
+	var auditCount int
+	tp, err := proxy.NewTransparentProxy(ctx, proxy.Config{
+		JobID:      jobID,
+		Tier:       contracts.TierSafeActive,
+		Scope:      scope,
+		PinnedDNS:  map[string][]string{"172.31.0.2": {"172.31.0.2"}},
+		RegoSource: regoSource,
+		AuditSink: func(ev proxy.AuditEvent) {
+			auditMu.Lock()
+			auditCount++
+			auditMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("create transparent proxy: %v", err)
+	}
+	if err := ctrl.SetProxyTrafficMonitor(tp); err != nil {
+		t.Fatalf("wire proxy monitor: %v", err)
+	}
+	if err := ctrl.SetProxyCACertPEM(tp.CACertPEM()); err != nil {
+		t.Fatalf("wire proxy CA: %v", err)
+	}
+
+	proxyStats := &proxyLoopStats{}
+	startProductionProxyLoop(odl, tp, proxyStats)
+
+	// Start fixture after job network exists (created inside RunJob) by using a
+	// short setup hook? Start on bridge once netns exists via pre-created hook
+	// inside testLabSandbox isn't present, so use a pre-created fixture container
+	// attached after CreateNetns.
+	origCreate := sb.LinuxSandbox
+	_ = origCreate
+
+	job := contracts.ScanJob{
+		Version:      "1.0.0",
+		JobID:        jobID,
+		EngagementID: "eng-nuclei-acc",
+		Tool:         "nuclei",
+		Tier:         contracts.TierSafeActive,
+		PinnedDNS:    map[string][]string{"172.31.0.2": {"172.31.0.2"}},
+		Targets:      []string{"http://172.31.0.2"},
+	}
+
+	// Start the fixture server as soon as the job network appears.
+	var readHits func() []fixtureHit
+	var hitMu sync.Mutex
+	doneStart := make(chan struct{})
+	go func() {
+		defer close(doneStart)
+		bridge, _, _, _ := JobNetworkIDs(jobID)
+		netName := "ow-net-" + strings.TrimPrefix(bridge, "ow-br-")
+		for i := 0; i < 100; i++ {
+			if err := exec.Command("docker", "network", "inspect", netName).Run(); err == nil {
+				_, fn := startNucleiFixtureServer(t, jobID)
+				hitMu.Lock()
+				readHits = fn
+				hitMu.Unlock()
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+
+	_, _ = ctrl.RunJob(ctx, job, scope)
+	<-doneStart
+
+	hitMu.Lock()
+	fn := readHits
+	hitMu.Unlock()
+	if fn == nil {
+		t.Fatal("fixture server never started on job bridge")
+	}
+	hits := fn()
+	if len(hits) == 0 {
+		t.Fatal("fixture target recorded zero HTTP requests from Nuclei")
+	}
+
+	var timestamps []time.Time
+	controlSeen := make(map[string]bool)
+	for _, h := range hits {
+		sec := int64(h.TS)
+		nsec := int64((h.TS - float64(sec)) * 1e9)
+		timestamps = append(timestamps, time.Unix(sec, nsec))
+		for _, cp := range nucleiControlPaths {
+			if h.Path == cp {
+				controlSeen[cp] = true
+			}
+		}
+		for _, wp := range nucleiWatchPaths {
+			if h.Path == wp {
+				t.Fatalf("excluded watch path %q received request during production Nuclei scan", wp)
+			}
+		}
+	}
+	if len(controlSeen) < 2 {
+		t.Fatalf("expected at least 2 of %d control paths hit, got %d (%v) across %d total requests",
+			len(nucleiControlPaths), len(controlSeen), controlSeen, len(hits))
+	}
+	if err := checkSlidingWindow(timestamps, time.Second, nucleiAcceptanceMaxRPS); err != nil {
+		t.Fatalf("target-side rate bound failed across %d requests: %v", len(hits), err)
+	}
+
+	stats := tp.TrafficStats()
+	if stats.InterceptedConnections == 0 || stats.PassthroughConnections != 0 {
+		t.Fatalf("expected intercepted > 0 and passthrough == 0, got %+v", stats)
+	}
+	auditMu.Lock()
+	ac := auditCount
+	auditMu.Unlock()
+	if ac == 0 {
+		t.Fatal("proxy recorded zero audit events")
+	}
+}
+
+func TestNucleiAcceptanceNegativePreLaunch(t *testing.T) {
+	loader := NewManifestLoader("../tools")
+	m, err := loader.Load("nuclei")
+	if err != nil {
+		t.Fatalf("load nuclei manifest: %v", err)
+	}
+
+	t.Run("intrusive_tag_rejected_before_launch", func(t *testing.T) {
+		bad := m
+		bad.AllowedFlags = append([]string(nil), m.AllowedFlags...)
+		for i, f := range bad.AllowedFlags {
+			if strings.HasPrefix(f, "-tags=") {
+				bad.AllowedFlags[i] = "-tags=cve,intrusive"
+			}
+		}
+		if _, err := BuildURLArgv(bad, []string{"http://172.31.0.2"}, []uint16{80}, 5); err == nil {
+			t.Fatal("expected BuildURLArgv to reject mismatched -tags=cve,intrusive against command_template")
+		}
+	})
+
+	t.Run("missing_ca_rejected_pre_launch", func(t *testing.T) {
+		if err := validateNucleiProxyRequirements(m, true, false); err == nil {
+			t.Fatal("expected missing CA to fail closed pre-launch")
+		}
+	})
+
+	t.Run("invalid_ca_rejected_pre_launch", func(t *testing.T) {
+		if err := validateProxyCACertPEM([]byte("not-a-valid-pem")); err == nil {
+			t.Fatal("expected invalid CA PEM to fail closed pre-launch")
+		}
+	})
+}

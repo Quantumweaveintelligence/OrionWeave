@@ -422,22 +422,32 @@ def verify_checksums(root: Path, expected_file: Path) -> list[str]:
 
 
 def check_baseline(kept: int, drops: Counter[str], baseline_path: Path) -> list[str]:
-    """Fail loudly if kept or any drop category shifts sharply vs baseline."""
+    """Fail loudly if kept or any drop category shifts sharply vs baseline.
+
+    Uses tight per-rule absolute tolerances for drop counts (default +/-5, or
+    exact/small values configured in `drop_tolerances_abs`) and reserves the
+    broader percentage tolerance only for total `kept`.
+    """
     data = json.loads(baseline_path.read_text(encoding="utf-8"))
-    tol_abs = int(data.get("tolerance_abs", 5))
-    tol_pct = float(data.get("tolerance_pct", 0.05))
+    kept_tol_abs = int(data.get("kept_tolerance_abs", data.get("tolerance_abs", 5)))
+    kept_tol_pct = float(data.get("kept_tolerance_pct", data.get("tolerance_pct", 0.05)))
+    drop_tol_default = int(data.get("drop_tolerance_abs", 5))
+    drop_tolerances = data.get("drop_tolerances_abs", {})
     errors: list[str] = []
 
-    def _check(label: str, actual: int, expected: int) -> None:
-        allowed = max(tol_abs, int(round(abs(expected) * tol_pct)))
-        if abs(actual - expected) > allowed:
-            errors.append(f"{label}: actual={actual} expected={expected} (allowed delta +/-{allowed})")
-
     if "kept" in data:
-        _check("kept", kept, int(data["kept"]))
+        expected_kept = int(data["kept"])
+        allowed_kept = max(kept_tol_abs, int(round(abs(expected_kept) * kept_tol_pct)))
+        if abs(kept - expected_kept) > allowed_kept:
+            errors.append(f"kept: actual={kept} expected={expected_kept} (allowed delta +/-{allowed_kept})")
+
     expected_drops = data.get("drops", {})
     for key in sorted(set(expected_drops) | set(drops)):
-        _check(f"drop[{key}]", int(drops.get(key, 0)), int(expected_drops.get(key, 0)))
+        expected = int(expected_drops.get(key, 0))
+        actual = int(drops.get(key, 0))
+        allowed = int(drop_tolerances.get(key, drop_tol_default))
+        if abs(actual - expected) > allowed:
+            errors.append(f"drop[{key}]: actual={actual} expected={expected} (allowed delta +/-{allowed})")
     return errors
 
 
