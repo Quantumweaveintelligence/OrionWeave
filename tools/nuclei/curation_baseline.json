@@ -1,0 +1,27 @@
+{
+  "templates_commit": "e7a2f7f0267cc447568b0463bf398a85685e6793",
+  "tolerance_abs": 5,
+  "tolerance_pct": 0.05,
+  "kept": 8835,
+  "drops": {
+    "deny_tag:dos": 4,
+    "deny_tag:fuzz": 26,
+    "deny_tag:intrusive": 378,
+    "excluded_key:code": 2,
+    "excluded_key:dns": 1,
+    "excluded_key:flow": 1273,
+    "excluded_key:headless": 4,
+    "excluded_key:javascript": 2,
+    "excluded_key:network": 1,
+    "excluded_key:self-contained": 928,
+    "excluded_key:ssl": 1,
+    "file_size": 2,
+    "helper_size": 1,
+    "interactsh": 691,
+    "missing_http": 1,
+    "non_yaml": 5,
+    "severity": 40,
+    "unsafe_key:unsafe": 40,
+    "yaml_node_limit": 1
+  }
+}

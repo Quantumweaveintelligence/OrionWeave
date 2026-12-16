@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -61,7 +62,18 @@ UNSAFE_HTTP_KEYS = frozenset(
 )
 DENY_TAGS = frozenset({"dos", "fuzz", "intrusive"})
 ALLOWED_SEVERITIES = frozenset({"info", "low", "medium", "high", "critical"})
-INTERACTSH_MARKER = "{{interactsh-url}}"
+INTERACTSH_MARKERS = (
+    "{{interactsh-url}}",
+    "interactsh_protocol",
+    "interactsh_request",
+    "interactsh.com",
+    "oast.pro",
+    "oast.live",
+    "oast.site",
+    "oast.online",
+    "oast.fun",
+    "oast.me",
+)
 CHECKSUM_FILENAME = "sha256sums.txt"
 
 
@@ -149,8 +161,10 @@ def validate_template_bytes(raw: bytes) -> None:
     except UnicodeDecodeError as exc:
         raise TemplatePolicyError("invalid_utf8", str(exc)) from exc
 
-    if INTERACTSH_MARKER in text.lower():
-        raise TemplatePolicyError("interactsh", "contains {{interactsh-url}}")
+    lower_text = text.lower()
+    for marker in INTERACTSH_MARKERS:
+        if marker in lower_text:
+            raise TemplatePolicyError("interactsh", f"contains {marker}")
 
     try:
         doc = yaml.load(text, Loader=StrictUniqueKeyLoader)
@@ -407,6 +421,26 @@ def verify_checksums(root: Path, expected_file: Path) -> list[str]:
     return errors
 
 
+def check_baseline(kept: int, drops: Counter[str], baseline_path: Path) -> list[str]:
+    """Fail loudly if kept or any drop category shifts sharply vs baseline."""
+    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    tol_abs = int(data.get("tolerance_abs", 5))
+    tol_pct = float(data.get("tolerance_pct", 0.05))
+    errors: list[str] = []
+
+    def _check(label: str, actual: int, expected: int) -> None:
+        allowed = max(tol_abs, int(round(abs(expected) * tol_pct)))
+        if abs(actual - expected) > allowed:
+            errors.append(f"{label}: actual={actual} expected={expected} (allowed delta +/-{allowed})")
+
+    if "kept" in data:
+        _check("kept", kept, int(data["kept"]))
+    expected_drops = data.get("drops", {})
+    for key in sorted(set(expected_drops) | set(drops)):
+        _check(f"drop[{key}]", int(drops.get(key, 0)), int(expected_drops.get(key, 0)))
+    return errors
+
+
 def _print_summary(kept: int, drops: Counter[str]) -> None:
     total_dropped = sum(drops.values())
     print(f"curated_kept={kept} curated_dropped={total_dropped}")
@@ -421,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--audit-dir", type=Path, help="Audit final curated template directory")
     parser.add_argument("--dst", type=Path, help="Destination curated output directory (with --src)")
     parser.add_argument("--verify-sha256", type=Path, help="Expected sha256sums.txt to verify against")
+    parser.add_argument("--check-baseline", type=Path, help="Expected curation_baseline.json to check drift")
     args = parser.parse_args(argv)
 
     if args.audit_dir is not None:
@@ -444,6 +479,12 @@ def main(argv: list[str] | None = None) -> int:
     if kept == 0:
         print("error: zero templates kept", file=sys.stderr)
         return 1
+    if args.check_baseline is not None:
+        errs = check_baseline(kept, drops, args.check_baseline)
+        for e in errs:
+            print(f"  baseline_error: {e}", file=sys.stderr)
+        if errs:
+            return 1
     if args.verify_sha256 is not None:
         errs = verify_checksums(args.dst, args.verify_sha256)
         for e in errs:

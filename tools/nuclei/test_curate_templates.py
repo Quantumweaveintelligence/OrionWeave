@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ from curate_templates import (
     MAX_FILE_BYTES,
     TemplatePolicyError,
     audit_directory,
+    check_baseline,
     curate_directory,
     validate_template_bytes,
 )
@@ -109,10 +112,31 @@ def test_rejects_unknown_or_missing_severity(bad_sev: str) -> None:
     assert exc.value.rule == "severity"
 
 
-def test_rejects_interactsh_url_case_insensitive() -> None:
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "    matchers: ['{{Interactsh-URL}}']\n",
+        "    matchers:\n      - type: word\n        part: interactsh_protocol\n",
+        "    matchers:\n      - type: word\n        part: interactsh_request\n",
+        "    headers:\n      Host: test.oast.live\n",
+        "    headers:\n      Host: test.interactsh.com\n",
+    ],
+)
+def test_rejects_interactsh_url_and_oast_markers(snippet: str) -> None:
     with pytest.raises(TemplatePolicyError) as exc:
-        validate_template_bytes(_valid_http(extra_http="    matchers: ['{{Interactsh-URL}}']\n"))
+        validate_template_bytes(_valid_http(extra_http=snippet))
     assert exc.value.rule == "interactsh"
+
+
+def test_check_baseline_allows_small_delta_and_flags_sharp_shift(tmp_path: Path) -> None:
+    bp = tmp_path / "baseline.json"
+    bp.write_text(
+        json.dumps({"tolerance_abs": 5, "tolerance_pct": 0.05, "kept": 1000, "drops": {"interactsh": 100}}),
+        encoding="utf-8",
+    )
+    assert check_baseline(1020, Counter({"interactsh": 104}), bp) == []
+    errs = check_baseline(800, Counter({"interactsh": 300}), bp)
+    assert len(errs) == 2
 
 
 def test_rejects_duplicate_keys() -> None:
