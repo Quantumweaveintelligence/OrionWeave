@@ -1,7 +1,17 @@
 {
   "templates_commit": "e7a2f7f0267cc447568b0463bf398a85685e6793",
-  "tolerance_abs": 5,
-  "tolerance_pct": 0.05,
+  "nuclei_binary_sha256": "c49588140f357cbdddd5436dec11201953a4c5390faeec90777f9ee2cfd70251",
+  "templates_sha256sums_sha256": "f2ffaede1932bfd20cb061fddedeb807c7ac2deb238b68699f1effeda17421a2",
+  "kept_tolerance_abs": 50,
+  "kept_tolerance_pct": 0.05,
+  "drop_tolerance_abs": 5,
+  "drop_tolerances_abs": {
+    "deny_tag:dos": 2,
+    "deny_tag:fuzz": 5,
+    "deny_tag:intrusive": 5,
+    "interactsh": 5,
+    "unsafe_key:unsafe": 2
+  },
   "kept": 8835,
   "drops": {
     "deny_tag:dos": 4,
