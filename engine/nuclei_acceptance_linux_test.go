@@ -128,8 +128,20 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()
 	}
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
 
-	// Wait briefly until port 80 is listening inside the fixture container.
-	time.Sleep(500 * time.Millisecond)
+	// Wait deterministically until port 80 is listening inside the fixture container.
+	deadline := time.Now().Add(10 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		if c, dialErr := net.DialTimeout("tcp", targetIP+":80", 200*time.Millisecond); dialErr == nil {
+			_ = c.Close()
+			ready = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("nuclei fixture target %s:80 did not become ready", targetIP)
+	}
 
 	readHits := func() []fixtureHit {
 		raw, err := os.ReadFile(logPath)
@@ -247,6 +259,25 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
 	}
 }
 
+type nucleiAcceptanceSandbox struct {
+	*LinuxSandbox
+	t        *testing.T
+	mu       sync.Mutex
+	readHits func() []fixtureHit
+}
+
+func (s *nucleiAcceptanceSandbox) CreateNetns(ctx context.Context, jobID string) (string, error) {
+	pauseID, err := s.LinuxSandbox.CreateNetns(ctx, jobID)
+	if err != nil {
+		return "", err
+	}
+	_, fn := startNucleiFixtureServer(s.t, jobID)
+	s.mu.Lock()
+	s.readHits = fn
+	s.mu.Unlock()
+	return pauseID, nil
+}
+
 func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 	requireRealSandboxDepsOrFatal(t)
 	ctx := context.Background()
@@ -288,7 +319,9 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 
 	baseSB := NewLinuxSandbox()
 	baseSB.LockPath = filepath.Join(t.TempDir(), "nuclei-acc.lock")
-	sb := &testLabSandbox{LinuxSandbox: baseSB, t: t}
+	jobID := "acc-nuclei-1"
+	t.Cleanup(func() { _ = baseSB.Teardown(context.Background(), jobID) })
+	sb := &nucleiAcceptanceSandbox{LinuxSandbox: baseSB, t: t}
 	runner := NewDockerContainerRunner()
 	ctrl := NewJobController(sb, runner, loader, proxyPort)
 	if err := ctrl.Start(ctx); err != nil {
@@ -298,7 +331,6 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 
 	regoSource := loadRegoSourceForIntegration(t)
 	now := time.Now().UTC()
-	jobID := "acc-nuclei-1"
 	scope := contracts.ScopeRecord{
 		Version:      "1.0.0",
 		EngagementID: "eng-nuclei-acc",
@@ -349,13 +381,6 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 	proxyStats := &proxyLoopStats{}
 	startProductionProxyLoop(odl, tp, proxyStats)
 
-	// Start fixture after job network exists (created inside RunJob) by using a
-	// short setup hook? Start on bridge once netns exists via pre-created hook
-	// inside testLabSandbox isn't present, so use a pre-created fixture container
-	// attached after CreateNetns.
-	origCreate := sb.LinuxSandbox
-	_ = origCreate
-
 	job := contracts.ScanJob{
 		Version:      "1.0.0",
 		JobID:        jobID,
@@ -366,32 +391,11 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 		Targets:      []string{"http://172.31.0.2"},
 	}
 
-	// Start the fixture server as soon as the job network appears.
-	var readHits func() []fixtureHit
-	var hitMu sync.Mutex
-	doneStart := make(chan struct{})
-	go func() {
-		defer close(doneStart)
-		bridge, _, _, _ := JobNetworkIDs(jobID)
-		netName := "ow-net-" + strings.TrimPrefix(bridge, "ow-br-")
-		for i := 0; i < 100; i++ {
-			if err := exec.Command("docker", "network", "inspect", netName).Run(); err == nil {
-				_, fn := startNucleiFixtureServer(t, jobID)
-				hitMu.Lock()
-				readHits = fn
-				hitMu.Unlock()
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}()
-
 	_, _ = ctrl.RunJob(ctx, job, scope)
-	<-doneStart
 
-	hitMu.Lock()
-	fn := readHits
-	hitMu.Unlock()
+	sb.mu.Lock()
+	fn := sb.readHits
+	sb.mu.Unlock()
 	if fn == nil {
 		t.Fatal("fixture server never started on job bridge")
 	}
