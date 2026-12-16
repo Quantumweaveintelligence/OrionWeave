@@ -25,21 +25,31 @@ const (
 	nucleiAcceptanceWindow = 30 * time.Second
 )
 
-// Control paths from HTTP templates verified to survive curation in
-// orionweave/nuclei:3.11.1 (sha256:5314a61bf4d57ecc4d1dd8e65fe4030633045f53e5899c8079413e195773e5ce).
-var nucleiControlPaths = []string{
-	"/.env",
-	"/.git/config",
-	"/robots.txt",
-	"/server-status",
-	"/wp-login.php",
-	"/swagger.json",
-	"/actuator/health",
-	"/phpinfo.php",
-	"/metrics",
-	"/api/v1/health",
-	"/ow-redirect-dest",
+// Canary paths used by the routing-probe template below.
+var nucleiCanaryPaths = []string{
+	"/ow-canary-alpha",
+	"/ow-canary-beta",
 }
+
+const nucleiCanaryTemplate = `id: ow-canary-routing-probe
+info:
+  name: OrionWeave Canary Routing Probe
+  author: ow
+  severity: info
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/ow-canary-alpha"
+      - "{{BaseURL}}/ow-canary-beta"
+    matchers:
+      - type: status
+        status: [200]
+`
+
+// Minimum unique paths expected from a 30s curated-set run. Observed 269-273
+// across 3 runs on ubuntu-latest (CI run 49769650804). Set at ~25% margin;
+// lower this if slower runners flake rather than increasing the window.
+const nucleiMinUniquePaths = 200
 
 // Watch paths corresponding to excluded/dropped templates (intrusive, dos, oob).
 // The positive control proves a template targeting these paths is hit when
@@ -283,6 +293,194 @@ func (s *nucleiAcceptanceSandbox) CreateNetns(ctx context.Context, jobID string)
 	return pauseID, nil
 }
 
+// runNucleiCanary sets up a full sandbox+proxy stack and runs the canary template
+// through it. nftScope controls DNAT rules; proxyScope controls what the proxy allows.
+// Split scopes let the negative test prove the proxy is in the data path.
+func runNucleiCanary(t *testing.T, jobID string, nftScope, proxyScope contracts.ScopeRecord, pinnedDNS map[string][]string) ([]fixtureHit, *proxy.TransparentProxy, func() int) {
+	t.Helper()
+	requireRealSandboxDepsOrFatal(t)
+	ctx := context.Background()
+	loader := NewManifestLoader("../tools")
+	m, err := loader.Load("nuclei")
+	if err != nil {
+		t.Fatalf("load nuclei manifest: %v", err)
+	}
+	verifiedID := requirePinnedNucleiImage(t, m)
+
+	canaryDir := t.TempDir()
+	_ = os.Chmod(canaryDir, 0o755)
+	if err := os.WriteFile(filepath.Join(canaryDir, "probe.yaml"), []byte(nucleiCanaryTemplate), 0o644); err != nil {
+		t.Fatalf("write canary template: %v", err)
+	}
+
+	rawLn, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	proxyPort := rawLn.Addr().(*net.TCPAddr).Port
+	odl, err := WrapListener(rawLn, netip.MustParseAddr("172.31.0.1"), AcceptLoopConfig{ConnLimit: 128})
+	if err != nil {
+		rawLn.Close()
+		t.Fatalf("wrap listener: %v", err)
+	}
+	t.Cleanup(func() { odl.Close() })
+
+	baseSB := NewLinuxSandbox()
+	baseSB.LockPath = filepath.Join(t.TempDir(), jobID+".lock")
+	t.Cleanup(func() { _ = baseSB.Teardown(context.Background(), jobID) })
+	sb := &nucleiAcceptanceSandbox{LinuxSandbox: baseSB, t: t}
+
+	pauseID, err := sb.CreateNetns(ctx, jobID)
+	if err != nil {
+		t.Fatalf("create netns: %v", err)
+	}
+
+	if err := sb.SetupNftables(ctx, jobID, nftScope, pinnedDNS); err != nil {
+		t.Fatalf("setup nftables: %v", err)
+	}
+	rate := int(nftScope.Limits.MaxRPS)
+	if rate < 1 {
+		rate = 1
+	}
+	if err := sb.AddToolRules(ctx, jobID, m, proxyPort, rate); err != nil {
+		t.Fatalf("add tool rules: %v", err)
+	}
+
+	regoSource := loadRegoSourceForIntegration(t)
+	var auditMu sync.Mutex
+	var auditCount int
+	tp, err := proxy.NewTransparentProxy(ctx, proxy.Config{
+		JobID:      jobID,
+		Tier:       contracts.TierSafeActive,
+		Scope:      proxyScope,
+		PinnedDNS:  pinnedDNS,
+		RegoSource: regoSource,
+		AuditSink: func(ev proxy.AuditEvent) {
+			auditMu.Lock()
+			auditCount++
+			auditMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("create transparent proxy: %v", err)
+	}
+
+	proxyStats := &proxyLoopStats{}
+	startProductionProxyLoop(odl, tp, proxyStats)
+
+	cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cmdCancel()
+	out, err := exec.CommandContext(cmdCtx, "docker", "run", "--rm",
+		"--network=container:"+pauseID,
+		"--runtime=runsc",
+		"--read-only", "--tmpfs", "/tmp:size=64m",
+		"--cap-drop=ALL", "--security-opt=no-new-privileges",
+		"--user=10001:10001",
+		"-v", canaryDir+":/canary:ro",
+		"--label", "orionweave.job="+jobID,
+		verifiedID,
+		"-t", "/canary/probe.yaml",
+		"-ni", "-duc", "-silent", "-jsonl",
+		"-u", "http://172.31.0.2",
+	).CombinedOutput()
+	t.Logf("canary output: err=%v out=%q", err, string(out))
+
+	sb.mu.Lock()
+	fn := sb.readHits
+	sb.mu.Unlock()
+	if fn == nil {
+		t.Fatalf("fixture server never started (CreateNetns did not run)")
+	}
+	hits := fn()
+
+	getAuditCount := func() int {
+		auditMu.Lock()
+		c := auditCount
+		auditMu.Unlock()
+		return c
+	}
+	return hits, tp, getAuditCount
+}
+
+func canaryScope(now time.Time) contracts.ScopeRecord {
+	return contracts.ScopeRecord{
+		Version:      "1.0.0",
+		EngagementID: "eng-canary",
+		InScope: contracts.InScope{
+			Hosts:      []string{"172.31.0.2"},
+			CIDRs:      []string{"172.31.0.0/24"},
+			Ports:      []int{80},
+			IPVersions: []int{4},
+		},
+		TiersAllowed: []contracts.Tier{contracts.TierPassive, contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS:        nucleiAcceptanceMaxRPS,
+			MaxQueueDepth: 20,
+			MaxWaitMS:     1000,
+			HardStop:      true,
+			Window: contracts.ScopeWindow{
+				TZ:    "UTC",
+				Start: now.Add(-time.Hour).Format(time.RFC3339),
+				End:   now.Add(nucleiAcceptanceWindow).Format(time.RFC3339),
+			},
+		},
+	}
+}
+
+func TestLinuxNucleiCanaryThroughProxy(t *testing.T) {
+	now := time.Now().UTC()
+	scope := canaryScope(now)
+	pinnedDNS := map[string][]string{"172.31.0.2": {"172.31.0.2"}}
+	hits, tp, getAuditCount := runNucleiCanary(t, "canary-pos-1", scope, scope, pinnedDNS)
+
+	if len(hits) == 0 {
+		t.Fatal("canary recorded zero hits — routing through proxy failed")
+	}
+	canarySeen := make(map[string]bool)
+	for _, h := range hits {
+		for _, cp := range nucleiCanaryPaths {
+			if h.Path == cp {
+				canarySeen[cp] = true
+			}
+		}
+		for _, wp := range nucleiWatchPaths {
+			if h.Path == wp {
+				t.Fatalf("watch path %q hit during canary-only run", wp)
+			}
+		}
+	}
+	if len(canarySeen) < len(nucleiCanaryPaths) {
+		t.Fatalf("expected all %d canary paths hit, got %d (%v) across %d requests",
+			len(nucleiCanaryPaths), len(canarySeen), canarySeen, len(hits))
+	}
+	stats := tp.TrafficStats()
+	if stats.InterceptedConnections == 0 || stats.PassthroughConnections != 0 {
+		t.Fatalf("expected intercepted > 0 and passthrough == 0, got %+v", stats)
+	}
+	if getAuditCount() == 0 {
+		t.Fatal("proxy recorded zero audit events during canary")
+	}
+}
+
+func TestLinuxNucleiCanaryNegativeScope(t *testing.T) {
+	now := time.Now().UTC()
+	nftScope := canaryScope(now)
+	pinnedDNS := map[string][]string{"172.31.0.2": {"172.31.0.2"}}
+
+	// Proxy scope excludes the target IP. DNAT still redirects traffic to the
+	// proxy (nftScope includes 172.31.0.2), but the proxy's SSRF guard rejects
+	// the private IP as not in scope. If the fixture sees any hits, the proxy
+	// was not in the data path.
+	proxyScope := canaryScope(now)
+	proxyScope.InScope.Hosts = []string{"10.99.0.1"}
+	proxyScope.InScope.CIDRs = []string{"10.99.0.0/24"}
+
+	hits, _, _ := runNucleiCanary(t, "canary-neg-1", nftScope, proxyScope, pinnedDNS)
+	if len(hits) > 0 {
+		t.Fatalf("expected zero fixture hits with out-of-scope proxy, got %d", len(hits))
+	}
+}
+
 func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 	requireRealSandboxDepsOrFatal(t)
 	ctx := context.Background()
@@ -411,25 +609,22 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 	}
 
 	var timestamps []time.Time
-	controlSeen := make(map[string]bool)
+	uniquePaths := make(map[string]bool)
 	for _, h := range hits {
 		sec := int64(h.TS)
 		nsec := int64((h.TS - float64(sec)) * 1e9)
 		timestamps = append(timestamps, time.Unix(sec, nsec))
-		for _, cp := range nucleiControlPaths {
-			if h.Path == cp {
-				controlSeen[cp] = true
-			}
-		}
+		uniquePaths[h.Path] = true
 		for _, wp := range nucleiWatchPaths {
 			if h.Path == wp {
 				t.Fatalf("excluded watch path %q received request during production Nuclei scan", wp)
 			}
 		}
 	}
-	if len(controlSeen) < 2 {
-		t.Fatalf("expected at least 2 of %d control paths hit, got %d (%v) across %d total requests",
-			len(nucleiControlPaths), len(controlSeen), controlSeen, len(hits))
+	t.Logf("curated set: %d total requests, %d unique paths", len(hits), len(uniquePaths))
+	if len(uniquePaths) < nucleiMinUniquePaths {
+		t.Fatalf("expected at least %d unique paths from curated set, got %d across %d total requests",
+			nucleiMinUniquePaths, len(uniquePaths), len(hits))
 	}
 	if err := checkSlidingWindow(timestamps, time.Second, nucleiAcceptanceMaxRPS); err != nil {
 		t.Fatalf("target-side rate bound failed across %d requests: %v", len(hits), err)

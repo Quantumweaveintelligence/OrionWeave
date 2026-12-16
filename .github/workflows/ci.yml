@@ -260,13 +260,23 @@ jobs:
           sed -i "s|^image_digest: \"sha256:[a-f0-9]\\{64\\}\"|image_digest: \"${CI_NUCLEI_ID}\"|" tools/nuclei/manifest.yaml
           sed -i "s|^image_id: \"sha256:[a-f0-9]\\{64\\}\"|image_id: \"${CI_NUCLEI_ID}\"|" tools/nuclei/manifest.yaml
 
-      - name: Nuclei manifest & acceptance gate (1x positive control + 3x proxy)
-        timeout-minutes: 6
+      - name: Verify old control paths exist in curated templates
+        run: |
+          echo "Checking which of the original 11 control paths exist in the curated set:"
+          for p in '/.env' '/.git/config' '/robots.txt' '/server-status' '/wp-login.php' '/swagger.json' '/actuator/health' '/phpinfo.php' '/metrics' '/api/v1/health' '/ow-redirect-dest'; do
+            count=$(docker run --rm --network=none --read-only --entrypoint sh orionweave/nuclei:3.11.1 -c "grep -rl \"$p\" /home/orion/nuclei-templates/http/ 2>/dev/null | wc -l")
+            echo "  $count templates reference $p"
+          done
+
+      - name: Nuclei manifest & acceptance gate (canary + negative + positive control + 3x curated)
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           mkdir -p /tmp/nuclei-acceptance-logs
           : > /tmp/nuclei-acceptance.log
           go test -v -count=1 ./engine -run '^(TestVerifyManifestImage|TestNucleiManifestPolicyAndArgv)$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiCanaryThroughProxy$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiCanaryNegativeScope$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
           sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiAcceptancePositiveControl$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
           sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=3 ./engine -run '^TestLinuxNucleiThroughProxyAcceptance$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
 
@@ -282,11 +292,15 @@ jobs:
           grep -qE '^ok[[:space:]]+github\.com/quantumweave/orionweave/engine' "$LOG"
           PASS_VM=$(grep -cE '^--- PASS: TestVerifyManifestImage \(' "$LOG" || true)
           PASS_NM=$(grep -cE '^--- PASS: TestNucleiManifestPolicyAndArgv \(' "$LOG" || true)
+          PASS_CP=$(grep -cE '^--- PASS: TestLinuxNucleiCanaryThroughProxy \(' "$LOG" || true)
+          PASS_CN=$(grep -cE '^--- PASS: TestLinuxNucleiCanaryNegativeScope \(' "$LOG" || true)
           PASS_PC=$(grep -cE '^--- PASS: TestLinuxNucleiAcceptancePositiveControl \(' "$LOG" || true)
           PASS_AC=$(grep -cE '^--- PASS: TestLinuxNucleiThroughProxyAcceptance \(' "$LOG" || true)
-          echo "counts: VerifyManifestImage=$PASS_VM ManifestPolicy=$PASS_NM PositiveControl=$PASS_PC Acceptance=$PASS_AC"
+          echo "counts: VerifyManifestImage=$PASS_VM ManifestPolicy=$PASS_NM CanaryPos=$PASS_CP CanaryNeg=$PASS_CN PositiveControl=$PASS_PC Acceptance=$PASS_AC"
           test "$PASS_VM" -eq 1
           test "$PASS_NM" -eq 1
+          test "$PASS_CP" -eq 1
+          test "$PASS_CN" -eq 1
           test "$PASS_PC" -eq 1
           test "$PASS_AC" -eq 3
 
