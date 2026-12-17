@@ -882,8 +882,8 @@ func TestLinuxNucleiRedirectMatrix(t *testing.T) {
 	// E3: redirect loop terminates within max-redirects=3 and obeys rate window.
 	loopTotal := pathCounts80["/ow-redir-loop-a"] + pathCounts80["/ow-redir-loop-b"]
 	t.Logf("E3 observed loop hops: a=%d b=%d total=%d", pathCounts80["/ow-redir-loop-a"], pathCounts80["/ow-redir-loop-b"], loopTotal)
-	if loopTotal < 2 || loopTotal > 4 {
-		t.Fatalf("E3 failed: expected loop hits in [2,4], got %d (a=%d b=%d)",
+	if loopTotal < 3 || loopTotal > 4 {
+		t.Fatalf("E3 failed: expected loop hits in [3,4] (-mr 3 = initial + up to 3 follows), got %d (a=%d b=%d)",
 			loopTotal, pathCounts80["/ow-redir-loop-a"], pathCounts80["/ow-redir-loop-b"])
 	}
 	if err := checkSlidingWindow(timestamps1, time.Second, int(proxyScope.Limits.MaxRPS)); err != nil {
