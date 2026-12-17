@@ -171,7 +171,7 @@ servers[0].serve_forever()
 
 	// Wait deterministically until every requested port is listening inside the fixture container.
 	for _, p := range ports {
-		addr := fmt.Sprintf("%s:%d", targetIP, p)
+		addr := net.JoinHostPort(targetIP, fmt.Sprintf("%d", p))
 		deadline := time.Now().Add(10 * time.Second)
 		ready := false
 		for time.Now().Before(deadline) {
