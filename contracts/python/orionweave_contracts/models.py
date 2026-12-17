@@ -57,6 +57,7 @@ class ScopeRecord(BaseModel):
     tiers_allowed: list[Tier] = Field(min_length=1)
     limits: ScopeLimits
     waf: Literal["client_allowlists_our_ips", "test_waf"] | None = None
+    allow_intel_egress: bool = False
 
 
 class ToolManifest(BaseModel):
@@ -66,7 +67,8 @@ class ToolManifest(BaseModel):
     image: str = Field(min_length=1)
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     command_template: list[str] = Field(min_length=1)
-    input_type: Literal["urls", "hosts", "cidr", "openapi", "none"]
+    allowed_flags: list[str] = Field(min_length=1)
+    input_type: Literal["urls", "hosts", "domains", "cidr", "openapi", "none"]
     timeout_sec: int = Field(ge=1)
     cpu_limit: str = Field(min_length=1)
     mem_limit: str = Field(min_length=1)
@@ -76,6 +78,8 @@ class ToolManifest(BaseModel):
     speaks_http: bool
     needs_tls_passthrough: bool
     requires_http2: bool = False
+    network_profile: Literal["target", "intel", "offline"] = "target"
+    intel_hosts: list[str] | None = None
     unsupported_reason: str | None = None
     licence: str | None = None
 

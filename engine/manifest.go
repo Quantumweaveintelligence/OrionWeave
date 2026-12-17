@@ -11,7 +11,10 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-var validManifestName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
+var (
+	validManifestName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
+	reImageField      = regexp.MustCompile(`^[a-z0-9][a-z0-9./_:-]*$`)
+)
 
 // ManifestLoader reads and validates tool manifests from a directory tree.
 type ManifestLoader struct {
@@ -48,11 +51,17 @@ func (l *ManifestLoader) Load(toolName string) (contracts.ToolManifest, error) {
 
 // ImageRef returns the image reference in image@sha256:... form for Docker create.
 func ImageRef(m contracts.ToolManifest) string {
-	img := m.Image
-	if idx := strings.Index(img, ":"); idx >= 0 {
-		img = img[:idx]
+	return imageRepository(m.Image) + "@" + m.ImageDigest
+}
+
+// imageRepository removes a tag while preserving a registry port.
+func imageRepository(image string) string {
+	lastSlash := strings.LastIndex(image, "/")
+	lastColon := strings.LastIndex(image, ":")
+	if lastColon > lastSlash {
+		return image[:lastColon]
 	}
-	return img + "@" + m.ImageDigest
+	return image
 }
 
 func validateManifest(m contracts.ToolManifest) error {
@@ -65,11 +74,24 @@ func validateManifest(m contracts.ToolManifest) error {
 	if m.Image == "" {
 		return fmt.Errorf("image is required")
 	}
+	if !reImageField.MatchString(m.Image) {
+		return fmt.Errorf("image %q contains invalid characters (allowed: [a-z0-9./_:-], no digest)", m.Image)
+	}
+	repo := imageRepository(m.Image)
+	if strings.Contains(repo, "..") || strings.Contains(repo, "//") {
+		return fmt.Errorf("image %q contains path traversal or empty segment", m.Image)
+	}
 	if err := m.ValidateDigest(); err != nil {
 		return err
 	}
 	if len(m.CommandTemplate) == 0 {
 		return fmt.Errorf("command_template is required")
+	}
+	if len(m.AllowedFlags) == 0 {
+		return fmt.Errorf("allowed_flags is required")
+	}
+	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags); err != nil {
+		return err
 	}
 	if m.TimeoutSec < 1 {
 		return fmt.Errorf("timeout_sec must be >= 1")
@@ -89,9 +111,22 @@ func validateManifest(m contracts.ToolManifest) error {
 		return fmt.Errorf("engine_family is required")
 	}
 	switch m.InputType {
-	case "urls", "hosts", "cidr", "openapi", "none":
+	case "urls", "hosts", "domains", "cidr", "openapi", "none":
 	default:
 		return fmt.Errorf("invalid input_type %q", m.InputType)
+	}
+	switch m.NetworkProfile {
+	case "", "target", "intel", "offline":
+	default:
+		return fmt.Errorf("invalid network_profile %q", m.NetworkProfile)
+	}
+	if m.NetworkProfile == "intel" && len(m.IntelHosts) == 0 {
+		return fmt.Errorf("network_profile \"intel\" requires at least one intel_hosts entry")
+	}
+	for _, host := range m.IntelHosts {
+		if _, err := ValidateDomain(host); err != nil {
+			return fmt.Errorf("invalid intel_hosts entry %q: %w", host, err)
+		}
 	}
 	switch m.OutputFormat {
 	case "jsonl", "json", "xml", "text":

@@ -1,0 +1,64 @@
+name: Pin Tool Image Digests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  pin-images:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+
+      - name: Resolve and pin image digests
+        run: python3 scripts/pin_images.py --tools-dir tools
+
+      - name: Verify all manifests and Dockerfiles are pinned
+        run: python3 scripts/pin_images.py --tools-dir tools --check
+
+      - name: Verify pinned image versions
+        run: |
+          set -euo pipefail
+          report="/tmp/version_check.md"
+          echo "| Tool | Pinned Ref | Version Output |" > "$report"
+          echo "|---|---|---|" >> "$report"
+          for m in tools/*/manifest.yaml; do
+            name=$(python3 -c "import pathlib,sys; sys.path.insert(0,'scripts'); import pin_images; print(pin_images.parse_simple_manifest(pathlib.Path(sys.argv[1]))['name'])" "$m")
+            image=$(python3 -c "import pathlib,sys; sys.path.insert(0,'scripts'); import pin_images; print(pin_images.parse_simple_manifest(pathlib.Path(sys.argv[1]))['image'])" "$m")
+            digest=$(python3 -c "import pathlib,sys; sys.path.insert(0,'scripts'); import pin_images; print(pin_images.parse_simple_manifest(pathlib.Path(sys.argv[1]))['image_digest'])" "$m")
+            ref="${image}@${digest}"
+            out=$(docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges "$ref" -version 2>&1 || docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges "$ref" --version 2>&1 || true)
+            first=$(printf '%s' "$out" | head -n 1 | tr '|' '/')
+            echo "| \`${name}\` | \`${ref}\` | \`${first}\` |" >> "$report"
+          done
+          cat "$report"
+
+      - name: Open PR with pinned digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "All digests are already up to date."
+            exit 0
+          fi
+          branch="chore/pin-image-digests"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add tools/*/manifest.yaml tools/*/Dockerfile
+          git commit -m "Pin container image digests in manifests and Dockerfiles"
+          git push --force-with-lease origin "$branch"
+          body=$(cat /tmp/version_check.md)
+          gh pr create --base main --head "$branch" \
+            --title "Pin container image digests" \
+            --body "$body" || true

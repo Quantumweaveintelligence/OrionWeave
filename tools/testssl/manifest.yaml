@@ -1,0 +1,30 @@
+name: testssl
+version: "3.2.5"
+image: "orionweave/testssl"
+image_digest: "sha256:a7aff88b780f91b114dc40ed5265c1668eda67df204264da13e1c562bcafe384"  # source-tag: 3.2.5
+# Tiering rationale (safe-active):
+#   Only non-intrusive protocol, server-default, and cipher-enumeration checks are allowlisted.
+#   Intrusive vulnerability probes (heartbleed, ccs, renegotiation DoS, robot, etc.) and all
+#   file-output / proxy / CA flags (--jsonfile, --logfile, --csvfile, --outfile, --file, --proxy,
+#   --add-ca) are excluded. The wrapper writes JSON to a mktemp file in /tmp and cats it to stdout.
+# SNI limitation:
+#   input_type: hosts enforces IP literals only via ParseTargets (no DNS inside tool container),
+#   so virtual-hosted TLS targets are inspected without SNI unless a future slot passes SNI explicitly.
+command_template:
+  - "--protocols"
+  - "--server-defaults"
+  - "--cipher-per-proto"
+  - "--fast"
+  - "{{targets}}"
+allowed_flags: ["--protocols", "--server-defaults", "--cipher-per-proto", "--fast"]
+input_type: hosts
+timeout_sec: 120
+cpu_limit: "1.0"
+mem_limit: "512m"
+output_format: json
+tier: safe-active
+engine_family: testssl-sh
+speaks_http: false
+needs_tls_passthrough: true
+network_profile: target
+licence: GPL-2.0

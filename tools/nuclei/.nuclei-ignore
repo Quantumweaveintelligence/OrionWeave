@@ -1,0 +1,7 @@
+# Defense-in-depth only. The real control is template curation at image build
+# time (tools/nuclei/curate_templates.py): excluded protocols, deny tags, and
+# unsafe templates are absent from /home/orion/nuclei-templates.
+tags:
+  - dos
+  - fuzz
+  - intrusive

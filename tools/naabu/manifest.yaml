@@ -2,7 +2,7 @@ name: naabu
 version: "2.3.3"
 image: "projectdiscovery/naabu"
 # Pinned digest from `docker inspect --format='{{index .RepoDigests 0}}' projectdiscovery/naabu:v2.3.3`
-image_digest: "sha256:75783ea37aa6b78addf29eaab3af8be048a677c3fe644407e7abd3eb373bae2c"
+image_digest: "sha256:75783ea37aa6b78addf29eaab3af8be048a677c3fe644407e7abd3eb373bae2c"  # source-tag: v2.3.3
 # Connect scan only (no CAP_NET_RAW). -Pn skips host discovery (IPs only, no DNS).
 # Targets passed as positional args after -- by the command builder.
 # -rate is requests/sec for connect scans. nft ct state new limit set 10-20% above this.
@@ -18,6 +18,7 @@ command_template:
   - "-p"
   - "{{ports}}"
   - "{{targets}}"
+allowed_flags: ["-scan-type", "-Pn", "-silent", "-json", "-rate", "-p"]
 input_type: hosts
 timeout_sec: 600
 cpu_limit: "0.5"

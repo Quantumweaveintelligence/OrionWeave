@@ -73,3 +73,76 @@ def test_scope_record_matches_json_schema() -> None:
         },
     )
     jsonschema.validate(scope.model_dump(exclude_none=True), _load_schema("scope_record.schema.json"))
+
+
+def _base_manifest(allowed_flags: list[str], command_template: list[str] | None = None) -> dict:
+    return {
+        "name": "nuclei",
+        "version": "3.11.1",
+        "image": "orionweave/nuclei",
+        "image_digest": "sha256:" + "a" * 64,
+        "command_template": command_template or ["-rate-limit", "{{rate}}", "-u", "{{targets}}"],
+        "allowed_flags": allowed_flags,
+        "input_type": "urls",
+        "timeout_sec": 300,
+        "cpu_limit": "1.0",
+        "mem_limit": "512m",
+        "output_format": "jsonl",
+        "tier": "safe-active",
+        "engine_family": "projectdiscovery-nuclei",
+        "speaks_http": True,
+        "needs_tls_passthrough": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "-type=http",
+        "-exclude-type=code,file,headless,javascript,ssl,dns,network,websocket,whois",
+        "-severity=info,low,medium,high,critical",
+        "-retries=0",
+        "-rate-limit",
+        "-ni",
+        "--tls_config=disable",
+        "--json_out=-",
+    ],
+)
+def test_tool_manifest_allowed_flags_accepts_valid_pins(flag: str) -> None:
+    schema = _load_schema("tool_manifest.schema.json")
+    manifest = _base_manifest([flag])
+    jsonschema.validate(manifest, schema)
+
+
+@pytest.mark.parametrize(
+    "bad_flag",
+    [
+        "-t=/opt/nuclei-templates",
+        "-type=http;id",
+        "-type=$(id)",
+        "-type=`id`",
+        "-type=http ssl",
+        "-type=..foo",
+        "-type=http,../etc",
+        "-rate-limit={{rate}}",
+        "{{rate}}",
+        "-flag=",
+        "no-dash",
+    ],
+)
+def test_tool_manifest_allowed_flags_rejects_unsafe_values(bad_flag: str) -> None:
+    schema = _load_schema("tool_manifest.schema.json")
+    manifest = _base_manifest([bad_flag])
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(manifest, schema)
+
+
+def test_tool_manifest_accepts_optional_image_id() -> None:
+    schema = _load_schema("tool_manifest.schema.json")
+    manifest = _base_manifest(["-rate-limit", "-ni"])
+    manifest["image_id"] = "sha256:" + "b" * 64
+    jsonschema.validate(manifest, schema)
+
+    manifest["image_id"] = "not-a-sha"
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(manifest, schema)

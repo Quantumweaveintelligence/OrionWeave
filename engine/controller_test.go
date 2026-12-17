@@ -3,9 +3,16 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 	"os"
 	"strings"
 	"sync"
@@ -19,26 +26,26 @@ import (
 // --- Mock Sandbox ---
 
 type mockSandbox struct {
-	mu              sync.Mutex
-	createErr       error
-	setupErr        error
-	addToolErr      error
-	removeToolErr   error
-	abortErr        error
-	teardownErr     error
-	verifyErr       error
-	abortCalled     atomic.Int32
-	teardownCalled  atomic.Int32
-	verifyCalled    atomic.Int32
-	abortOrder      []string
-	createCalled    bool
-	reapErrors          []error
-	reapSwept           []string
-	reapCallCount       int
-	reapConcurrent      int32
-	reapMaxConcurrent   int32
-	abortHook       func()
-	verifyHook      func()
+	mu                sync.Mutex
+	createErr         error
+	setupErr          error
+	addToolErr        error
+	removeToolErr     error
+	abortErr          error
+	teardownErr       error
+	verifyErr         error
+	abortCalled       atomic.Int32
+	teardownCalled    atomic.Int32
+	verifyCalled      atomic.Int32
+	abortOrder        []string
+	createCalled      bool
+	reapErrors        []error
+	reapSwept         []string
+	reapCallCount     int
+	reapConcurrent    int32
+	reapMaxConcurrent int32
+	abortHook         func()
+	verifyHook        func()
 }
 
 func (m *mockSandbox) CreateNetns(_ context.Context, _ string) (string, error) {
@@ -115,23 +122,65 @@ func (m *mockSandbox) Reap(_ context.Context, _ bool) ([]string, error) {
 // --- Mock Runner ---
 
 type mockRunner struct {
-	mu              sync.Mutex
-	createErr       error
-	startErr        error
-	waitResult      ContainerResult
-	waitErr         error
-	waitDelay       time.Duration
-	captureData     []byte
-	captureErr      error
-	removeErr       error
-	removeCalled    atomic.Int32
-	removeCtxErr    error
+	mu               sync.Mutex
+	createSpec       ContainerSpec
+	createErr        error
+	startErr         error
+	startHook        func()
+	waitResult       ContainerResult
+	waitErr          error
+	waitDelay        time.Duration
+	captureData      []byte
+	captureTruncated bool
+	captureErr       error
+	removeErr        error
+	removeCalled     atomic.Int32
+	removeCtxErr     error
 }
 
-func (m *mockRunner) Create(_ context.Context, _ ContainerSpec) (string, error) {
+type fakeProxyTrafficMonitor struct {
+	mu      sync.Mutex
+	stats   contracts.ProxyTrafficStats
+	handler func(string)
+	aborts  atomic.Int32
+}
+
+func (m *fakeProxyTrafficMonitor) TrafficStats() contracts.ProxyTrafficStats {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stats
+}
+
+func (m *fakeProxyTrafficMonitor) SetRouteViolationHandler(handler func(string)) {
+	m.mu.Lock()
+	m.handler = handler
+	m.mu.Unlock()
+}
+
+func (m *fakeProxyTrafficMonitor) Abort() {
+	m.aborts.Add(1)
+}
+
+func (m *fakeProxyTrafficMonitor) passthrough(reason string) {
+	m.mu.Lock()
+	m.stats.PassthroughConnections++
+	handler := m.handler
+	m.mu.Unlock()
+	if handler != nil {
+		handler(reason)
+	}
+}
+
+func (m *mockRunner) Create(_ context.Context, spec ContainerSpec) (string, error) {
+	m.mu.Lock()
+	m.createSpec = spec
+	m.mu.Unlock()
 	return "ctr-456", m.createErr
 }
 func (m *mockRunner) Start(_ context.Context, _ string) error {
+	if m.startHook != nil {
+		m.startHook()
+	}
 	return m.startErr
 }
 func (m *mockRunner) Wait(ctx context.Context, _ string) (ContainerResult, error) {
@@ -144,8 +193,8 @@ func (m *mockRunner) Wait(ctx context.Context, _ string) (ContainerResult, error
 	}
 	return m.waitResult, m.waitErr
 }
-func (m *mockRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, error) {
-	return m.captureData, m.captureErr
+func (m *mockRunner) CaptureStdout(_ context.Context, _ string, _ int64) ([]byte, bool, error) {
+	return m.captureData, m.captureTruncated, m.captureErr
 }
 func (m *mockRunner) Remove(ctx context.Context, _ string) error {
 	m.removeCalled.Add(1)
@@ -168,8 +217,8 @@ func testScope(hardStop bool) contracts.ScopeRecord {
 			WildcardPolicy: "queue_for_admin",
 		},
 		OutOfScope: contracts.OutOfScope{
-			Hosts:     []string{},
-			Paths:     []string{},
+			Hosts:          []string{},
+			Paths:          []string{},
 			DangerousURLs:  []string{},
 			MethodsBlocked: []string{},
 		},
@@ -188,6 +237,151 @@ func testScope(hardStop bool) contracts.ScopeRecord {
 	}
 }
 
+func TestNucleiProxyRequirementsFailClosed(t *testing.T) {
+	base := contracts.ToolManifest{Name: "nuclei", SpeaksHTTP: true, AllowedFlags: []string{"-retries=0"}}
+	if err := validateNucleiProxyRequirements(base, true, true); err != nil {
+		t.Fatalf("valid interception manifest rejected: %v", err)
+	}
+	cases := []struct {
+		name       string
+		manifest   contracts.ToolManifest
+		hasMonitor bool
+		hasCACert  bool
+		want       string
+	}{
+		{"not HTTP", contracts.ToolManifest{Name: "nuclei"}, true, true, "speaks_http=true"},
+		{"passthrough", contracts.ToolManifest{Name: "nuclei", SpeaksHTTP: true, NeedsTLSPassthrough: true}, true, true, "needs_tls_passthrough must be false"},
+		{"HTTP2", contracts.ToolManifest{Name: "nuclei", SpeaksHTTP: true, RequiresHTTP2: true}, true, true, "requires_http2 must be false"},
+		{"missing route monitor", base, false, true, "traffic monitor"},
+		{"missing CA trust", base, true, false, "CA trust"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateNucleiProxyRequirements(tc.manifest, tc.hasMonitor, tc.hasCACert)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateNucleiArgvRequiresZeroRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want bool
+	}{
+		{"pinned zero", []string{"-silent", "-retries=0", "https://example.com"}, false},
+		{"space separated zero", []string{"-retries", "0"}, true},
+		{"missing", []string{"-silent"}, true},
+		{"nonzero", []string{"-retries=1"}, true},
+		{"repeated", []string{"-retries=0", "-retries=0"}, true},
+		{"space separated additional retry", []string{"-retries=0", "-retries", "3"}, true},
+		{"short retry alias", []string{"-retries=0", "-retry"}, true},
+		{"long spelling", []string{"-retries=0", "--retries=0"}, true},
+		{"leading zero value", []string{"-retries=00"}, true},
+		{"padded value", []string{"-retries=0 "}, true},
+		{"padded option", []string{" -retries=0"}, true},
+		{"tls bypass", []string{"-insecure", "-retries=0"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateNucleiArgv(tc.argv)
+			if (err != nil) != tc.want {
+				t.Fatalf("validateNucleiArgv(%v) error=%v, want error=%v", tc.argv, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestControllerAbortsNucleiOnPassthroughRouteAndReturnsStats(t *testing.T) {
+	manifestYAML := `name: nuclei
+version: "3.11.1"
+image: "projectdiscovery/nuclei"
+image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+command_template: ["-jsonl", "-silent", "-retries=0", "{{targets}}"]
+allowed_flags: ["-jsonl", "-silent", "-retries=0"]
+input_type: urls
+timeout_sec: 60
+cpu_limit: "1.0"
+mem_limit: "512m"
+output_format: jsonl
+tier: safe-active
+engine_family: projectdiscovery-nuclei
+speaks_http: true
+needs_tls_passthrough: false
+requires_http2: false
+`
+	toolsDir := t.TempDir()
+	writeManifest(t, toolsDir, "nuclei", manifestYAML)
+	monitor := &fakeProxyTrafficMonitor{}
+	runner := &mockRunner{startHook: func() { monitor.passthrough("TLS passthrough selected") }}
+	sandbox := &mockSandbox{}
+	controller := NewJobController(sandbox, runner, NewManifestLoader(toolsDir), 18080)
+	if err := controller.SetProxyTrafficMonitor(monitor); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.SetProxyCACertPEM(testProxyCACertPEM(t)); err != nil {
+		t.Fatalf("set proxy CA: %v", err)
+	}
+	if err := controller.Start(context.Background()); err != nil {
+		t.Fatalf("controller Start: %v", err)
+	}
+
+	now := time.Now().UTC()
+	scope := testScope(true)
+	scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+	scope.Limits.Window.End = now.Add(time.Minute).Format(time.RFC3339)
+	stepRunner := NewControllerReconStepRunner(controller, NewManifestLoader(toolsDir), "nuclei", nil)
+	out, err := stepRunner.RunStep(context.Background(), "nuclei", []ScopedAsset{{Value: "https://example.com"}}, nil, scope)
+	if !errors.Is(err, ErrProxyRouteViolation) || !strings.Contains(err.Error(), "TLS passthrough selected") {
+		t.Fatalf("RunStep error=%v, want clear passthrough route violation", err)
+	}
+	if sandbox.abortCalled.Load() != 1 {
+		t.Fatalf("route violation abort calls=%d, want 1", sandbox.abortCalled.Load())
+	}
+	if monitor.aborts.Load() != 1 {
+		t.Fatalf("proxy abort calls=%d, want 1", monitor.aborts.Load())
+	}
+	if runner.removeCalled.Load() != 1 {
+		t.Fatalf("route violation container removals=%d, want 1", runner.removeCalled.Load())
+	}
+	if out.ProxyTraffic.PassthroughConnections != 1 {
+		t.Fatalf("failed job result omitted passthrough route count: %+v", out.ProxyTraffic)
+	}
+	runner.mu.Lock()
+	mountedCA := append([]byte(nil), runner.createSpec.ProxyCACertPEM...)
+	mountedCAEnv := runner.createSpec.Env["SSL_CERT_FILE"]
+	runner.mu.Unlock()
+	if len(mountedCA) == 0 {
+		t.Fatal("Nuclei container was created without the proxy CA trust certificate")
+	}
+	if mountedCAEnv != "/etc/orionweave/ca.pem" {
+		t.Fatalf("Nuclei SSL_CERT_FILE=%q, want mounted proxy CA path", mountedCAEnv)
+	}
+}
+
+func testProxyCACertPEM(t *testing.T) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "OrionWeave test proxy CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
 func testJob() contracts.ScanJob {
 	return contracts.ScanJob{
 		Version:      "1.0.0",
@@ -197,7 +391,7 @@ func testJob() contracts.ScanJob {
 		Tier:         contracts.TierSafeActive,
 		ScopeSHA256:  "abc123",
 		PinnedDNS:    map[string][]string{"example.com": {"93.184.216.34"}},
-		Targets:      []string{"93.184.216.34"},
+		Targets:      []string{"https://93.184.216.34/"},
 	}
 }
 
@@ -874,7 +1068,8 @@ func TestRunJobTimeoutRemoveGetsLiveContext(t *testing.T) {
 version: "1.6.10"
 image: "projectdiscovery/httpx"
 image_digest: "sha256:2d5b7a7d8bb4e590da4ad1a1674f9b95db5ab6f69b605d123df7e210ea91a64b"
-command_template: ["-l", "/work/targets.txt", "-json"]
+command_template: ["-json", "{{targets}}"]
+allowed_flags: ["-json"]
 input_type: urls
 timeout_sec: 1
 cpu_limit: "1.0"
@@ -1167,5 +1362,32 @@ func TestUnexpectedStateDuringVerifyCleanExits(t *testing.T) {
 	c.mu.Unlock()
 	if !strings.Contains(reapErrMsg, "recovering") {
 		t.Fatalf("reapErr must name the observed state (recovering), got: %s", reapErrMsg)
+	}
+}
+
+func TestRunJob_StdoutTruncatedFailsAndAudits(t *testing.T) {
+	setupTestManifest(t)
+	sb := &mockSandbox{}
+	rn := &mockRunner{
+		captureData:      []byte(`{"partial":true}`),
+		captureTruncated: true,
+	}
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	c := testController(sb, rn, func() time.Time { return now })
+	startTestController(t, c)
+
+	out, err := c.RunJob(context.Background(), testJob(), testScope(false))
+	if !errors.Is(err, ErrStdoutTruncated) {
+		t.Fatalf("expected ErrStdoutTruncated, got %v", err)
+	}
+	if string(out) != `{"partial":true}` {
+		t.Fatalf("expected partial stdout returned for inspection, got %q", string(out))
+	}
+	if c.State() != JobStateFailed {
+		t.Fatalf("expected JobStateFailed on truncation, got %v", c.State())
+	}
+	events := c.TruncatedJobs()
+	if len(events) != 1 || events[0].Reason != "stdout_truncated" || events[0].Bytes != len(out) || !events[0].At.Equal(now) {
+		t.Fatalf("unexpected truncation audit events: %+v", events)
 	}
 }

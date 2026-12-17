@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -25,15 +25,22 @@ jobs:
           go test -bench=BenchmarkOPAEvaluationMeanLatency -benchmem ./proxy
           go vet ./...
 
-      - name: Python contract & adapter tests + ruff
+      - name: Proxy target limiter and abort race gate
+        timeout-minutes: 8
+        run: |
+          go test -race -count=10 -timeout 7m ./proxy -run '^(TestTargetRateLimiterSeparatesTargetsAndCapsBucketAtOne|TestTargetRateLimitIPKeyNormalization|TestTargetRateLimiterAbortReleasesWaiters|TestTargetRateLimiterBoundsBucketMap|TestRateLimiterQueueFull|TestRateLimiterMaxWaitReturns429)$'
+          go test -race -count=1 -timeout 7m ./proxy -run '^(TestProxyTargetRateBoundAtFixtureAcrossRatesConcurrencyAndRedirects|TestProxyHTTPSRateLimitsRequestsInsideOneTLSConnection|TestTransparentTLSDoesNotNegotiateHTTP2|TestAbortKillsActiveConnectionsQuickly)$'
+
+      - name: Python contract, adapter & pinning tests + ruff + digest pin check
         run: |
           pip install pydantic jsonschema pytest ruff
-          PYTHONPATH=.:contracts/python:adapters pytest contracts/python/tests adapters/tests -v
-          ruff check contracts adapters
+          PYTHONPATH=.:contracts/python:adapters pytest contracts/python/tests adapters/tests scripts/test_pin_images.py -v
+          ruff check contracts adapters scripts
+          python3 scripts/pin_images.py --tools-dir tools --check
 
   linux-spikes:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install nftables, conntrack, and pinned gVisor runsc
@@ -53,10 +60,12 @@ jobs:
         timeout-minutes: 3
         run: sudo bash spikes/01_netns_nftables_docker.sh
 
-      - name: Build Httpx image & Run Spike 02 (gVisor runsc + Playwright)
-        timeout-minutes: 6
+      - name: Build Httpx, SSLyze, and testssl images & Run Spike 02 (gVisor runsc + Playwright)
+        timeout-minutes: 8
         run: |
           docker build -t orionweave/httpx:1.6.10 tools/httpx
+          docker build -t orionweave/sslyze:7.0.1 tools/sslyze
+          docker build -t orionweave/testssl:3.2.5 tools/testssl
           sudo REQUIRE_GVISOR=true bash spikes/02_gvisor_playwright.sh
 
       - name: Run Spike 04 (namespace model proof)
@@ -65,16 +74,53 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
 
       - name: Run Linux-gated Go sandbox & nft tests
-        timeout-minutes: 5
+        timeout-minutes: 14
         run: |
+          set -o pipefail
           nft --version
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP'
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP|TestLinuxReconRealToolsIntegration|TestLinuxReconChainEndToEnd|TestLinuxReconChainRealSandbox|TestLinuxReconNegativeScopeBlocked|TestLinuxRunnerCleanupOnError|TestLinuxRunnerStdinAndStdoutCap|TestLinuxTLSToolsPassthroughIntegration|TestToolRunTimeout_Bounds|TestRunCommandWithTimeout_KillsHang|TestValidateDest_GatewayIPRejectedOnAnyPort|TestValidateDest_GatewayIPAndIPv6Rejected|TestParseOriginalDst_ShortOversizedAndNonIPv4|TestAcceptLoopDirectToProxyRejected|TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards|TestServeAcceptLoop_ReleasesSemaphoreSlot|TestServeAcceptLoop_NonDNATPassesThrough|TestServeAcceptLoop_ContextCancel' 2>&1 | tee /tmp/linux-spike-tests.log
+          go test -race -count=20 -timeout 5m ./engine -run 'TestAcceptLoopDirectToProxyRejected|TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards|TestServeAcceptLoop_ReleasesSemaphoreSlot|TestServeAcceptLoop_NonDNATPassesThrough'
+
+      - name: Fail if any test was silently skipped
+        run: |
+          if grep -qF -- '--- SKIP' /tmp/linux-spike-tests.log; then
+            echo "ERROR: One or more tests were silently skipped:"
+            grep -F -- '--- SKIP' /tmp/linux-spike-tests.log
+            exit 1
+          fi
+
+      - name: Assert every required test name passed
+        run: |
+          rc=0
+          for name in \
+            TestLinuxReconRealToolsIntegration \
+            TestLinuxReconChainRealSandbox \
+            TestLinuxReconNegativeScopeBlocked \
+            TestLinuxRunnerCleanupOnError \
+            TestLinuxRunnerStdinAndStdoutCap \
+            TestLinuxTLSToolsPassthroughIntegration \
+            TestToolRunTimeout_Bounds \
+            TestRunCommandWithTimeout_KillsHang \
+            TestValidateDest_GatewayIPRejectedOnAnyPort \
+            TestValidateDest_GatewayIPAndIPv6Rejected \
+            TestParseOriginalDst_ShortOversizedAndNonIPv4 \
+            TestAcceptLoopDirectToProxyRejected \
+            TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards \
+            TestServeAcceptLoop_ReleasesSemaphoreSlot \
+            TestServeAcceptLoop_NonDNATPassesThrough \
+            TestServeAcceptLoop_ContextCancel; do
+            if ! grep -qF -- "--- PASS: ${name} (" /tmp/linux-spike-tests.log; then
+              echo "ERROR: ${name} not found as --- PASS in test log"
+              rc=1
+            fi
+          done
+          exit $rc
 
       - name: Ruleset fail-closed self-test (must fail)
         timeout-minutes: 3
@@ -175,6 +221,106 @@ jobs:
           echo "$OUT6" | grep -q "Reap did not delete conntrack for pause IP"
           rm -rf /tmp/ow-selftest
           echo "OK: All 6 fail-closed self-tests failed with expected invariants."
+
+      - name: Build, audit, and verify Nuclei image content hashes
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          git diff --exit-code tools/nuclei/manifest.yaml
+          docker build --no-cache -t orionweave/nuclei:3.11.1 tools/nuclei
+
+          # Cross-runner supply-chain check: verify reproducible binary and template
+          # tree hashes against tools/nuclei/curation_baseline.json.
+          EXP_BIN=$(python3 -c 'import json; print(json.load(open("tools/nuclei/curation_baseline.json"))["nuclei_binary_sha256"])')
+          EXP_SUMS=$(python3 -c 'import json; print(json.load(open("tools/nuclei/curation_baseline.json"))["templates_sha256sums_sha256"])')
+          GOT_BIN=$(docker run --rm --network=none --read-only --entrypoint sh orionweave/nuclei:3.11.1 -c 'sha256sum /usr/local/bin/nuclei' | awk '{print $1}')
+          GOT_SUMS=$(docker run --rm --network=none --read-only --entrypoint sh orionweave/nuclei:3.11.1 -c 'sha256sum /home/orion/nuclei-templates/sha256sums.txt' | awk '{print $1}')
+          echo "nuclei_binary_sha256=$GOT_BIN (expected $EXP_BIN)"
+          echo "templates_sha256sums_sha256=$GOT_SUMS (expected $EXP_SUMS)"
+          test "$GOT_BIN" = "$EXP_BIN"
+          test "$GOT_SUMS" = "$EXP_SUMS"
+
+          # Final-image filesystem audit and offline read-only -validate.
+          CID=$(docker create --network=none orionweave/nuclei:3.11.1)
+          TMP_TPL=$(mktemp -d)
+          trap 'rm -rf "$TMP_TPL"; docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          docker cp "$CID:/home/orion/nuclei-templates" "$TMP_TPL/templates"
+          docker run --rm -v "$(pwd)/tools/nuclei/curate_templates.py:/audit.py:ro" -v "$TMP_TPL/templates:/templates:ro" python:3.12-alpine@sha256:7e8fa302a22b218fe786f6ec9eb7c04398282d58c6b95cc43147aad869d295b5 sh -c 'pip install -q --no-cache-dir PyYAML==6.0.2 && python3 /audit.py --audit-dir /templates --verify-sha256 /templates/sha256sums.txt'
+          docker run --rm --network=none --read-only --tmpfs /tmp orionweave/nuclei:3.11.1 -type=http -exclude-type=code,dns,file,headless,javascript,ssl,tcp,websocket,whois,workflow -tags=cve,misconfig,exposure,tech -exclude-tags=dos,fuzz,intrusive -severity=info,low,medium,high,critical -ni -duc -validate
+
+          # Ephemeral CI-only runner pin: BuildKit .Id is not reproducible across
+          # runners and there is no registry RepoDigest yet, so pin the CI-built
+          # .Id into image_id and provisional image_digest under CI=true only.
+          if [ "${CI:-}" != "true" ]; then
+            echo "ERROR: ephemeral manifest.yaml rewrite requires CI=true"
+            exit 1
+          fi
+          CI_NUCLEI_ID=$(docker image inspect --format "{{.Id}}" orionweave/nuclei:3.11.1)
+          echo "ci_nuclei_image_id=$CI_NUCLEI_ID"
+          sed -i "s|^image_digest: \"sha256:[a-f0-9]\\{64\\}\"|image_digest: \"${CI_NUCLEI_ID}\"|" tools/nuclei/manifest.yaml
+          sed -i "s|^image_id: \"sha256:[a-f0-9]\\{64\\}\"|image_id: \"${CI_NUCLEI_ID}\"|" tools/nuclei/manifest.yaml
+
+      - name: Verify old control paths exist in curated templates
+        run: |
+          echo "Checking which of the original 11 control paths exist in the curated set:"
+          for p in '/.env' '/.git/config' '/robots.txt' '/server-status' '/wp-login.php' '/swagger.json' '/actuator/health' '/phpinfo.php' '/metrics' '/api/v1/health' '/ow-redirect-dest'; do
+            count=$(docker run --rm --network=none --read-only --entrypoint sh orionweave/nuclei:3.11.1 -c "grep -rl \"$p\" /home/orion/nuclei-templates/http/ 2>/dev/null | wc -l")
+            echo "  $count templates reference $p"
+          done
+
+      - name: Nuclei manifest & acceptance gate (canary + negative + positive control + 3x curated)
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/nuclei-acceptance-logs
+          : > /tmp/nuclei-acceptance.log
+          go test -v -count=1 ./engine -run '^(TestVerifyManifestImage|TestNucleiManifestPolicyAndArgv)$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiCanaryThroughProxy$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiCanaryNegativeScope$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiRedirectMatrix$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiAcceptancePositiveControl$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=3 ./engine -run '^TestLinuxNucleiThroughProxyAcceptance$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
+
+      - name: Assert Nuclei acceptance gate passed without skips
+        run: |
+          set -euo pipefail
+          LOG=/tmp/nuclei-acceptance.log
+          if grep -qE -- '--- (SKIP|FAIL):|panic:' "$LOG"; then
+            echo "ERROR: Nuclei acceptance gate had SKIP, FAIL, or panic:"
+            grep -E -- '--- (SKIP|FAIL):|panic:' "$LOG"
+            exit 1
+          fi
+          grep -qE '^ok[[:space:]]+github\.com/quantumweave/orionweave/engine' "$LOG"
+          PASS_VM=$(grep -cE '^--- PASS: TestVerifyManifestImage \(' "$LOG" || true)
+          PASS_NM=$(grep -cE '^--- PASS: TestNucleiManifestPolicyAndArgv \(' "$LOG" || true)
+          PASS_CP=$(grep -cE '^--- PASS: TestLinuxNucleiCanaryThroughProxy \(' "$LOG" || true)
+          PASS_CN=$(grep -cE '^--- PASS: TestLinuxNucleiCanaryNegativeScope \(' "$LOG" || true)
+          PASS_RM=$(grep -cE '^--- PASS: TestLinuxNucleiRedirectMatrix \(' "$LOG" || true)
+          PASS_PC=$(grep -cE '^--- PASS: TestLinuxNucleiAcceptancePositiveControl \(' "$LOG" || true)
+          PASS_AC=$(grep -cE '^--- PASS: TestLinuxNucleiThroughProxyAcceptance \(' "$LOG" || true)
+          echo "counts: VerifyManifestImage=$PASS_VM ManifestPolicy=$PASS_NM CanaryPos=$PASS_CP CanaryNeg=$PASS_CN RedirectMatrix=$PASS_RM PositiveControl=$PASS_PC Acceptance=$PASS_AC"
+          test "$PASS_VM" -eq 1
+          test "$PASS_NM" -eq 1
+          test "$PASS_CP" -eq 1
+          test "$PASS_CN" -eq 1
+          test "$PASS_RM" -eq 1
+          test "$PASS_PC" -eq 1
+          test "$PASS_AC" -eq 3
+
+      - name: Upload Nuclei acceptance failure logs
+        if: failure()
+        run: |
+          sudo chmod -R a+r /tmp/nuclei-acceptance.log /tmp/nuclei-acceptance-logs || true
+
+      - name: Upload Nuclei acceptance failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuclei-acceptance-failure-logs
+          if-no-files-found: warn
+          path: |
+            /tmp/nuclei-acceptance.log
+            /tmp/nuclei-acceptance-logs/
 
       - name: Independent cleanup check (always)
         if: always()

@@ -1,0 +1,23 @@
+name: cdncheck
+version: "1.4.0"
+image: "projectdiscovery/cdncheck"
+# Unpinned placeholder: run .github/workflows/pin-images.yml (workflow_dispatch) to resolve real sha256 digest.
+image_digest: "sha256:2488aed7fa8bceb8893f193a9a3c1b7e7bf8209618ebc9bc1b64c292b92aaf60"  # source-tag: v1.4.0
+command_template:
+  - "-silent"
+  - "-jsonl"
+  - "-no-color"
+  - "-i"
+  - "{{targets}}"
+allowed_flags: ["-silent", "-jsonl", "-no-color", "-i"]
+input_type: hosts
+timeout_sec: 120
+cpu_limit: "0.5"
+mem_limit: "256m"
+output_format: jsonl
+tier: passive
+engine_family: projectdiscovery-cdncheck
+speaks_http: false
+needs_tls_passthrough: false
+network_profile: offline
+licence: MIT
