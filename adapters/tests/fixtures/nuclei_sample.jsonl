@@ -1,0 +1,3 @@
+{"template-id":"cve-2021-44228-log4j","info":{"name":"Log4j RCE (CVE-2021-44228)","severity":"critical"},"type":"http","host":"https://target.example.com","matched-at":"https://target.example.com/api/v1","matcher-name":"body-match","ip":"10.0.0.1","port":443}
+{"template-id":"tech-detect-nginx","info":{"name":"Nginx Version Detection","severity":"info"},"type":"http","host":"https://target.example.com","matched-at":"https://target.example.com/","matcher-name":"header-match","extracted-results":["nginx/1.21.0"],"ip":"10.0.0.1","port":443}
+{"template-id":"misconfig-cors","info":{"name":"CORS Misconfiguration","severity":"medium"},"type":"http","host":"https://target.example.com","matched-at":"https://target.example.com/api/cors","ip":"10.0.0.1","port":443}
