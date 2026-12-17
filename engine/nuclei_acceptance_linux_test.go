@@ -759,8 +759,12 @@ func TestLinuxNucleiRedirectMatrix(t *testing.T) {
 	nftScope.Limits.MaxWaitMS = 2000
 
 	// proxyScope excludes 172.31.0.4 and port 8080, proving OPA denies E2 and E4.
+	// CIDRs must also be narrowed: the OPA host_allowed rule accepts bare-IP
+	// hosts that fall inside in_scope.cidrs, so leaving 172.31.0.0/24 would let
+	// 172.31.0.4 through despite being absent from Hosts.
 	proxyScope := canaryScope(now)
 	proxyScope.InScope.Hosts = []string{"172.31.0.2"}
+	proxyScope.InScope.CIDRs = []string{"172.31.0.2/32"}
 	proxyScope.InScope.Ports = []int{80}
 	proxyScope.Limits.MaxRPS = 50
 	proxyScope.Limits.MaxQueueDepth = 20
