@@ -72,7 +72,7 @@ def test_happy_path_fixture() -> None:
 
 # ---------------------------------------------------------------------------
 # 2. Truncated final line
-#    Mutation: remove JSONDecodeError catch → crash instead of skip
+#    Mutation: remove try/except around json.loads → crash instead of skip
 # ---------------------------------------------------------------------------
 def test_truncated_final_line(tmp_path: Path) -> None:
     p = tmp_path / "trunc.jsonl"
@@ -87,7 +87,7 @@ def test_truncated_final_line(tmp_path: Path) -> None:
 
 # ---------------------------------------------------------------------------
 # 3. Malformed middle line
-#    Mutation: remove json.loads error handler → crash on bad line
+#    Mutation: remove try/except around json.loads → crash on bad line
 # ---------------------------------------------------------------------------
 def test_malformed_middle_line(tmp_path: Path) -> None:
     p = tmp_path / "bad_middle.jsonl"
@@ -197,7 +197,7 @@ def test_truly_unknown_severity_skipped(tmp_path: Path) -> None:
 
 # ---------------------------------------------------------------------------
 # 7a. Missing required fields → skipped (with a valid line alongside)
-#     Mutation: remove template-id check → bad line passes validation
+#     Mutation: remove isinstance(raw_tid, str) check → non-string tid passes
 # ---------------------------------------------------------------------------
 def test_missing_required_fields_skipped(tmp_path: Path) -> None:
     p = tmp_path / "missing_fields.jsonl"
@@ -210,10 +210,20 @@ def test_missing_required_fields_skipped(tmp_path: Path) -> None:
             "host": "https://t.example.com",
         }
     )
-    p.write_text(valid + "\n" + no_tid + "\n", encoding="utf-8")
+    int_tid = json.dumps(
+        {
+            "template-id": 123,
+            "info": {"name": "Int TID", "severity": "high"},
+            "host": "https://t.example.com",
+            "matched-at": "https://t.example.com/int",
+        }
+    )
+    p.write_text(
+        valid + "\n" + no_tid + "\n" + int_tid + "\n", encoding="utf-8"
+    )
     result = nuclei_adapter.parse(p, _job())
     assert len(result.observations) == 1
-    assert result.skipped_lines == 1
+    assert result.skipped_lines == 2
 
 
 # ---------------------------------------------------------------------------
