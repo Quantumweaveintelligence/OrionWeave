@@ -33,6 +33,31 @@ type ScopeLimits struct {
 	HardStop      bool        `json:"hard_stop"`
 }
 
+// ProxyTrafficStats records which proxy route a tool job used. These counters
+// are snapshotted per job by the controller and included in its result.
+type ProxyTrafficStats struct {
+	InterceptedConnections uint64 `json:"intercepted_connections"`
+	PassthroughConnections uint64 `json:"passthrough_connections"`
+	ConnectAttempts        uint64 `json:"connect_attempts"`
+	TLSHandshakeFailures   uint64 `json:"tls_handshake_failures"`
+}
+
+// Difference returns a saturating counter delta from an earlier snapshot.
+func (s ProxyTrafficStats) Difference(before ProxyTrafficStats) ProxyTrafficStats {
+	delta := func(after, prior uint64) uint64 {
+		if after < prior {
+			return 0
+		}
+		return after - prior
+	}
+	return ProxyTrafficStats{
+		InterceptedConnections: delta(s.InterceptedConnections, before.InterceptedConnections),
+		PassthroughConnections: delta(s.PassthroughConnections, before.PassthroughConnections),
+		ConnectAttempts:        delta(s.ConnectAttempts, before.ConnectAttempts),
+		TLSHandshakeFailures:   delta(s.TLSHandshakeFailures, before.TLSHandshakeFailures),
+	}
+}
+
 type InScope struct {
 	Hosts            []string `json:"hosts"`
 	Wildcards        []string `json:"wildcards,omitempty"`
@@ -79,6 +104,7 @@ type ToolManifest struct {
 	Version             string   `json:"version" yaml:"version"`
 	Image               string   `json:"image" yaml:"image"`
 	ImageDigest         string   `json:"image_digest" yaml:"image_digest"`
+	ImageID             string   `json:"image_id,omitempty" yaml:"image_id,omitempty"`
 	CommandTemplate     []string `json:"command_template" yaml:"command_template"`
 	AllowedFlags        []string `json:"allowed_flags" yaml:"allowed_flags"`
 	InputType           string   `json:"input_type" yaml:"input_type"`

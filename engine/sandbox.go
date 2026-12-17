@@ -65,22 +65,30 @@ type ContainerRunner interface {
 
 // ContainerSpec defines a hardened container configuration.
 type ContainerSpec struct {
-	Image       string            // image@sha256:... (digest, not tag)
-	Command     []string          // built by BuildArgv, never a shell
-	Stdin       string            // optional stdin payload (e.g. hostnames for dnsx)
-	Env         map[string]string // SSL_CERT_FILE, etc.
-	NetworkMode string            // container:<pause-container-id>
-	Runtime     string            // runsc
-	User        string            // 10001:10001
-	ReadOnly    bool
-	CapDrop     []string // ["ALL"]
-	NoNewPrivs  bool
-	MemLimit    int64
-	CPULimit    float64
-	PidsLimit   int64
-	TmpfsSize   string // e.g. "64m"
-	Timeout     time.Duration
-	Labels      map[string]string // {"orionweave.job": jobID}
+	Image          string            // image@sha256:... (digest, not tag)
+	Command        []string          // built by BuildArgv, never a shell
+	Stdin          string            // optional stdin payload (e.g. hostnames for dnsx)
+	Env            map[string]string // SSL_CERT_FILE, etc.
+	ProxyCACertPEM []byte
+	Mounts         []ContainerMount
+	NetworkMode    string // container:<pause-container-id>
+	Runtime        string // runsc
+	User           string // 10001:10001
+	ReadOnly       bool
+	CapDrop        []string // ["ALL"]
+	NoNewPrivs     bool
+	MemLimit       int64
+	CPULimit       float64
+	PidsLimit      int64
+	TmpfsSize      string // e.g. "64m"
+	Timeout        time.Duration
+	Labels         map[string]string // {"orionweave.job": jobID}
+}
+
+type ContainerMount struct {
+	Source   string
+	Target   string
+	ReadOnly bool
 }
 
 // ContainerResult holds the exit status and any error from a container run.
@@ -99,11 +107,19 @@ type ProxyProcess interface {
 	Stdout() io.Reader
 }
 
+// ProxyTrafficMonitor exposes per-job interception route counters and can
+// abort a job immediately when a forbidden route is selected.
+type ProxyTrafficMonitor interface {
+	TrafficStats() contracts.ProxyTrafficStats
+	SetRouteViolationHandler(func(string))
+	Abort()
+}
+
 // JobState tracks the lifecycle state of a job within the controller.
 type JobState int
 
 const (
-	JobStateCreated  JobState = iota
+	JobStateCreated JobState = iota
 	JobStateRunning
 	JobStateDraining
 	JobStateAborting

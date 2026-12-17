@@ -1,0 +1,37 @@
+{
+  "templates_commit": "e7a2f7f0267cc447568b0463bf398a85685e6793",
+  "nuclei_binary_sha256": "c49588140f357cbdddd5436dec11201953a4c5390faeec90777f9ee2cfd70251",
+  "templates_sha256sums_sha256": "f2ffaede1932bfd20cb061fddedeb807c7ac2deb238b68699f1effeda17421a2",
+  "kept_tolerance_abs": 50,
+  "kept_tolerance_pct": 0.05,
+  "drop_tolerance_abs": 5,
+  "drop_tolerances_abs": {
+    "deny_tag:dos": 2,
+    "deny_tag:fuzz": 5,
+    "deny_tag:intrusive": 5,
+    "interactsh": 5,
+    "unsafe_key:unsafe": 2
+  },
+  "kept": 8835,
+  "drops": {
+    "deny_tag:dos": 4,
+    "deny_tag:fuzz": 26,
+    "deny_tag:intrusive": 378,
+    "excluded_key:code": 2,
+    "excluded_key:dns": 1,
+    "excluded_key:flow": 1273,
+    "excluded_key:headless": 4,
+    "excluded_key:javascript": 2,
+    "excluded_key:network": 1,
+    "excluded_key:self-contained": 928,
+    "excluded_key:ssl": 1,
+    "file_size": 2,
+    "helper_size": 1,
+    "interactsh": 691,
+    "missing_http": 1,
+    "non_yaml": 5,
+    "severity": 40,
+    "unsafe_key:unsafe": 40,
+    "yaml_node_limit": 1
+  }
+}

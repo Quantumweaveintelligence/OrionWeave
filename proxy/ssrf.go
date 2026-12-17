@@ -67,13 +67,14 @@ func NewSSRFGuard(cidrs, hosts []string, ipVersions []int) (*SSRFGuard, error) {
 	return g, nil
 }
 
-// NormalizeIP parses an IP string and unmaps IPv4-mapped IPv6 addresses (::ffff:a.b.c.d -> a.b.c.d).
+// NormalizeIP parses an IP string, removes an IPv6 zone, and unmaps IPv4-mapped
+// IPv6 addresses (::ffff:a.b.c.d -> a.b.c.d) for stable security-policy keys.
 func NormalizeIP(raw string) (netip.Addr, error) {
 	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("invalid ip %q: %w", raw, err)
 	}
-	return addr.Unmap(), nil
+	return addr.WithZone("").Unmap(), nil
 }
 
 // IPInScopeCIDRs reports whether the normalized IP falls inside any configured scope CIDR.

@@ -1,0 +1,83 @@
+name: nuclei
+version: "3.11.1"
+image: "orionweave/nuclei"
+# Provisional local WSL2 Docker image ID (.Id), NOT a registry RepoDigest and
+# NOT reproducible across machines. Preflight verifies the runtime Docker .Id
+# matches image_id and launches the container by that verified sha256 ID.
+# Update both fields when CI builds and publishes the image.
+image_digest: "sha256:b796d2c3c76f68dc1f8d1580c56921a6fc9e0c8c63a3dbb17a24aef17fd9dad4"  # source-tag: v3.11.1 (provisional local)
+image_id: "sha256:b796d2c3c76f68dc1f8d1580c56921a6fc9e0c8c63a3dbb17a24aef17fd9dad4"  # local Docker .Id
+# Policy rationale:
+#   - HTTP-only (-type=http, ssl dropped): Nuclei ssl templates open raw TLS
+#     connections (passthrough), which violate the interception guard and bypass
+#     the per-request HTTP rate limiter.
+#   - Curated image excludes ssl/code/file/headless/javascript/dns/network/
+#     websocket/whois/flow/workflows/self-contained, unsafe HTTP block keys,
+#     interactsh templates, dos/fuzz/intrusive tags, and unknown severity.
+#     Critical severity is intentionally kept; safety comes from protocol and
+#     tag exclusions, not severity hiding.
+#   - -rate-limit, -bulk-size, -concurrency, and related tuning flags are
+#     advisory only. The transparent proxy remains the authoritative rate bound
+#     and redirect/scope/SSRF enforcer.
+command_template:
+  - "-type=http"
+  - "-exclude-type=code,dns,file,headless,javascript,ssl,tcp,websocket,whois,workflow"
+  - "-tags=cve,misconfig,exposure,tech"
+  - "-exclude-tags=dos,fuzz,intrusive"
+  - "-severity=info,low,medium,high,critical"
+  - "-rate-limit"
+  - "{{rate}}"
+  - "-rate-limit-duration=1s"
+  - "-bulk-size=2"
+  - "-concurrency=4"
+  - "-payload-concurrency=1"
+  - "-probe-concurrency=1"
+  - "-timeout=10"
+  - "-retries=0"
+  - "-follow-redirects"
+  - "-max-redirects=3"
+  - "-ni"
+  - "-omit-raw"
+  - "-omit-template"
+  - "-jsonl"
+  - "-silent"
+  - "-no-color"
+  - "-duc"
+  - "-u"
+  - "{{targets}}"
+allowed_flags:
+  - "-type=http"
+  - "-exclude-type=code,dns,file,headless,javascript,ssl,tcp,websocket,whois,workflow"
+  - "-tags=cve,misconfig,exposure,tech"
+  - "-exclude-tags=dos,fuzz,intrusive"
+  - "-severity=info,low,medium,high,critical"
+  - "-rate-limit"
+  - "-rate-limit-duration=1s"
+  - "-bulk-size=2"
+  - "-concurrency=4"
+  - "-payload-concurrency=1"
+  - "-probe-concurrency=1"
+  - "-timeout=10"
+  - "-retries=0"
+  - "-follow-redirects"
+  - "-max-redirects=3"
+  - "-ni"
+  - "-omit-raw"
+  - "-omit-template"
+  - "-jsonl"
+  - "-silent"
+  - "-no-color"
+  - "-duc"
+  - "-u"
+input_type: urls
+timeout_sec: 300
+cpu_limit: "1.0"
+mem_limit: "512m"
+output_format: jsonl
+tier: safe-active
+engine_family: projectdiscovery-nuclei
+speaks_http: true
+needs_tls_passthrough: false
+requires_http2: false
+network_profile: target
+licence: MIT

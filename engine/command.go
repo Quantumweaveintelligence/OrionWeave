@@ -139,8 +139,10 @@ func checkAllowedFlags(template, allowedFlags []string) error {
 }
 
 // manifestFlagRe allows either a bare flag (-x, --flag, --json_out) or an exact
-// pinned flag=value entry with a strict value charset (no '/', ':', whitespace, or '..').
-var manifestFlagRe = regexp.MustCompile(`^--?[A-Za-z][A-Za-z0-9_-]*(?:=[A-Za-z0-9._-]+)?$`)
+// pinned flag=value entry. Comma-separated values support exact list flags such
+// as Nuclei's protocol/tag filters. Values still reject '/', ':', whitespace,
+// empty list items, and '..'.
+var manifestFlagRe = regexp.MustCompile(`^--?[A-Za-z][A-Za-z0-9_-]*(?:=[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*)?$`)
 
 func validManifestFlag(flag string) bool {
 	return manifestFlagRe.MatchString(flag)

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -475,6 +476,460 @@ func TestRateLimiterMaxWaitReturns429(t *testing.T) {
 	}
 }
 
+func TestTargetRateLimiterSeparatesTargetsAndCapsBucketAtOne(t *testing.T) {
+	lim := NewTargetRateLimiter(1, 4, 20*time.Millisecond)
+	if err := lim.Wait(context.Background(), "192.0.2.10"); err != nil {
+		t.Fatalf("first target token: %v", err)
+	}
+	if err := lim.Wait(context.Background(), "192.0.2.11"); err != nil {
+		t.Fatalf("second target should have an independent bucket: %v", err)
+	}
+	if err := lim.Wait(context.Background(), "192.0.2.10"); err != ErrMaxWaitExceeded {
+		t.Fatalf("same target must not burst: got %v, want %v", err, ErrMaxWaitExceeded)
+	}
+
+	bucket := &rateBucket{tokens: 0, lastRefill: time.Unix(1_000, 0)}
+	refillBucket(bucket, bucket.lastRefill.Add(199*time.Millisecond), 5)
+	if bucket.tokens >= 1 {
+		t.Fatalf("bucket refilled before its 200ms boundary: %.9f", bucket.tokens)
+	}
+	refillBucket(bucket, time.Unix(1_000, 0).Add(200*time.Millisecond), 5)
+	if bucket.tokens < 1 {
+		t.Fatalf("bucket did not refill at its 200ms boundary: %.9f", bucket.tokens)
+	}
+	refillBucket(bucket, time.Unix(1_000, 0).Add(2*time.Second), 5)
+	if bucket.tokens != 1 {
+		t.Fatalf("elapsed time banked a burst larger than one token: %.9f", bucket.tokens)
+	}
+}
+
+func TestTargetRateLimitIPKeyNormalization(t *testing.T) {
+	mapped, err := NormalizeIP("::ffff:192.0.2.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4, err := NormalizeIP("192.0.2.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mapped != v4 || mapped.String() != "192.0.2.10" {
+		t.Fatalf("mapped IPv4 key %s did not normalize to plain IPv4 %s", mapped, v4)
+	}
+
+	zoned, err := NormalizeIP("fe80::1%eth0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := NormalizeIP("fe80::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zoned != plain || zoned.Zone() != "" {
+		t.Fatalf("IPv6 zone was not removed from rate-limit key: zoned=%s plain=%s", zoned, plain)
+	}
+
+	lim := NewTargetRateLimiter(1, 4, 10*time.Millisecond)
+	if err := lim.Wait(context.Background(), mapped.String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := lim.Wait(context.Background(), v4.String()); err != ErrMaxWaitExceeded {
+		t.Fatalf("mapped IPv4 and plain IPv4 did not share a bucket: %v", err)
+	}
+	if err := lim.Wait(context.Background(), zoned.String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := lim.Wait(context.Background(), plain.String()); err != ErrMaxWaitExceeded {
+		t.Fatalf("zoned IPv6 and plain IPv6 did not share a bucket: %v", err)
+	}
+}
+
+func TestTargetRateLimiterAbortReleasesWaiters(t *testing.T) {
+	lim := NewTargetRateLimiter(1, 4, 5*time.Second)
+	if err := lim.Wait(context.Background(), "192.0.2.10"); err != nil {
+		t.Fatalf("initial token: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- lim.Wait(context.Background(), "192.0.2.10") }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		lim.mu.Lock()
+		queued := lim.queued
+		lim.mu.Unlock()
+		if queued > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("target request did not enter rate-limit queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	lim.Abort()
+	select {
+	case err := <-done:
+		if err != ErrAborted {
+			t.Fatalf("queued request returned %v, want %v", err, ErrAborted)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("aborted target limiter did not release queued request")
+	}
+}
+
+func TestTargetRateLimiterBoundsBucketMap(t *testing.T) {
+	lim := NewTargetRateLimiter(1, 1, time.Second)
+	active := &rateBucket{tokens: 0, lastRefill: time.Now(), refs: 1}
+	lim.buckets["active-target"] = active
+	for i := 1; i < lim.maxTargets; i++ {
+		lim.buckets["target-"+strconv.Itoa(i)] = &rateBucket{tokens: 0, lastRefill: time.Now()}
+	}
+	if err := lim.Wait(context.Background(), "new-target"); err != ErrTargetLimit {
+		t.Fatalf("target bucket cap returned %v, want %v", err, ErrTargetLimit)
+	}
+	if lim.buckets["active-target"] != active || active.refs != 1 {
+		t.Fatal("bucket cap evicted or replaced an active target bucket")
+	}
+}
+
+func TestProxyTargetRateBoundAtFixtureAcrossRatesConcurrencyAndRedirects(t *testing.T) {
+	for _, rate := range []int{1, 5, 20} {
+		t.Run(strconv.Itoa(rate)+"_rps", func(t *testing.T) {
+			var mu sync.Mutex
+			var arrivals []time.Time
+			recordArrival := func() {
+				mu.Lock()
+				arrivals = append(arrivals, time.Now())
+				mu.Unlock()
+			}
+
+			var secondPort int
+			firstTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				recordArrival()
+				if r.URL.Path == "/redirect-start" {
+					http.Redirect(w, r, "http://www.example.com:"+strconv.Itoa(secondPort)+"/redirect-final", http.StatusFound)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer firstTarget.Close()
+			secondTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				recordArrival()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer secondTarget.Close()
+
+			portOf := func(server *httptest.Server) int {
+				_, portText, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+				if err != nil {
+					t.Fatalf("split fixture address %q: %v", server.URL, err)
+				}
+				port, err := strconv.Atoi(portText)
+				if err != nil {
+					t.Fatalf("parse fixture port %q: %v", portText, err)
+				}
+				return port
+			}
+			firstPort := portOf(firstTarget)
+			secondPort = portOf(secondTarget)
+
+			now := time.Now().UTC()
+			scope := testScope()
+			scope.Limits.MaxRPS = float64(rate)
+			scope.Limits.MaxQueueDepth = 32
+			scope.Limits.MaxWaitMS = 20_000
+			scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+			scope.Limits.Window.End = now.Add(time.Minute).Format(time.RFC3339)
+			scope.InScope.Ports = append(scope.InScope.Ports, firstPort, secondPort)
+			p, err := NewTransparentProxy(context.Background(), Config{
+				JobID:      "job-target-rate-bound",
+				Tier:       contracts.TierSafeActive,
+				Scope:      scope,
+				PinnedDNS:  map[string][]string{"www.example.com": {"127.0.0.1"}},
+				RegoSource: loadRegoSource(t),
+				NowFn:      time.Now,
+			})
+			if err != nil {
+				t.Fatalf("NewTransparentProxy: %v", err)
+			}
+			defer p.Abort()
+
+			ingress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, portText, err := net.SplitHostPort(r.Host)
+				if err != nil {
+					http.Error(w, "missing target port", http.StatusBadRequest)
+					return
+				}
+				port, err := strconv.Atoi(portText)
+				if err != nil {
+					http.Error(w, "bad target port", http.StatusBadRequest)
+					return
+				}
+				p.HandleHTTP(w, r, "127.0.0.1", port, "")
+			}))
+			defer ingress.Close()
+			ingressAddress := strings.TrimPrefix(ingress.URL, "http://")
+			transport := &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, ingressAddress)
+				},
+			}
+			client := &http.Client{Transport: transport, Timeout: 20 * time.Second}
+			defer transport.CloseIdleConnections()
+
+			const concurrentClients = 4
+			start := make(chan struct{})
+			errs := make(chan error, concurrentClients)
+			for i := 0; i < concurrentClients; i++ {
+				go func() {
+					<-start
+					url := "http://www.example.com:" + strconv.Itoa(firstPort) + "/redirect-start"
+					resp, err := client.Get(url)
+					if err != nil {
+						errs <- err
+						return
+					}
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						errs <- errors.New("redirected request did not finish with 200")
+						return
+					}
+					resp, err = client.Get("http://www.example.com:" + strconv.Itoa(firstPort) + "/retry")
+					if err != nil {
+						errs <- err
+						return
+					}
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						errs <- errors.New("retried request did not finish with 200")
+						return
+					}
+					errs <- nil
+				}()
+			}
+			close(start)
+			for i := 0; i < concurrentClients; i++ {
+				if err := <-errs; err != nil {
+					t.Errorf("client flow: %v", err)
+				}
+			}
+
+			mu.Lock()
+			observed := append([]time.Time(nil), arrivals...)
+			mu.Unlock()
+			if len(observed) != concurrentClients*3 {
+				t.Fatalf("fixture saw %d requests, want %d (including redirect targets and retry requests)", len(observed), concurrentClients*3)
+			}
+			sort.Slice(observed, func(i, j int) bool { return observed[i].Before(observed[j]) })
+			for i := range observed {
+				withinWindow := 1
+				for j := i + 1; j < len(observed) && observed[j].Sub(observed[i]) < time.Second; j++ {
+					withinWindow++
+				}
+				if withinWindow > rate {
+					t.Fatalf("fixture observed %d requests in a rolling 1s window at configured rate %d: %v", withinWindow, rate, observed)
+				}
+			}
+		})
+	}
+}
+
+func TestProxyHTTPSRateLimitsRequestsInsideOneTLSConnection(t *testing.T) {
+	var mu sync.Mutex
+	var arrivals []time.Time
+	var dialedIPs []string
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		arrivals = append(arrivals, time.Now())
+		mu.Unlock()
+		if r.URL.Path == "/redirect-start" {
+			http.Redirect(w, r, "https://"+r.Host+"/redirect-final", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	_, targetPortText, err := net.SplitHostPort(strings.TrimPrefix(target.URL, "https://"))
+	if err != nil {
+		t.Fatalf("parse TLS fixture address: %v", err)
+	}
+	targetPort, err := strconv.Atoi(targetPortText)
+	if err != nil {
+		t.Fatalf("parse TLS fixture port: %v", err)
+	}
+
+	now := time.Now().UTC()
+	scope := testScope()
+	scope.Limits.MaxRPS = 5
+	scope.Limits.MaxQueueDepth = 16
+	scope.Limits.MaxWaitMS = 5000
+	scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+	scope.Limits.Window.End = now.Add(time.Minute).Format(time.RFC3339)
+	scope.InScope.Ports = append(scope.InScope.Ports, targetPort)
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:      "job-https-rate-bound",
+		Tier:       contracts.TierSafeActive,
+		Scope:      scope,
+		PinnedDNS:  map[string][]string{"www.example.com": {"127.0.0.1"}},
+		RegoSource: loadRegoSource(t),
+		NowFn:      time.Now,
+		DialFn: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialHost, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			dialIP, err := NormalizeIP(dialHost)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			dialedIPs = append(dialedIPs, dialIP.String())
+			mu.Unlock()
+			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, addr)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+	defer p.Abort()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(target.Certificate())
+	upstreamTransport, ok := p.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("proxy upstream transport has unexpected type")
+	}
+	upstreamTransport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen transparent TLS fixture: %v", err)
+	}
+	defer listener.Close()
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go p.ServeTransparentTLS(conn, "127.0.0.1", targetPort)
+		}
+	}()
+
+	transport := &http.Transport{
+		ForceAttemptHTTP2: false,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // fixture trusts the proxy's ephemeral interception certificate
+			NextProtos:         []string{"http/1.1"},
+		},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, listener.Addr().String())
+		},
+	}
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	defer transport.CloseIdleConnections()
+	baseURL := "https://www.example.com:" + strconv.Itoa(targetPort)
+	paths := []string{"/redirect-start", "/request", "/request", "/request", "/request", "/request", "/request"}
+	for _, path := range paths {
+		resp, err := client.Get(baseURL + path)
+		if err != nil {
+			t.Fatalf("HTTPS request %s: %v", path, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("HTTPS request %s returned %d", path, resp.StatusCode)
+		}
+	}
+
+	mu.Lock()
+	observed := append([]time.Time(nil), arrivals...)
+	dials := append([]string(nil), dialedIPs...)
+	mu.Unlock()
+	if len(observed) != len(paths)+1 { // redirect start plus its final target
+		t.Fatalf("TLS fixture saw %d HTTP requests, want %d", len(observed), len(paths)+1)
+	}
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("client opened %d TLS connections; want one connection carrying all requests", got)
+	}
+	if len(dials) == 0 {
+		t.Fatal("proxy made no upstream dials")
+	}
+	for _, dialIP := range dials {
+		if dialIP != "127.0.0.1" {
+			t.Fatalf("proxy dialed %s, want the recovered and rate-limited IP 127.0.0.1", dialIP)
+		}
+	}
+	p.targetRateLimiter.mu.Lock()
+	_, limitedDialIP := p.targetRateLimiter.buckets["127.0.0.1"]
+	p.targetRateLimiter.mu.Unlock()
+	if !limitedDialIP {
+		t.Fatal("rate limiter key differs from the actual dialed destination IP")
+	}
+	traffic := p.TrafficStats()
+	if traffic.InterceptedConnections != 1 || traffic.PassthroughConnections != 0 || traffic.ConnectAttempts != 0 {
+		t.Fatalf("unexpected HTTPS proxy route stats: %+v", traffic)
+	}
+	sort.Slice(observed, func(i, j int) bool { return observed[i].Before(observed[j]) })
+	for i := range observed {
+		withinWindow := 1
+		for j := i + 1; j < len(observed) && observed[j].Sub(observed[i]) < time.Second; j++ {
+			withinWindow++
+		}
+		if withinWindow > 5 {
+			t.Fatalf("HTTPS fixture observed %d requests in a rolling 1s window: %v", withinWindow, observed)
+		}
+	}
+}
+
+func TestTransparentTLSDoesNotNegotiateHTTP2(t *testing.T) {
+	now := time.Now().UTC()
+	scope := testScope()
+	scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+	scope.Limits.Window.End = now.Add(time.Minute).Format(time.RFC3339)
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:      "job-http2-alpn-policy",
+		Tier:       contracts.TierSafeActive,
+		Scope:      scope,
+		PinnedDNS:  map[string][]string{"www.example.com": {"127.0.0.1"}},
+		RegoSource: loadRegoSource(t),
+		NowFn:      time.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+	defer p.Abort()
+
+	proxyConn, toolConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		p.ServeTransparentTLS(proxyConn, "127.0.0.1", 443)
+		close(done)
+	}()
+	client := tls.Client(toolConn, &tls.Config{
+		ServerName:         "www.example.com",
+		InsecureSkipVerify: true, // test certificate negotiation, not trust validation
+		NextProtos:         []string{"h2"},
+	})
+	err = client.Handshake()
+	if err != nil && !strings.Contains(err.Error(), "no application protocol") {
+		t.Fatalf("expected h2-only client to be rejected by ALPN, got: %v", err)
+	}
+	if got := client.ConnectionState().NegotiatedProtocol; got == "h2" {
+		t.Fatal("transparent TLS negotiated HTTP/2 despite the rate-bound path supporting HTTP/1.1 only")
+	}
+	_ = client.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("proxy did not close the HTTP/2-only client connection")
+	}
+	stats := p.TrafficStats()
+	if stats.InterceptedConnections != 1 || stats.TLSHandshakeFailures != 1 {
+		t.Fatalf("HTTP/2-only attempt did not produce interception/failure counters: %+v", stats)
+	}
+}
+
 func TestAbortKillsActiveConnectionsQuickly(t *testing.T) {
 	// Measure p95 abort latency over 30 runs against configurable threshold (default 200ms).
 	threshold := 200 * time.Millisecond
@@ -624,6 +1079,9 @@ func TestCONNECTBlocked(t *testing.T) {
 	p.HandleHTTP(rec, req, "127.0.0.1", 443, "")
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for CONNECT, got %d", rec.Code)
+	}
+	if got := p.TrafficStats().ConnectAttempts; got != 1 {
+		t.Fatalf("CONNECT metric=%d, want 1", got)
 	}
 }
 
@@ -861,6 +1319,10 @@ func TestPassthroughRateAndConcurrentLimitsAreEnforced(t *testing.T) {
 	if dialAt.IsZero() {
 		t.Fatal("expected upstream dial timestamp")
 	}
+	traffic := p.TrafficStats()
+	if traffic.PassthroughConnections < 2 || traffic.InterceptedConnections != 0 {
+		t.Fatalf("unexpected passthrough route counters: %+v", traffic)
+	}
 }
 
 func TestRateLimiterQueueFull(t *testing.T) {
@@ -1060,4 +1522,175 @@ func BenchmarkOPAEvaluationMeanLatency(b *testing.B) {
 			b.Fatalf("unexpected eval result: ok=%v err=%v", ok, err)
 		}
 	}
+}
+
+func TestProxyRedirectPassthroughAndScopePerHop(t *testing.T) {
+	regoBytes, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatalf("read scope.rego: %v", err)
+	}
+	inWindow := func() time.Time { return time.Date(2026, 11, 1, 1, 0, 0, 0, time.FixedZone("EDT", -4*3600)) }
+
+	t.Run("U1_3xx_and_Location_returned_unchanged_without_following", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		var evilHits atomic.Int32
+		evilTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer evilTarget.Close()
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Location", evilTarget.URL+"/x")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer upstream.Close()
+
+		uPortText := strings.Split(strings.TrimPrefix(upstream.URL, "http://127.0.0.1:"), "/")[0]
+		uPort, err := strconv.Atoi(uPortText)
+		if err != nil {
+			t.Fatalf("parse upstream port: %v", err)
+		}
+
+		scope := testScope()
+		scope.InScope.Hosts = []string{"127.0.0.1"}
+		scope.InScope.CIDRs = []string{"127.0.0.0/8"}
+		scope.InScope.Ports = []int{uPort}
+
+		p, err := NewTransparentProxy(context.Background(), Config{
+			JobID:      "redir-u1",
+			Tier:       contracts.TierSafeActive,
+			Scope:      scope,
+			PinnedDNS:  map[string][]string{"127.0.0.1": {"127.0.0.1"}},
+			RegoSource: string(regoBytes),
+			NowFn:      inWindow,
+			DialFn:     (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/start", nil)
+		rec := httptest.NewRecorder()
+		p.HandleHTTP(rec, req, "127.0.0.1", uPort, "")
+
+		if rec.Code != http.StatusFound {
+			t.Fatalf("expected status 302, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if got, want := rec.Header().Get("Location"), evilTarget.URL+"/x"; got != want {
+			t.Fatalf("Location header = %q, want byte-identical %q", got, want)
+		}
+		if got := upstreamHits.Load(); got != 1 {
+			t.Fatalf("upstream hits = %d, want 1", got)
+		}
+		if got := evilHits.Load(); got != 0 {
+			t.Fatalf("proxy followed redirect to %s (%d hits), want 0", evilTarget.URL, got)
+		}
+	})
+
+	t.Run("U2_status_codes_301_302_303_307_308_pass_through", func(t *testing.T) {
+		var code atomic.Int32
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.URL.Path == "/next" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Location", "/next")
+			w.WriteHeader(int(code.Load()))
+		}))
+		defer upstream.Close()
+
+		uPortText := strings.Split(strings.TrimPrefix(upstream.URL, "http://127.0.0.1:"), "/")[0]
+		uPort, err := strconv.Atoi(uPortText)
+		if err != nil {
+			t.Fatalf("parse upstream port: %v", err)
+		}
+
+		scope := testScope()
+		scope.InScope.Hosts = []string{"127.0.0.1"}
+		scope.InScope.CIDRs = []string{"127.0.0.0/8"}
+		scope.InScope.Ports = []int{uPort}
+
+		p, err := NewTransparentProxy(context.Background(), Config{
+			JobID:      "redir-u2",
+			Tier:       contracts.TierSafeActive,
+			Scope:      scope,
+			PinnedDNS:  map[string][]string{"127.0.0.1": {"127.0.0.1"}},
+			RegoSource: string(regoBytes),
+			NowFn:      inWindow,
+			DialFn:     (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy: %v", err)
+		}
+
+		for _, status := range []int{301, 302, 303, 307, 308} {
+			code.Store(int32(status))
+			hitsBefore := hits.Load()
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/hop", nil)
+			rec := httptest.NewRecorder()
+			p.HandleHTTP(rec, req, "127.0.0.1", uPort, "")
+			if rec.Code != status {
+				t.Fatalf("status %d: proxy returned %d", status, rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "/next" {
+				t.Fatalf("status %d: Location = %q, want /next", status, got)
+			}
+			if got := hits.Load() - hitsBefore; got != 1 {
+				t.Fatalf("status %d: upstream saw %d hits, want 1", status, got)
+			}
+		}
+	})
+
+	t.Run("U4_out_of_scope_port_denied_with_audit", func(t *testing.T) {
+		var mu sync.Mutex
+		var events []AuditEvent
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		scope := testScope()
+		scope.InScope.Hosts = []string{"www.example.com"}
+		scope.InScope.Ports = []int{80, 443}
+
+		p, err := NewTransparentProxy(context.Background(), Config{
+			JobID:      "redir-u4",
+			Tier:       contracts.TierSafeActive,
+			Scope:      scope,
+			PinnedDNS:  map[string][]string{"www.example.com": {"93.184.216.34"}},
+			RegoSource: string(regoBytes),
+			NowFn:      inWindow,
+			AuditSink: func(ev AuditEvent) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "http://www.example.com:8888/redir", nil)
+		req.Host = "www.example.com:8888"
+		rec := httptest.NewRecorder()
+		p.HandleHTTP(rec, req, "93.184.216.34", 8888, "")
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for out-of-scope port 8888, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 upstream hits on out-of-scope port, got %d", hits.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(events) != 1 || events[0].Allowed || events[0].Port != 8888 || !strings.Contains(events[0].Reason, "blocked by OPA scope policy") {
+			t.Fatalf("unexpected audit events for port 8888: %+v", events)
+		}
+	})
 }

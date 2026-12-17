@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
@@ -22,6 +23,10 @@ var ErrEngineNotStarted = errors.New("engine not started")
 
 // ErrStdoutTruncated is returned when a tool's captured stdout exceeded the cap.
 var ErrStdoutTruncated = errors.New("tool stdout truncated")
+
+// ErrProxyRouteViolation is returned when Nuclei attempts CONNECT or the proxy
+// selects TLS passthrough instead of per-request interception.
+var ErrProxyRouteViolation = errors.New("nuclei proxy route violation")
 
 // StdoutTruncationEvent records an audit entry when tool stdout is capped.
 type StdoutTruncationEvent struct {
@@ -82,10 +87,15 @@ type JobController struct {
 	nowFn     func() time.Time
 	proxyPort int
 
+	proxyTrafficMonitor ProxyTrafficMonitor
+	jobProxyTraffic     map[string]contracts.ProxyTrafficStats
+	proxyCACertPEM      []byte
+
 	gracePeriod time.Duration
 	timerFn     func(d time.Duration, f func()) *time.Timer
 
-	exitFunc func(int)
+	inspectImageID func(ctx context.Context, ref string) (string, error)
+	exitFunc       func(int)
 
 	mu          sync.Mutex
 	state       JobState
@@ -108,17 +118,53 @@ type JobController struct {
 
 func NewJobController(sandbox Sandbox, runner ContainerRunner, loader *ManifestLoader, proxyPort int) *JobController {
 	return &JobController{
-		sandbox:     sandbox,
-		runner:      runner,
-		loader:      loader,
-		nowFn:       func() time.Time { return time.Now().UTC() },
-		proxyPort:   proxyPort,
-		gracePeriod: defaultGracePeriod,
-		timerFn:     time.AfterFunc,
-		state:       JobStateDone,
-		engineState: EngineUnstarted,
-		exitFunc:    os.Exit,
+		sandbox:         sandbox,
+		runner:          runner,
+		loader:          loader,
+		nowFn:           func() time.Time { return time.Now().UTC() },
+		proxyPort:       proxyPort,
+		jobProxyTraffic: make(map[string]contracts.ProxyTrafficStats),
+		gracePeriod:     defaultGracePeriod,
+		timerFn:         time.AfterFunc,
+		state:           JobStateDone,
+		engineState:     EngineUnstarted,
+		exitFunc:        os.Exit,
 	}
+}
+
+// SetProxyTrafficMonitor connects the controller to the per-job proxy.
+// Call it before RunJob; route telemetry is mandatory for Nuclei jobs.
+func (c *JobController) SetProxyTrafficMonitor(monitor ProxyTrafficMonitor) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activeID != "" {
+		return errors.New("cannot change proxy traffic monitor while a job is active")
+	}
+	c.proxyTrafficMonitor = monitor
+	return nil
+}
+
+// SetProxyCACertPEM supplies the public CA certificate used by the transparent
+// proxy. It is mounted read-only into HTTP-intercepting tools.
+func (c *JobController) SetProxyCACertPEM(certPEM []byte) error {
+	if err := validateProxyCACertPEM(certPEM); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activeID != "" {
+		return errors.New("cannot change proxy CA while a job is active")
+	}
+	c.proxyCACertPEM = append([]byte(nil), certPEM...)
+	return nil
+}
+
+// ProxyTrafficForJob returns the route counters captured for a job.
+func (c *JobController) ProxyTrafficForJob(jobID string) (contracts.ProxyTrafficStats, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	stats, ok := c.jobProxyTraffic[jobID]
+	return stats, ok
 }
 
 // reapOnce runs a single Reap attempt via the sandbox.
@@ -264,6 +310,19 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("load manifest: %w", err)
 	}
+	isNuclei := strings.EqualFold(manifest.Name, "nuclei")
+	c.mu.Lock()
+	proxyMonitor := c.proxyTrafficMonitor
+	proxyCACertPEM := append([]byte(nil), c.proxyCACertPEM...)
+	c.mu.Unlock()
+	if err := validateNucleiProxyRequirements(manifest, proxyMonitor != nil, len(proxyCACertPEM) > 0); err != nil {
+		c.setState(JobStateFailed)
+		return nil, err
+	}
+	var proxyStatsBefore contracts.ProxyTrafficStats
+	if proxyMonitor != nil {
+		proxyStatsBefore = proxyMonitor.TrafficStats()
+	}
 
 	if err := c.checkTierAllowed(manifest.Tier, scope.TiersAllowed); err != nil {
 		c.setState(JobStateFailed)
@@ -309,6 +368,18 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("build argv: %w", err)
 	}
+	if isNuclei {
+		if err := validateNucleiArgv(argv); err != nil {
+			c.setState(JobStateFailed)
+			return nil, err
+		}
+	}
+
+	verifiedImage, err := verifyManifestImage(ctx, manifest, c.imageIDInspector())
+	if err != nil {
+		c.setState(JobStateFailed)
+		return nil, err
+	}
 
 	stdinPayload := ""
 	if !hasTemplateTargetSlot(manifest.CommandTemplate) && len(normalizedTargets) > 0 {
@@ -334,6 +405,45 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 
 	jobCtx, jobCancel := context.WithCancel(ctx)
 	defer jobCancel()
+
+	var routeViolationMu sync.Mutex
+	routeViolationReason := ""
+	if isNuclei {
+		proxyMonitor.SetRouteViolationHandler(func(reason string) {
+			routeViolationMu.Lock()
+			if routeViolationReason == "" {
+				routeViolationReason = reason
+			}
+			routeViolationMu.Unlock()
+			c.mu.Lock()
+			jobAborted := c.aborted
+			c.mu.Unlock()
+			// Close the proxy's active sockets and stop any queued proxy work
+			// before aborting the sandbox and cancelling the container.
+			proxyMonitor.Abort()
+			c.abortNow(context.Background(), job.JobID, jobCancel, jobAborted)
+		})
+	}
+	if proxyMonitor != nil {
+		defer func() {
+			if isNuclei {
+				proxyMonitor.SetRouteViolationHandler(nil)
+			}
+			stats := proxyMonitor.TrafficStats().Difference(proxyStatsBefore)
+			c.mu.Lock()
+			c.jobProxyTraffic[job.JobID] = stats
+			c.mu.Unlock()
+		}()
+	}
+	routeViolation := func() error {
+		if !isNuclei {
+			return nil
+		}
+		routeViolationMu.Lock()
+		reason := routeViolationReason
+		routeViolationMu.Unlock()
+		return nucleiRouteViolation(proxyMonitor.TrafficStats().Difference(proxyStatsBefore), reason)
+	}
 
 	c.mu.Lock()
 	c.abortFn = jobCancel
@@ -461,22 +571,23 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 
 	// Step 4: Start tool container
 	spec := ContainerSpec{
-		Image:       ImageRef(manifest),
-		Command:     argv,
-		Stdin:       stdinPayload,
-		Env:         buildEnv(manifest),
-		NetworkMode: fmt.Sprintf("container:%s", pauseID),
-		Runtime:     "runsc",
-		User:        "10001:10001",
-		ReadOnly:    true,
-		CapDrop:     []string{"ALL"},
-		NoNewPrivs:  true,
-		MemLimit:    parseMemLimit(manifest.MemLimit),
-		CPULimit:    parseCPULimit(manifest.CPULimit),
-		PidsLimit:   256,
-		TmpfsSize:   "64m",
-		Timeout:     time.Duration(manifest.TimeoutSec) * time.Second,
-		Labels:      map[string]string{"orionweave.job": job.JobID, "orionweave.tool": manifest.Name},
+		Image:          verifiedImage,
+		Command:        argv,
+		Stdin:          stdinPayload,
+		Env:            buildEnv(manifest),
+		ProxyCACertPEM: proxyCACertPEM,
+		NetworkMode:    fmt.Sprintf("container:%s", pauseID),
+		Runtime:        "runsc",
+		User:           "10001:10001",
+		ReadOnly:       true,
+		CapDrop:        []string{"ALL"},
+		NoNewPrivs:     true,
+		MemLimit:       parseMemLimit(manifest.MemLimit),
+		CPULimit:       parseCPULimit(manifest.CPULimit),
+		PidsLimit:      256,
+		TmpfsSize:      "64m",
+		Timeout:        time.Duration(manifest.TimeoutSec) * time.Second,
+		Labels:         map[string]string{"orionweave.job": job.JobID, "orionweave.tool": manifest.Name},
 	}
 
 	runCtx := jobCtx
@@ -489,6 +600,9 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	containerID, err := c.runner.Create(runCtx, spec)
 	if err != nil {
 		c.setState(JobStateFailed)
+		if routeErr := routeViolation(); routeErr != nil {
+			return nil, routeErr
+		}
 		return nil, fmt.Errorf("create container: %w", err)
 	}
 
@@ -503,6 +617,9 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 			removeFailed = true
 		}
 		c.setState(JobStateFailed)
+		if routeErr := routeViolation(); routeErr != nil {
+			return nil, routeErr
+		}
 		return nil, fmt.Errorf("start container: %w", err)
 	}
 
@@ -512,6 +629,9 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 			removeFailed = true
 		}
 		c.setState(JobStateFailed)
+		if routeErr := routeViolation(); routeErr != nil {
+			return nil, routeErr
+		}
 		return nil, fmt.Errorf("wait container: %w", err)
 	}
 
@@ -522,6 +642,9 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 			removeFailed = true
 		}
 		c.setState(JobStateFailed)
+		if routeErr := routeViolation(); routeErr != nil {
+			return nil, routeErr
+		}
 		return nil, fmt.Errorf("capture stdout: %w", err)
 	}
 	if truncated {
@@ -539,6 +662,10 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		if rmErr := removeContainer(); rmErr != nil {
 			removeFailed = true
 		}
+		if routeErr := routeViolation(); routeErr != nil {
+			c.setState(JobStateFailed)
+			return stdout, routeErr
+		}
 		// Defense-in-depth alongside defer c.release(), which also forces non-Done states to Failed.
 		c.setState(JobStateFailed)
 		// Return partial stdout alongside ErrStdoutTruncated so callers can inspect if needed.
@@ -548,6 +675,11 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 
 	if rmErr := removeContainer(); rmErr != nil {
 		removeFailed = true
+	}
+
+	if routeErr := routeViolation(); routeErr != nil {
+		c.setState(JobStateFailed)
+		return nil, routeErr
 	}
 
 	if err := c.sandbox.RemoveToolRules(jobCtx, job.JobID, manifest.Name); err != nil {
@@ -660,6 +792,97 @@ func (c *JobController) checkTierAllowed(toolTier contracts.Tier, allowed []cont
 	return fmt.Errorf("tool tier %q not in allowed tiers %v", toolTier, allowed)
 }
 
+func validateNucleiProxyRequirements(manifest contracts.ToolManifest, hasMonitor, hasCACert bool) error {
+	if !strings.EqualFold(manifest.Name, "nuclei") {
+		return nil
+	}
+	if !manifest.SpeaksHTTP {
+		return errors.New("Nuclei manifest must set speaks_http=true")
+	}
+	if manifest.NeedsTLSPassthrough {
+		return errors.New("Nuclei requires TLS interception; needs_tls_passthrough must be false")
+	}
+	if manifest.RequiresHTTP2 {
+		return errors.New("Nuclei requires HTTP/1.1 interception; requires_http2 must be false")
+	}
+	if !hasMonitor {
+		return errors.New("Nuclei requires proxy route telemetry; refusing to start without a traffic monitor")
+	}
+	if !hasCACert {
+		return errors.New("Nuclei requires the proxy CA certificate mounted read-only; refusing to start without CA trust")
+	}
+	for _, allowed := range manifest.AllowedFlags {
+		name := strings.SplitN(allowed, "=", 2)[0]
+		if strings.EqualFold(name, "-insecure") || strings.EqualFold(name, "-no-verify") {
+			return fmt.Errorf("Nuclei manifest may not allow TLS verification bypass flag %q", name)
+		}
+	}
+	hasZeroRetries := false
+	for _, allowed := range manifest.AllowedFlags {
+		if allowed == "-retries=0" {
+			hasZeroRetries = true
+			break
+		}
+	}
+	if !hasZeroRetries {
+		return errors.New("Nuclei manifest must pin -retries=0 so TLS trust failures cannot retry against the target")
+	}
+	return nil
+}
+
+func validateNucleiArgv(argv []string) error {
+	retries := 0
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		trimmed := strings.TrimSpace(arg)
+		if strings.HasPrefix(trimmed, "-") {
+			if trimmed != arg && strings.Contains(strings.ToLower(trimmed), "retr") {
+				return fmt.Errorf("Nuclei retry flag has surrounding whitespace: %q", arg)
+			}
+			optionName := strings.SplitN(trimmed, "=", 2)[0]
+			optionName = strings.TrimLeft(optionName, "-")
+			if strings.HasPrefix(strings.ToLower(optionName), "retr") && arg != "-retries=0" {
+				return fmt.Errorf("Nuclei retry option must be pinned exactly as -retries=0, got %q", arg)
+			}
+		}
+		if arg == "-insecure" || arg == "-no-verify" {
+			return fmt.Errorf("Nuclei argv contains TLS verification bypass flag %q", arg)
+		}
+		var value string
+		switch {
+		case strings.HasPrefix(arg, "-retries="):
+			value = strings.TrimPrefix(arg, "-retries=")
+		case arg == "-retries":
+			return errors.New("Nuclei retries must be pinned as the single argv token -retries=0")
+		default:
+			continue
+		}
+		retries++
+		if value != "0" {
+			return fmt.Errorf("Nuclei argv must set -retries=0, got %q", value)
+		}
+	}
+	if retries != 1 {
+		return fmt.Errorf("Nuclei argv must contain exactly one -retries=0, got %d retry flags", retries)
+	}
+	return nil
+}
+
+func nucleiRouteViolation(stats contracts.ProxyTrafficStats, callbackReason string) error {
+	if callbackReason != "" {
+		return fmt.Errorf("%w: %s", ErrProxyRouteViolation, callbackReason)
+	}
+	switch {
+	case stats.ConnectAttempts > 0:
+		return fmt.Errorf("%w: CONNECT attempts=%d", ErrProxyRouteViolation, stats.ConnectAttempts)
+	case stats.PassthroughConnections > 0:
+		return fmt.Errorf("%w: passthrough connections=%d", ErrProxyRouteViolation, stats.PassthroughConnections)
+	case stats.TLSHandshakeFailures > 0:
+		return fmt.Errorf("%w: TLS interception handshakes failed=%d; verify the proxy CA trust mount", ErrProxyRouteViolation, stats.TLSHandshakeFailures)
+	}
+	return nil
+}
+
 func validateJobID(id string) error {
 	if !validJobID.MatchString(id) {
 		return fmt.Errorf("invalid job_id %q: must match %s", id, validJobID.String())
@@ -732,4 +955,51 @@ func parseCPULimit(s string) float64 {
 		return 1.0
 	}
 	return val
+}
+
+var validImageIDRe = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+
+const zeroImageDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+func (c *JobController) imageIDInspector() func(ctx context.Context, ref string) (string, error) {
+	if c.inspectImageID != nil {
+		return c.inspectImageID
+	}
+	return dockerImageID
+}
+
+func dockerImageID(ctx context.Context, ref string) (string, error) {
+	out, err := exec.CommandContext(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", ref).Output()
+	if err != nil {
+		return "", fmt.Errorf("inspect image %q: %w", ref, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// verifyManifestImage enforces provisional local image_id verification when
+// manifest.ImageID is set, and returns the verified sha256:... image ID so
+// the container runner launches exactly what was verified (never a mutable tag).
+func verifyManifestImage(ctx context.Context, manifest contracts.ToolManifest, inspect func(context.Context, string) (string, error)) (string, error) {
+	if manifest.ImageID == "" {
+		return ImageRef(manifest), nil
+	}
+	if !validImageIDRe.MatchString(manifest.ImageID) || manifest.ImageID == zeroImageDigest {
+		return "", fmt.Errorf("tool %q has invalid manifest image_id %q", manifest.Name, manifest.ImageID)
+	}
+	if inspect == nil {
+		return "", fmt.Errorf("tool %q requires image_id verification but no inspector is configured", manifest.Name)
+	}
+	ref := manifest.Image + ":" + manifest.Version
+	actualID, err := inspect(ctx, ref)
+	if err != nil {
+		return "", fmt.Errorf("verify image_id for %q: %w", ref, err)
+	}
+	actualID = strings.TrimSpace(actualID)
+	if !validImageIDRe.MatchString(actualID) || actualID == zeroImageDigest {
+		return "", fmt.Errorf("image %q returned invalid ID %q", ref, actualID)
+	}
+	if actualID != manifest.ImageID {
+		return "", fmt.Errorf("image %q ID mismatch: got %s, manifest expects %s", ref, actualID, manifest.ImageID)
+	}
+	return actualID, nil
 }

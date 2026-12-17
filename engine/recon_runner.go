@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"strconv"
+	"strings"
 
 	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
@@ -72,9 +74,22 @@ func (r *ControllerReconStepRunner) RunStep(ctx context.Context, tool string, ta
 
 	rawOut, err := r.controller.RunJob(ctx, job, scope)
 	if err != nil {
+		stats, haveStats := r.controller.ProxyTrafficForJob(jobID)
+		if strings.EqualFold(tool, "nuclei") && haveStats {
+			return ReconStepOutput{ProxyTraffic: stats}, fmt.Errorf("controller run %s: %w", tool, err)
+		}
 		return ReconStepOutput{}, fmt.Errorf("controller run %s: %w", tool, err)
 	}
-	return parseReconStepOutput(tool, bytes.NewReader(rawOut))
+	parsed, err := parseReconStepOutput(tool, bytes.NewReader(rawOut))
+	if err != nil {
+		return ReconStepOutput{}, err
+	}
+	stats, haveStats := r.controller.ProxyTrafficForJob(jobID)
+	if strings.EqualFold(tool, "nuclei") && !haveStats {
+		return ReconStepOutput{}, errors.New("Nuclei job completed without proxy route statistics")
+	}
+	parsed.ProxyTraffic = stats
+	return parsed, nil
 }
 
 func parseReconStepOutput(tool string, r io.Reader) (ReconStepOutput, error) {
