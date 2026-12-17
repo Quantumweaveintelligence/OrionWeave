@@ -1523,3 +1523,174 @@ func BenchmarkOPAEvaluationMeanLatency(b *testing.B) {
 		}
 	}
 }
+
+func TestProxyRedirectPassthroughAndScopePerHop(t *testing.T) {
+	regoBytes, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatalf("read scope.rego: %v", err)
+	}
+	inWindow := func() time.Time { return time.Date(2026, 11, 1, 1, 0, 0, 0, time.FixedZone("EDT", -4*3600)) }
+
+	t.Run("U1_3xx_and_Location_returned_unchanged_without_following", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		var evilHits atomic.Int32
+		evilTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer evilTarget.Close()
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Location", evilTarget.URL+"/x")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer upstream.Close()
+
+		uPortText := strings.Split(strings.TrimPrefix(upstream.URL, "http://127.0.0.1:"), "/")[0]
+		uPort, err := strconv.Atoi(uPortText)
+		if err != nil {
+			t.Fatalf("parse upstream port: %v", err)
+		}
+
+		scope := testScope()
+		scope.InScope.Hosts = []string{"127.0.0.1"}
+		scope.InScope.CIDRs = []string{"127.0.0.0/8"}
+		scope.InScope.Ports = []int{uPort}
+
+		p, err := NewTransparentProxy(context.Background(), Config{
+			JobID:      "redir-u1",
+			Tier:       contracts.TierSafeActive,
+			Scope:      scope,
+			PinnedDNS:  map[string][]string{"127.0.0.1": {"127.0.0.1"}},
+			RegoSource: string(regoBytes),
+			NowFn:      inWindow,
+			DialFn:     (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/start", nil)
+		rec := httptest.NewRecorder()
+		p.HandleHTTP(rec, req, "127.0.0.1", uPort, "")
+
+		if rec.Code != http.StatusFound {
+			t.Fatalf("expected status 302, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if got, want := rec.Header().Get("Location"), evilTarget.URL+"/x"; got != want {
+			t.Fatalf("Location header = %q, want byte-identical %q", got, want)
+		}
+		if got := upstreamHits.Load(); got != 1 {
+			t.Fatalf("upstream hits = %d, want 1", got)
+		}
+		if got := evilHits.Load(); got != 0 {
+			t.Fatalf("proxy followed redirect to %s (%d hits), want 0", evilTarget.URL, got)
+		}
+	})
+
+	t.Run("U2_status_codes_301_302_303_307_308_pass_through", func(t *testing.T) {
+		var code atomic.Int32
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.URL.Path == "/next" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Location", "/next")
+			w.WriteHeader(int(code.Load()))
+		}))
+		defer upstream.Close()
+
+		uPortText := strings.Split(strings.TrimPrefix(upstream.URL, "http://127.0.0.1:"), "/")[0]
+		uPort, err := strconv.Atoi(uPortText)
+		if err != nil {
+			t.Fatalf("parse upstream port: %v", err)
+		}
+
+		scope := testScope()
+		scope.InScope.Hosts = []string{"127.0.0.1"}
+		scope.InScope.CIDRs = []string{"127.0.0.0/8"}
+		scope.InScope.Ports = []int{uPort}
+
+		p, err := NewTransparentProxy(context.Background(), Config{
+			JobID:      "redir-u2",
+			Tier:       contracts.TierSafeActive,
+			Scope:      scope,
+			PinnedDNS:  map[string][]string{"127.0.0.1": {"127.0.0.1"}},
+			RegoSource: string(regoBytes),
+			NowFn:      inWindow,
+			DialFn:     (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy: %v", err)
+		}
+
+		for _, status := range []int{301, 302, 303, 307, 308} {
+			code.Store(int32(status))
+			hitsBefore := hits.Load()
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/hop", nil)
+			rec := httptest.NewRecorder()
+			p.HandleHTTP(rec, req, "127.0.0.1", uPort, "")
+			if rec.Code != status {
+				t.Fatalf("status %d: proxy returned %d", status, rec.Code)
+			}
+			if got := rec.Header().Get("Location"); got != "/next" {
+				t.Fatalf("status %d: Location = %q, want /next", status, got)
+			}
+			if got := hits.Load() - hitsBefore; got != 1 {
+				t.Fatalf("status %d: upstream saw %d hits, want 1", status, got)
+			}
+		}
+	})
+
+	t.Run("U4_out_of_scope_port_denied_with_audit", func(t *testing.T) {
+		var mu sync.Mutex
+		var events []AuditEvent
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		scope := testScope()
+		scope.InScope.Hosts = []string{"www.example.com"}
+		scope.InScope.Ports = []int{80, 443}
+
+		p, err := NewTransparentProxy(context.Background(), Config{
+			JobID:      "redir-u4",
+			Tier:       contracts.TierSafeActive,
+			Scope:      scope,
+			PinnedDNS:  map[string][]string{"www.example.com": {"93.184.216.34"}},
+			RegoSource: string(regoBytes),
+			NowFn:      inWindow,
+			AuditSink: func(ev AuditEvent) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "http://www.example.com:8888/redir", nil)
+		req.Host = "www.example.com:8888"
+		rec := httptest.NewRecorder()
+		p.HandleHTTP(rec, req, "93.184.216.34", 8888, "")
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for out-of-scope port 8888, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 upstream hits on out-of-scope port, got %d", hits.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(events) != 1 || events[0].Allowed || events[0].Port != 8888 || !strings.Contains(events[0].Reason, "blocked by OPA scope policy") {
+			t.Fatalf("unexpected audit events for port 8888: %+v", events)
+		}
+	})
+}

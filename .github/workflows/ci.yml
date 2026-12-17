@@ -277,6 +277,7 @@ jobs:
           go test -v -count=1 ./engine -run '^(TestVerifyManifestImage|TestNucleiManifestPolicyAndArgv)$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
           sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiCanaryThroughProxy$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
           sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiCanaryNegativeScope$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiRedirectMatrix$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
           sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxNucleiAcceptancePositiveControl$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
           sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_NUCLEI_LOG_DIR=/tmp/nuclei-acceptance-logs "$(which go)" test -v -count=3 ./engine -run '^TestLinuxNucleiThroughProxyAcceptance$' 2>&1 | tee -a /tmp/nuclei-acceptance.log
 
@@ -294,13 +295,15 @@ jobs:
           PASS_NM=$(grep -cE '^--- PASS: TestNucleiManifestPolicyAndArgv \(' "$LOG" || true)
           PASS_CP=$(grep -cE '^--- PASS: TestLinuxNucleiCanaryThroughProxy \(' "$LOG" || true)
           PASS_CN=$(grep -cE '^--- PASS: TestLinuxNucleiCanaryNegativeScope \(' "$LOG" || true)
+          PASS_RM=$(grep -cE '^--- PASS: TestLinuxNucleiRedirectMatrix \(' "$LOG" || true)
           PASS_PC=$(grep -cE '^--- PASS: TestLinuxNucleiAcceptancePositiveControl \(' "$LOG" || true)
           PASS_AC=$(grep -cE '^--- PASS: TestLinuxNucleiThroughProxyAcceptance \(' "$LOG" || true)
-          echo "counts: VerifyManifestImage=$PASS_VM ManifestPolicy=$PASS_NM CanaryPos=$PASS_CP CanaryNeg=$PASS_CN PositiveControl=$PASS_PC Acceptance=$PASS_AC"
+          echo "counts: VerifyManifestImage=$PASS_VM ManifestPolicy=$PASS_NM CanaryPos=$PASS_CP CanaryNeg=$PASS_CN RedirectMatrix=$PASS_RM PositiveControl=$PASS_PC Acceptance=$PASS_AC"
           test "$PASS_VM" -eq 1
           test "$PASS_NM" -eq 1
           test "$PASS_CP" -eq 1
           test "$PASS_CN" -eq 1
+          test "$PASS_RM" -eq 1
           test "$PASS_PC" -eq 1
           test "$PASS_AC" -eq 3
 

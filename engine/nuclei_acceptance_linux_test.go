@@ -64,6 +64,7 @@ type fixtureHit struct {
 	TS   float64 `json:"ts"`
 	Path string  `json:"path"`
 	Host string  `json:"host"`
+	Port int     `json:"port"`
 }
 
 func requirePinnedNucleiImage(t *testing.T, m contracts.ToolManifest) string {
@@ -82,8 +83,12 @@ func requirePinnedNucleiImage(t *testing.T, m contracts.ToolManifest) string {
 }
 
 // startNucleiFixtureServer starts an HTTP server on the job bridge at 172.31.0.2:80
-// that logs every request as JSONL {ts, path, host} to a host-readable temp file.
+// that logs every request as JSONL {ts, path, host, port} to a host-readable temp file.
 func startNucleiFixtureServer(t *testing.T, jobID string) (string, func() []fixtureHit) {
+	return startNucleiFixtureServerOn(t, jobID, "172.31.0.2", []int{80})
+}
+
+func startNucleiFixtureServerOn(t *testing.T, jobID, targetIP string, ports []int) (string, func() []fixtureHit) {
 	t.Helper()
 	bridge, _, _, err := JobNetworkIDs(jobID)
 	if err != nil {
@@ -97,24 +102,42 @@ func startNucleiFixtureServer(t *testing.T, jobID string) (string, func() []fixt
 	}
 	_ = os.Chmod(logDir, 0o777)
 
-	py := `
-import http.server, json, time
+	var portStrs []string
+	for _, p := range ports {
+		portStrs = append(portStrs, fmt.Sprintf("%d", p))
+	}
+
+	py := fmt.Sprintf(`
+import http.server, json, threading, time
 LOG = "/log/hits.jsonl"
+PORTS = [%s]
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def _rec(self):
-        rec = {"ts": time.time(), "path": self.path.split("?", 1)[0], "host": self.headers.get("Host", "")}
+        rec = {"ts": time.time(), "path": self.path.split("?", 1)[0], "host": self.headers.get("Host", ""), "port": self.server.server_port}
         with open(LOG, "a") as f:
             f.write(json.dumps(rec) + "\n")
+    def _redir(self, loc):
+        self.send_response(302)
+        self.send_header("Location", loc)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
     def do_GET(self):
         self._rec()
-        if self.path.startswith("/ow-redirect-hop"):
-            self.send_response(302)
-            self.send_header("Location", "/ow-redirect-dest")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+        p = self.path.split("?", 1)[0]
+        if p == "/ow-redirect-hop":
+            return self._redir("/ow-redirect-dest")
+        if p == "/ow-redir-same":
+            return self._redir("/ow-redir-dest")
+        if p == "/ow-redir-xscope":
+            return self._redir("http://172.31.0.4/ow-redir-caught")
+        if p == "/ow-redir-loop-a":
+            return self._redir("/ow-redir-loop-b")
+        if p == "/ow-redir-loop-b":
+            return self._redir("/ow-redir-loop-a")
+        if p == "/ow-redir-port":
+            return self._redir("http://172.31.0.2:8080/ow-redir-port-caught")
         body = b"ok\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
@@ -126,10 +149,13 @@ class H(http.server.BaseHTTPRequestHandler):
     do_HEAD = do_GET
     do_PUT = do_GET
     do_OPTIONS = do_GET
-http.server.ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()
-`
-	name := fmt.Sprintf("ow-nuclei-fixture-%d", time.Now().UnixNano())
-	targetIP := "172.31.0.2"
+servers = [http.server.ThreadingHTTPServer(("0.0.0.0", p), H) for p in PORTS]
+for s in servers[1:]:
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+servers[0].serve_forever()
+`, strings.Join(portStrs, ","))
+
+	name := fmt.Sprintf("ow-nuclei-fixture-%s-%d", strings.ReplaceAll(targetIP, ".", "-"), time.Now().UnixNano())
 	cmd := exec.Command("docker", "run", "-d", "--rm",
 		"--name", name,
 		"--network", netName,
@@ -139,23 +165,26 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()
 		"python:3.12-alpine", "python3", "-c", py,
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("start fixture server: %v (%s)", err, string(out))
+		t.Fatalf("start fixture server %s: %v (%s)", targetIP, err, string(out))
 	}
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", name).Run() })
 
-	// Wait deterministically until port 80 is listening inside the fixture container.
-	deadline := time.Now().Add(10 * time.Second)
-	ready := false
-	for time.Now().Before(deadline) {
-		if c, dialErr := net.DialTimeout("tcp", targetIP+":80", 200*time.Millisecond); dialErr == nil {
-			_ = c.Close()
-			ready = true
-			break
+	// Wait deterministically until every requested port is listening inside the fixture container.
+	for _, p := range ports {
+		addr := fmt.Sprintf("%s:%d", targetIP, p)
+		deadline := time.Now().Add(10 * time.Second)
+		ready := false
+		for time.Now().Before(deadline) {
+			if c, dialErr := net.DialTimeout("tcp", addr, 200*time.Millisecond); dialErr == nil {
+				_ = c.Close()
+				ready = true
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
 		}
-		time.Sleep(150 * time.Millisecond)
-	}
-	if !ready {
-		t.Fatalf("nuclei fixture target %s:80 did not become ready", targetIP)
+		if !ready {
+			t.Fatalf("nuclei fixture target %s did not become ready", addr)
+		}
 	}
 
 	readHits := func() []fixtureHit {
@@ -276,9 +305,12 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
 
 type nucleiAcceptanceSandbox struct {
 	*LinuxSandbox
-	t        *testing.T
-	mu       sync.Mutex
-	readHits func() []fixtureHit
+	t              *testing.T
+	primaryPorts   []int
+	secondIP       string
+	mu             sync.Mutex
+	readHits       func() []fixtureHit
+	readSecondHits func() []fixtureHit
 }
 
 func (s *nucleiAcceptanceSandbox) CreateNetns(ctx context.Context, jobID string) (string, error) {
@@ -286,9 +318,18 @@ func (s *nucleiAcceptanceSandbox) CreateNetns(ctx context.Context, jobID string)
 	if err != nil {
 		return "", err
 	}
-	_, fn := startNucleiFixtureServer(s.t, jobID)
+	ports := s.primaryPorts
+	if len(ports) == 0 {
+		ports = []int{80}
+	}
+	_, fn := startNucleiFixtureServerOn(s.t, jobID, "172.31.0.2", ports)
+	var fn2 func() []fixtureHit
+	if s.secondIP != "" {
+		_, fn2 = startNucleiFixtureServerOn(s.t, jobID, s.secondIP, []int{80})
+	}
 	s.mu.Lock()
 	s.readHits = fn
+	s.readSecondHits = fn2
 	s.mu.Unlock()
 	return pauseID, nil
 }
@@ -639,6 +680,243 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 	auditMu.Unlock()
 	if ac == 0 {
 		t.Fatal("proxy recorded zero audit events")
+	}
+}
+
+const nucleiRedirectMatrixTemplate = `id: ow-redirect-matrix
+info:
+  name: Redirect Matrix Canary
+  author: ow
+  severity: info
+  tags: tech
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/ow-redir-same"
+  - method: GET
+    path:
+      - "{{BaseURL}}/ow-redir-xscope"
+  - method: GET
+    path:
+      - "{{BaseURL}}/ow-redir-loop-a"
+  - method: GET
+    path:
+      - "{{BaseURL}}/ow-redir-port"
+`
+
+func TestLinuxNucleiRedirectMatrix(t *testing.T) {
+	requireRealSandboxDepsOrFatal(t)
+	ctx := context.Background()
+	loader := NewManifestLoader("../tools")
+	m, err := loader.Load("nuclei")
+	if err != nil {
+		t.Fatalf("load nuclei manifest: %v", err)
+	}
+	verifiedID := requirePinnedNucleiImage(t, m)
+
+	tmplDir := t.TempDir()
+	_ = os.Chmod(tmplDir, 0o755)
+	if err := os.WriteFile(filepath.Join(tmplDir, "matrix.yaml"), []byte(nucleiRedirectMatrixTemplate), 0o644); err != nil {
+		t.Fatalf("write redirect matrix template: %v", err)
+	}
+
+	rawLn, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	proxyPort := rawLn.Addr().(*net.TCPAddr).Port
+	odl, err := WrapListener(rawLn, netip.MustParseAddr("172.31.0.1"), AcceptLoopConfig{ConnLimit: 128})
+	if err != nil {
+		rawLn.Close()
+		t.Fatalf("wrap listener: %v", err)
+	}
+	t.Cleanup(func() { odl.Close() })
+
+	jobID := "redir-matrix-1"
+	baseSB := NewLinuxSandbox()
+	baseSB.LockPath = filepath.Join(t.TempDir(), jobID+".lock")
+	t.Cleanup(func() { _ = baseSB.Teardown(context.Background(), jobID) })
+	// 172.31.0.4 is used (not .0.3, which is defaultPauseIP).
+	sb := &nucleiAcceptanceSandbox{
+		LinuxSandbox: baseSB,
+		t:            t,
+		primaryPorts: []int{80, 8080},
+		secondIP:     "172.31.0.4",
+	}
+
+	pauseID, err := sb.CreateNetns(ctx, jobID)
+	if err != nil {
+		t.Fatalf("create netns: %v", err)
+	}
+
+	now := time.Now().UTC()
+	// nftScope includes 172.31.0.4 and port 8080 so DNAT routes both to the proxy.
+	nftScope := canaryScope(now)
+	nftScope.InScope.Hosts = []string{"172.31.0.2", "172.31.0.4"}
+	nftScope.InScope.Ports = []int{80, 8080}
+	nftScope.Limits.MaxRPS = 50
+	nftScope.Limits.MaxQueueDepth = 20
+	nftScope.Limits.MaxWaitMS = 2000
+
+	// proxyScope excludes 172.31.0.4 and port 8080, proving OPA denies E2 and E4.
+	proxyScope := canaryScope(now)
+	proxyScope.InScope.Hosts = []string{"172.31.0.2"}
+	proxyScope.InScope.Ports = []int{80}
+	proxyScope.Limits.MaxRPS = 50
+	proxyScope.Limits.MaxQueueDepth = 20
+	proxyScope.Limits.MaxWaitMS = 2000
+
+	pinnedDNS := map[string][]string{
+		"172.31.0.2": {"172.31.0.2"},
+		"172.31.0.4": {"172.31.0.4"},
+	}
+
+	if err := sb.SetupNftables(ctx, jobID, nftScope, pinnedDNS); err != nil {
+		t.Fatalf("setup nftables: %v", err)
+	}
+	if err := sb.AddToolRules(ctx, jobID, m, proxyPort, int(nftScope.Limits.MaxRPS)); err != nil {
+		t.Fatalf("add tool rules: %v", err)
+	}
+
+	regoSource := loadRegoSourceForIntegration(t)
+	var auditMu sync.Mutex
+	var events []proxy.AuditEvent
+	tp, err := proxy.NewTransparentProxy(ctx, proxy.Config{
+		JobID:      jobID,
+		Tier:       contracts.TierSafeActive,
+		Scope:      proxyScope,
+		PinnedDNS:  pinnedDNS,
+		RegoSource: regoSource,
+		AuditSink: func(ev proxy.AuditEvent) {
+			auditMu.Lock()
+			events = append(events, ev)
+			auditMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("create transparent proxy: %v", err)
+	}
+
+	proxyStats := &proxyLoopStats{}
+	startProductionProxyLoop(odl, tp, proxyStats)
+
+	cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cmdCancel()
+	out, err := exec.CommandContext(cmdCtx, "docker", "run", "--rm",
+		"--network=container:"+pauseID,
+		"--runtime=runsc",
+		"--read-only", "--tmpfs", "/tmp:size=64m",
+		"--cap-drop=ALL", "--security-opt=no-new-privileges",
+		"--user=10001:10001",
+		"-v", tmplDir+":/canary:ro",
+		"--label", "orionweave.job="+jobID,
+		verifiedID,
+		"-t", "/canary/matrix.yaml",
+		"-fr", "-mr", "3",
+		"-ni", "-duc", "-silent", "-jsonl",
+		"-u", "http://172.31.0.2",
+	).CombinedOutput()
+	t.Logf("redirect matrix nuclei output: err=%v out=%q", err, string(out))
+
+	sb.mu.Lock()
+	fn1 := sb.readHits
+	fn2 := sb.readSecondHits
+	sb.mu.Unlock()
+	if fn1 == nil || fn2 == nil {
+		t.Fatal("redirect matrix fixture servers did not initialize")
+	}
+	hits1 := fn1()
+	hits2 := fn2()
+
+	pathCounts80 := make(map[string]int)
+	var hits8080 int
+	var timestamps1 []time.Time
+	for _, h := range hits1 {
+		if h.Port == 8080 {
+			hits8080++
+			continue
+		}
+		pathCounts80[h.Path]++
+		sec := int64(h.TS)
+		nsec := int64((h.TS - float64(sec)) * 1e9)
+		timestamps1 = append(timestamps1, time.Unix(sec, nsec))
+	}
+
+	auditMu.Lock()
+	evCopy := append([]proxy.AuditEvent(nil), events...)
+	auditMu.Unlock()
+
+	for _, ev := range evCopy {
+		if !ev.Allowed && (strings.Contains(ev.Reason, "max wait") || strings.Contains(ev.Reason, "queue") || strings.Contains(ev.Reason, "limit")) {
+			t.Fatalf("unexpected 429 rate-limit audit event during redirect matrix: %+v", ev)
+		}
+	}
+
+	// E1: same-host redirect baseline.
+	if pathCounts80["/ow-redir-same"] < 1 || pathCounts80["/ow-redir-dest"] < 1 {
+		t.Fatalf("E1 failed: expected hits on /ow-redir-same and /ow-redir-dest, got %v", pathCounts80)
+	}
+
+	// E2: cross-scope redirect to 172.31.0.4 denied by proxy with 0 fixture hits.
+	if pathCounts80["/ow-redir-xscope"] < 1 {
+		t.Fatalf("E2 failed: initial hop /ow-redir-xscope not hit (%v)", pathCounts80)
+	}
+	if len(hits2) != 0 {
+		t.Fatalf("E2 failed: out-of-scope fixture 172.31.0.4 received %d hits: %+v", len(hits2), hits2)
+	}
+	var e2Denied bool
+	for _, ev := range evCopy {
+		if !ev.Allowed && ev.IP == "172.31.0.4" && ev.Port == 80 && strings.Contains(ev.Reason, "blocked by OPA scope policy") {
+			e2Denied = true
+			break
+		}
+	}
+	if !e2Denied {
+		t.Fatalf("E2 failed: missing denied audit event for 172.31.0.4:80 in %+v", evCopy)
+	}
+
+	// E3: redirect loop terminates within max-redirects=3 and obeys rate window.
+	loopTotal := pathCounts80["/ow-redir-loop-a"] + pathCounts80["/ow-redir-loop-b"]
+	t.Logf("E3 observed loop hops: a=%d b=%d total=%d", pathCounts80["/ow-redir-loop-a"], pathCounts80["/ow-redir-loop-b"], loopTotal)
+	if loopTotal < 2 || loopTotal > 4 {
+		t.Fatalf("E3 failed: expected loop hits in [2,4], got %d (a=%d b=%d)",
+			loopTotal, pathCounts80["/ow-redir-loop-a"], pathCounts80["/ow-redir-loop-b"])
+	}
+	if err := checkSlidingWindow(timestamps1, time.Second, int(proxyScope.Limits.MaxRPS)); err != nil {
+		t.Fatalf("E3 rate window check failed: %v", err)
+	}
+
+	// E4: out-of-scope port 8080 denied by proxy with 0 hits on :8080.
+	if pathCounts80["/ow-redir-port"] < 1 {
+		t.Fatalf("E4 failed: initial hop /ow-redir-port not hit (%v)", pathCounts80)
+	}
+	if hits8080 != 0 {
+		t.Fatalf("E4 failed: out-of-scope port 8080 received %d hits", hits8080)
+	}
+	var e4Denied bool
+	for _, ev := range evCopy {
+		if !ev.Allowed && ev.IP == "172.31.0.2" && ev.Port == 8080 && strings.Contains(ev.Reason, "blocked by OPA scope policy") {
+			e4Denied = true
+			break
+		}
+	}
+	if !e4Denied {
+		t.Fatalf("E4 failed: missing denied audit event for 172.31.0.2:8080 in %+v", evCopy)
+	}
+
+	var allowed17202 int
+	for _, ev := range evCopy {
+		if ev.Allowed && ev.IP == "172.31.0.2" && ev.Port == 80 {
+			allowed17202++
+		}
+	}
+	if allowed17202 < len(timestamps1) {
+		t.Fatalf("expected allowed audit events for 172.31.0.2:80 (%d) >= fixture hits (%d)", allowed17202, len(timestamps1))
+	}
+
+	stats := tp.TrafficStats()
+	if stats.InterceptedConnections == 0 || stats.PassthroughConnections != 0 {
+		t.Fatalf("expected intercepted > 0 and passthrough == 0, got %+v", stats)
 	}
 }
 
