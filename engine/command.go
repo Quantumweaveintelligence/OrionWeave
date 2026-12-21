@@ -21,7 +21,7 @@ var numericLabelRe = regexp.MustCompile(`^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$`)
 // Returns an error if any target is a hostname, contains shell metacharacters,
 // or if the template contains flags absent from the manifest's explicit allowlist.
 func BuildArgv(m contracts.ToolManifest, targets []netip.Addr, ports []uint16, rate int) ([]string, error) {
-	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags); err != nil {
+	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags, m.ValueFlags...); err != nil {
 		return nil, err
 	}
 
@@ -76,7 +76,7 @@ func expandSlot(slot string, targets, ports []string, rate int) ([]string, error
 	}
 }
 
-func checkAllowedFlags(template, allowedFlags []string) error {
+func checkAllowedFlags(template, allowedFlags []string, valueFlags ...string) error {
 	if len(allowedFlags) == 0 {
 		return fmt.Errorf("manifest allowed_flags must not be empty")
 	}
@@ -108,8 +108,20 @@ func checkAllowedFlags(template, allowedFlags []string) error {
 		}
 	}
 
+	valueSet := make(map[string]struct{}, len(valueFlags))
+	for _, vf := range valueFlags {
+		if _, ok := bareAllowed[vf]; !ok {
+			return fmt.Errorf("value flag %q must be in manifest allowed_flags", vf)
+		}
+		if _, dup := valueSet[vf]; dup {
+			return fmt.Errorf("duplicate value flag %q", vf)
+		}
+		valueSet[vf] = struct{}{}
+	}
+
 	seenPinned := make(map[string]struct{})
-	for _, part := range template {
+	for i := 0; i < len(template); i++ {
+		part := template[i]
 		if !strings.HasPrefix(part, "-") || part == "-" || part == "--" {
 			continue
 		}
@@ -133,6 +145,12 @@ func checkAllowedFlags(template, allowedFlags []string) error {
 		}
 		if _, ok := bareAllowed[part]; !ok {
 			return fmt.Errorf("flag %q is not in manifest allowed_flags", part)
+		}
+		if _, isVal := valueSet[part]; isVal {
+			if i+1 >= len(template) {
+				return fmt.Errorf("value flag %q is missing its value token", part)
+			}
+			i++ // next token is the flag's value, not an independent flag
 		}
 	}
 	return nil
@@ -284,7 +302,7 @@ func ValidateURL(raw string) (string, error) {
 
 // BuildDomainArgv constructs argv for domain-input tools (subfinder, dnsx, tlsx, cdncheck).
 func BuildDomainArgv(m contracts.ToolManifest, domains []string, ports []uint16, rate int) ([]string, error) {
-	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags); err != nil {
+	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags, m.ValueFlags...); err != nil {
 		return nil, err
 	}
 	validated := make([]string, 0, len(domains))
@@ -298,9 +316,9 @@ func BuildDomainArgv(m contracts.ToolManifest, domains []string, ports []uint16,
 	return buildTemplateArgv(m.CommandTemplate, validated, ports, rate)
 }
 
-// BuildURLArgv constructs argv for URL-input tools (httpx, katana).
+// BuildURLArgv constructs argv for URL-input tools (httpx, katana, nuclei, zap).
 func BuildURLArgv(m contracts.ToolManifest, urls []string, ports []uint16, rate int) ([]string, error) {
-	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags); err != nil {
+	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags, m.ValueFlags...); err != nil {
 		return nil, err
 	}
 	validated := make([]string, 0, len(urls))
@@ -315,7 +333,7 @@ func BuildURLArgv(m contracts.ToolManifest, urls []string, ports []uint16, rate 
 }
 
 var repeatableTargetFlags = map[string]struct{}{
-	"-u": {}, "-d": {}, "-host": {}, "-target": {}, "-i": {},
+	"-u": {}, "-d": {}, "-host": {}, "-target": {}, "-t": {}, "-i": {},
 }
 
 func buildTemplateArgv(template, targets []string, ports []uint16, rate int) ([]string, error) {

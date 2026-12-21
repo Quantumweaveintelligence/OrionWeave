@@ -945,7 +945,7 @@ func TestNucleiAcceptanceNegativePreLaunch(t *testing.T) {
 	})
 
 	t.Run("missing_ca_rejected_pre_launch", func(t *testing.T) {
-		if err := validateNucleiProxyRequirements(m, true, false); err == nil {
+		if err := validateHTTPToolProxyRequirements(m, true, false); err == nil {
 			t.Fatal("expected missing CA to fail closed pre-launch")
 		}
 	})

@@ -68,6 +68,7 @@ class ToolManifest(BaseModel):
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     command_template: list[str] = Field(min_length=1)
     allowed_flags: list[str] = Field(min_length=1)
+    value_flags: list[str] | None = None
     input_type: Literal["urls", "hosts", "domains", "cidr", "openapi", "none"]
     timeout_sec: int = Field(ge=1)
     cpu_limit: str = Field(min_length=1)

@@ -405,6 +405,36 @@ func TestCheckAllowedFlags_ExactPinning(t *testing.T) {
 	}
 }
 
+func TestValueFlags(t *testing.T) {
+	t.Run("skips_next_token_even_starting_with_dash", func(t *testing.T) {
+		tmpl := []string{"-t", "{{targets}}", "-z", "-config spider.postForm=false -config spider.maxChildren=50"}
+		allowed := []string{"-t", "-z"}
+		if err := checkAllowedFlags(tmpl, allowed, "-z"); err != nil {
+			t.Fatalf("expected ValueFlags to skip -z value token, got: %v", err)
+		}
+		// Without -z in valueFlags, the -config... value token is rejected as an unknown flag.
+		if err := checkAllowedFlags(tmpl, allowed); err == nil {
+			t.Fatal("expected checkAllowedFlags without ValueFlags to reject -config... value token")
+		}
+	})
+
+	t.Run("trailing_value_flag_errors", func(t *testing.T) {
+		tmpl := []string{"-t", "{{targets}}", "-z"}
+		allowed := []string{"-t", "-z"}
+		if err := checkAllowedFlags(tmpl, allowed, "-z"); err == nil {
+			t.Fatal("expected trailing value flag with no following token to fail")
+		}
+	})
+
+	t.Run("value_flag_must_be_subset_of_allowed_flags", func(t *testing.T) {
+		tmpl := []string{"-t", "{{targets}}"}
+		allowed := []string{"-t"}
+		if err := checkAllowedFlags(tmpl, allowed, "-z"); err == nil {
+			t.Fatal("expected value flag outside allowed_flags to fail")
+		}
+	})
+}
+
 func TestAllRepoManifestsLoadAndTLSSafety(t *testing.T) {
 	loader := NewManifestLoader(filepath.Join("..", "tools"))
 	tools := []string{"cdncheck", "dnsx", "httpx", "katana", "naabu", "sslyze", "subfinder", "testssl", "tlsx"}

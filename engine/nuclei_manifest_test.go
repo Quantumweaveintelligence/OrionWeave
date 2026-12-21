@@ -22,8 +22,8 @@ func TestNucleiManifestPolicyAndArgv(t *testing.T) {
 	if m.ImageID == "" {
 		t.Fatal("nuclei manifest must pin provisional local image_id")
 	}
-	if err := validateNucleiProxyRequirements(m, true, true); err != nil {
-		t.Fatalf("validateNucleiProxyRequirements: %v", err)
+	if err := validateHTTPToolProxyRequirements(m, true, true); err != nil {
+		t.Fatalf("validateHTTPToolProxyRequirements: %v", err)
 	}
 
 	argv, err := BuildURLArgv(m, []string{"https://example.com"}, []uint16{443}, 5)

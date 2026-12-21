@@ -239,7 +239,7 @@ func testScope(hardStop bool) contracts.ScopeRecord {
 
 func TestNucleiProxyRequirementsFailClosed(t *testing.T) {
 	base := contracts.ToolManifest{Name: "nuclei", SpeaksHTTP: true, AllowedFlags: []string{"-retries=0"}}
-	if err := validateNucleiProxyRequirements(base, true, true); err != nil {
+	if err := validateHTTPToolProxyRequirements(base, true, true); err != nil {
 		t.Fatalf("valid interception manifest rejected: %v", err)
 	}
 	cases := []struct {
@@ -257,7 +257,7 @@ func TestNucleiProxyRequirementsFailClosed(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateNucleiProxyRequirements(tc.manifest, tc.hasMonitor, tc.hasCACert)
+			err := validateHTTPToolProxyRequirements(tc.manifest, tc.hasMonitor, tc.hasCACert)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want error containing %q", err, tc.want)
 			}

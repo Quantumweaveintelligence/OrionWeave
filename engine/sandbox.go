@@ -81,6 +81,7 @@ type ContainerSpec struct {
 	CPULimit       float64
 	PidsLimit      int64
 	TmpfsSize      string // e.g. "64m"
+	TmpfsZapWrk    bool   // mount /zap/wrk writable by uid 1000 (mode 0700, 20m)
 	Timeout        time.Duration
 	Labels         map[string]string // {"orionweave.job": jobID}
 }
