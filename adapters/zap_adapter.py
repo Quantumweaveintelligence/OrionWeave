@@ -184,8 +184,13 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> ZapP
     except Exception as exc:
         raise ValueError(f"ZAP output is invalid or unsafe JSON: {exc}") from exc
 
-    if not isinstance(data, dict) or not isinstance(data.get("site"), list):
-        raise ValueError("ZAP output root must be a JSON object with a 'site' list")
+    if not isinstance(data, dict):
+        raise TypeError("ZAP output root must be a JSON object")
+    sites = data.get("site")
+    if sites is None:
+        raise ValueError("ZAP output root must contain a 'site' list")
+    if not isinstance(sites, list):
+        raise TypeError("ZAP output 'site' field must be a list")
 
     sha256 = compute_file_sha256(raw_path)
     ref = evidence_ref or f"evidence/{job.job_id}/zap.json"
