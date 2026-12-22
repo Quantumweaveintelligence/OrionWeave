@@ -190,7 +190,11 @@ job = ScanJob.model_validate_json(sys.argv[2])
 res = parse(pathlib.Path(sys.argv[1]), job)
 print(json.dumps([o.model_dump(mode="json") for o in res.observations]))
 `
-	cmd := exec.Command("python3", "-c", py, reportPath, string(jobJSON))
+	pyBin := os.Getenv("ORIONWEAVE_PYTHON")
+	if pyBin == "" {
+		pyBin = "python3"
+	}
+	cmd := exec.Command(pyBin, "-c", py, reportPath, string(jobJSON))
 	cmd.Dir = ".."
 	out, err := cmd.CombinedOutput()
 	if err != nil {
