@@ -324,7 +324,13 @@ func runZAPAcceptance(t *testing.T, jobID string, port int, targetURL string, tl
 	}
 
 	proxyStats := &proxyLoopStats{}
-	startProductionProxyLoop(odl, tp, proxyStats)
+	if port == 443 {
+		go odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
+			tp.ServeTransparentTLS(conn.Conn, conn.OrigIP.String(), conn.OrigPort)
+		})
+	} else {
+		startProductionProxyLoop(odl, tp, proxyStats)
+	}
 
 	job := contracts.ScanJob{
 		Version:         "1.0.0",
@@ -340,6 +346,7 @@ func runZAPAcceptance(t *testing.T, jobID string, port int, targetURL string, tl
 
 	res, runErr := ctrl.RunJob(ctx, job, scope)
 	if runErr != nil {
+		t.Logf("ZAP RunJob failed diagnostics: stats=%+v hits=%d", tp.TrafficStats(), len(sb.readHits()))
 		t.Fatalf("ZAP RunJob failed: %v", runErr)
 	}
 	obs := parseZAPWithAdapter(t, res, job)
