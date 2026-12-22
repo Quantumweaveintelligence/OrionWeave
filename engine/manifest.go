@@ -90,7 +90,7 @@ func validateManifest(m contracts.ToolManifest) error {
 	if len(m.AllowedFlags) == 0 {
 		return fmt.Errorf("allowed_flags is required")
 	}
-	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags); err != nil {
+	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags, m.ValueFlags...); err != nil {
 		return err
 	}
 	if m.TimeoutSec < 1 {

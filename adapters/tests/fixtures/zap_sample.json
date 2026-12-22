@@ -1,0 +1,61 @@
+{
+  "@version": "2.15.0",
+  "@generated": "2026-12-21T00:00:00Z",
+  "site": [
+    {
+      "@name": "https://example.com",
+      "@host": "example.com",
+      "@port": "443",
+      "@ssl": "true",
+      "alerts": [
+        {
+          "pluginid": "10021",
+          "alertRef": "10021",
+          "name": "X-Content-Type-Options Header Missing",
+          "riskcode": "1",
+          "confidence": "2",
+          "riskdesc": "Low (Medium)",
+          "desc": "<p>Missing header</p>",
+          "otherinfo": "internal otherinfo dropped",
+          "attack": "internal attack dropped",
+          "sourceid": "3",
+          "reference": "https://owasp.org",
+          "cweid": "693",
+          "wascid": "15",
+          "instances": [
+            {
+              "uri": "https://example.com/login?sid=secret123&page=1#frag",
+              "method": "GET",
+              "param": "X-Content-Type-Options",
+              "evidence": "Set-Cookie: session=abc123; HttpOnly"
+            },
+            {
+              "uri": "https://example.com/api/profile;jsessionid=xyz999?token=tok1",
+              "method": "GET",
+              "param": "",
+              "evidence": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig123456"
+            }
+          ]
+        },
+        {
+          "pluginid": "10038",
+          "alertRef": "10038-1",
+          "name": "Content Security Policy (CSP) Header Not Set",
+          "riskcode": "2",
+          "confidence": "3",
+          "riskdesc": "Medium (High)",
+          "cweid": "693",
+          "wascid": "15",
+          "instances": [
+            {
+              "uri": "https://example.com/",
+              "method": "GET",
+              "param": "",
+              "evidence": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

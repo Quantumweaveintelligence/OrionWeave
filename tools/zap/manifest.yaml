@@ -1,0 +1,43 @@
+name: zap
+version: "2.17.1"
+image: "orionweave/zap"
+image_digest: "sha256:b01d362211bfbbd4858035f53a1f67fd8e23cc55fcb264f86dad8cb263d4f45d"  # provisional local
+image_id: "sha256:b01d362211bfbbd4858035f53a1f67fd8e23cc55fcb264f86dad8cb263d4f45d"  # local Docker .Id
+value_flags:
+  - "-z"
+  - "-J"
+  - "-m"
+  - "-T"
+command_template:
+  - "-t"
+  - "{{targets}}"
+  - "-m"
+  - "5"
+  - "-T"
+  - "10"
+  - "-I"
+  - "-s"
+  - "-J"
+  - "report.json"
+  - "-z"
+  - "-config ajaxSpider.enabled=false -config spider.maxChildren=500 -config spider.maxDepth=5 -config api.addrs.addr.name=127.0.0.1 -config api.addrs.addr.regex=false -config api.disablekey=true"
+allowed_flags:
+  - "-t"
+  - "-m"
+  - "-T"
+  - "-I"
+  - "-s"
+  - "-J"
+  - "-z"
+input_type: urls
+timeout_sec: 900
+cpu_limit: "2.0"
+mem_limit: "2048m"
+output_format: json
+tier: passive
+engine_family: owasp-zap
+speaks_http: true
+needs_tls_passthrough: false
+requires_http2: false
+network_profile: target
+licence: Apache-2.0

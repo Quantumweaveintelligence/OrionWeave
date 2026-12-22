@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -311,13 +313,18 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		return nil, fmt.Errorf("load manifest: %w", err)
 	}
 	isNuclei := strings.EqualFold(manifest.Name, "nuclei")
+	isZAP := strings.EqualFold(manifest.Name, "zap")
 	c.mu.Lock()
 	proxyMonitor := c.proxyTrafficMonitor
 	proxyCACertPEM := append([]byte(nil), c.proxyCACertPEM...)
 	c.mu.Unlock()
-	if err := validateNucleiProxyRequirements(manifest, proxyMonitor != nil, len(proxyCACertPEM) > 0); err != nil {
+	if err := validateHTTPToolProxyRequirements(manifest, proxyMonitor != nil, len(proxyCACertPEM) > 0); err != nil {
 		c.setState(JobStateFailed)
 		return nil, err
+	}
+	if isZAP && len(job.Targets) != 1 {
+		c.setState(JobStateFailed)
+		return nil, fmt.Errorf("zap requires exactly 1 target, got %d", len(job.Targets))
 	}
 	var proxyStatsBefore contracts.ProxyTrafficStats
 	if proxyMonitor != nil {
@@ -408,7 +415,8 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 
 	var routeViolationMu sync.Mutex
 	routeViolationReason := ""
-	if isNuclei {
+	enforcesProxyRoute := isNuclei || isZAP
+	if enforcesProxyRoute {
 		proxyMonitor.SetRouteViolationHandler(func(reason string) {
 			routeViolationMu.Lock()
 			if routeViolationReason == "" {
@@ -426,7 +434,7 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	}
 	if proxyMonitor != nil {
 		defer func() {
-			if isNuclei {
+			if enforcesProxyRoute {
 				proxyMonitor.SetRouteViolationHandler(nil)
 			}
 			stats := proxyMonitor.TrafficStats().Difference(proxyStatsBefore)
@@ -436,7 +444,7 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		}()
 	}
 	routeViolation := func() error {
-		if !isNuclei {
+		if !enforcesProxyRoute {
 			return nil
 		}
 		routeViolationMu.Lock()
@@ -570,22 +578,39 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	}
 
 	// Step 4: Start tool container
+	env := buildEnv(manifest)
+	toolUser := "10001:10001"
+	var zapNonce string
+	if isZAP {
+		toolUser = "1000:1000"
+		zapNonce, err = generateReportNonce()
+		if err != nil {
+			c.setState(JobStateFailed)
+			return nil, fmt.Errorf("generate ZAP report nonce: %w", err)
+		}
+		env["ORIONWEAVE_REPORT_NONCE"] = zapNonce
+	}
+	tmpfsSize := "64m"
+	if isZAP {
+		tmpfsSize = "1024m"
+	}
 	spec := ContainerSpec{
 		Image:          verifiedImage,
 		Command:        argv,
 		Stdin:          stdinPayload,
-		Env:            buildEnv(manifest),
+		Env:            env,
 		ProxyCACertPEM: proxyCACertPEM,
 		NetworkMode:    fmt.Sprintf("container:%s", pauseID),
 		Runtime:        "runsc",
-		User:           "10001:10001",
+		User:           toolUser,
 		ReadOnly:       true,
 		CapDrop:        []string{"ALL"},
 		NoNewPrivs:     true,
 		MemLimit:       parseMemLimit(manifest.MemLimit),
 		CPULimit:       parseCPULimit(manifest.CPULimit),
 		PidsLimit:      256,
-		TmpfsSize:      "64m",
+		TmpfsSize:      tmpfsSize,
+		TmpfsZapWrk:    isZAP,
 		Timeout:        time.Duration(manifest.TimeoutSec) * time.Second,
 		Labels:         map[string]string{"orionweave.job": job.JobID, "orionweave.tool": manifest.Name},
 	}
@@ -635,7 +660,10 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		return nil, fmt.Errorf("wait container: %w", err)
 	}
 
-	const maxStdoutBytes = 50 * 1024 * 1024 // 50 MiB cap
+	maxStdoutBytes := int64(50 * 1024 * 1024) // 50 MiB default cap
+	if isZAP {
+		maxStdoutBytes = 12 * 1024 * 1024 // 12 MiB cap for ZAP sentinel-wrapped JSON
+	}
 	stdout, truncated, err := c.runner.CaptureStdout(runCtx, containerID, maxStdoutBytes)
 	if err != nil {
 		if rmErr := removeContainer(); rmErr != nil {
@@ -685,6 +713,27 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	if err := c.sandbox.RemoveToolRules(jobCtx, job.JobID, manifest.Name); err != nil {
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("remove tool rules: %w", err)
+	}
+
+	if isZAP {
+		if result.ExitCode != 0 && result.ExitCode != 1 {
+			c.setState(JobStateFailed)
+			return nil, fmt.Errorf("tool %s exited with code %d", manifest.Name, result.ExitCode)
+		}
+		reportBytes, extractErr := extractSentinelReport(stdout, zapNonce)
+		if extractErr != nil {
+			c.setState(JobStateFailed)
+			return nil, fmt.Errorf("extract ZAP sentinel report: %w", extractErr)
+		}
+		// Write raw report 0600 and guarantee cleanup on every exit path.
+		reportPath, writeErr := writeZAPTempReport(reportBytes)
+		if writeErr != nil {
+			c.setState(JobStateFailed)
+			return nil, writeErr
+		}
+		defer os.Remove(reportPath)
+		c.setState(JobStateDone)
+		return reportBytes, nil
 	}
 
 	if result.ExitCode != 0 {
@@ -792,40 +841,149 @@ func (c *JobController) checkTierAllowed(toolTier contracts.Tier, allowed []cont
 	return fmt.Errorf("tool tier %q not in allowed tiers %v", toolTier, allowed)
 }
 
-func validateNucleiProxyRequirements(manifest contracts.ToolManifest, hasMonitor, hasCACert bool) error {
-	if !strings.EqualFold(manifest.Name, "nuclei") {
+var validReportNonceRe = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+
+func generateReportNonce() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func validateZAPCommandTemplate(template []string) error {
+	for _, tok := range template {
+		trimmed := strings.TrimSpace(tok)
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "zap-full-scan.py") || strings.Contains(lower, "zap-api-scan.py") {
+			return fmt.Errorf("ZAP manifest may not invoke active scan script %q", tok)
+		}
+		// -j (lowercase) enables modern/ajax spider in zap-baseline.py; -J (uppercase) is JSON report output.
+		if trimmed == "-j" || lower == "-a" || lower == "--ajax" || lower == "--ajax-spider" {
+			return fmt.Errorf("ZAP manifest may not include forbidden flag %q", tok)
+		}
+		for _, sub := range strings.Fields(trimmed) {
+			subLower := strings.ToLower(sub)
+			if sub == "-j" || subLower == "-a" || subLower == "--ajax" || subLower == "--ajax-spider" ||
+				subLower == "-addoninstall" || subLower == "-addonupdate" || subLower == "-cmd" ||
+				strings.Contains(subLower, "ajaxspider.enabled=true") {
+				return fmt.Errorf("ZAP manifest -z option contains forbidden token %q", sub)
+			}
+		}
+	}
+	return nil
+}
+
+func extractSentinelReport(stdout []byte, nonce string) ([]byte, error) {
+	if !validReportNonceRe.MatchString(nonce) {
+		return nil, fmt.Errorf("invalid report nonce %q", nonce)
+	}
+	beginMarker := "@@ORIONWEAVE_REPORT_" + nonce + "_BEGIN@@"
+	endMarker := "@@ORIONWEAVE_REPORT_" + nonce + "_END@@"
+	text := strings.ReplaceAll(string(stdout), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+
+	beginIdx := -1
+	endIdx := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == beginMarker {
+			if beginIdx != -1 {
+				return nil, errors.New("duplicate sentinel begin marker")
+			}
+			beginIdx = i
+			continue
+		}
+		if trimmed == endMarker {
+			if endIdx != -1 {
+				return nil, errors.New("duplicate sentinel end marker")
+			}
+			endIdx = i
+			continue
+		}
+		if beginIdx != -1 && endIdx == -1 {
+			if strings.Contains(trimmed, "@@ORIONWEAVE_REPORT_") {
+				return nil, fmt.Errorf("unexpected inner sentinel marker %q", trimmed)
+			}
+		}
+	}
+	if beginIdx == -1 || endIdx == -1 || endIdx <= beginIdx {
+		return nil, errors.New("missing or out-of-order sentinel markers")
+	}
+	body := strings.TrimSpace(strings.Join(lines[beginIdx+1:endIdx], "\n"))
+	if body == "" {
+		return nil, errors.New("empty report between sentinel markers")
+	}
+	return []byte(body), nil
+}
+
+func writeZAPTempReport(data []byte) (string, error) {
+	f, err := os.CreateTemp("", "orionweave-zap-report-*.json")
+	if err != nil {
+		return "", fmt.Errorf("create ZAP temp report: %w", err)
+	}
+	path := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("chmod ZAP temp report: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("write ZAP temp report: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("close ZAP temp report: %w", err)
+	}
+	return path, nil
+}
+
+func validateHTTPToolProxyRequirements(manifest contracts.ToolManifest, hasMonitor, hasCACert bool) error {
+	isNuclei := strings.EqualFold(manifest.Name, "nuclei")
+	isZAP := strings.EqualFold(manifest.Name, "zap")
+	if !isNuclei && !isZAP {
 		return nil
 	}
+	tool := manifest.Name
 	if !manifest.SpeaksHTTP {
-		return errors.New("Nuclei manifest must set speaks_http=true")
+		return fmt.Errorf("%s manifest must set speaks_http=true", tool)
 	}
 	if manifest.NeedsTLSPassthrough {
-		return errors.New("Nuclei requires TLS interception; needs_tls_passthrough must be false")
+		return fmt.Errorf("%s requires TLS interception; needs_tls_passthrough must be false", tool)
 	}
 	if manifest.RequiresHTTP2 {
-		return errors.New("Nuclei requires HTTP/1.1 interception; requires_http2 must be false")
+		return fmt.Errorf("%s requires HTTP/1.1 interception; requires_http2 must be false", tool)
 	}
 	if !hasMonitor {
-		return errors.New("Nuclei requires proxy route telemetry; refusing to start without a traffic monitor")
+		return fmt.Errorf("%s requires proxy route telemetry; refusing to start without a traffic monitor", tool)
 	}
 	if !hasCACert {
-		return errors.New("Nuclei requires the proxy CA certificate mounted read-only; refusing to start without CA trust")
+		return fmt.Errorf("%s requires the proxy CA certificate mounted read-only; refusing to start without CA trust", tool)
 	}
 	for _, allowed := range manifest.AllowedFlags {
 		name := strings.SplitN(allowed, "=", 2)[0]
 		if strings.EqualFold(name, "-insecure") || strings.EqualFold(name, "-no-verify") {
-			return fmt.Errorf("Nuclei manifest may not allow TLS verification bypass flag %q", name)
+			return fmt.Errorf("%s manifest may not allow TLS verification bypass flag %q", tool, name)
 		}
 	}
-	hasZeroRetries := false
-	for _, allowed := range manifest.AllowedFlags {
-		if allowed == "-retries=0" {
-			hasZeroRetries = true
-			break
+	if isNuclei {
+		hasZeroRetries := false
+		for _, allowed := range manifest.AllowedFlags {
+			if allowed == "-retries=0" {
+				hasZeroRetries = true
+				break
+			}
+		}
+		if !hasZeroRetries {
+			return errors.New("Nuclei manifest must pin -retries=0 so TLS trust failures cannot retry against the target")
 		}
 	}
-	if !hasZeroRetries {
-		return errors.New("Nuclei manifest must pin -retries=0 so TLS trust failures cannot retry against the target")
+	if isZAP {
+		if err := validateZAPCommandTemplate(manifest.CommandTemplate); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -41,6 +41,7 @@ type NftRuleSpec struct {
 	RateLimitPerSec     int
 	RateLimitBurst      int // Defaults to RateLimitPerSec when RateLimitPerSec > 0
 	AllowIPv6           bool
+	ZAPAPIPort          int // Optional ZAP daemon port: loopback-only (non-local dropped)
 }
 
 // JobNetworkIDs deterministically derives a valid <=15-char bridge name,
@@ -91,6 +92,9 @@ func (s NftRuleSpec) Validate() error {
 		if !s.DNSStubIP.IsValid() || !s.DNSStubIP.Is4() {
 			return fmt.Errorf("invalid IPv4 DNSStubIP %v", s.DNSStubIP)
 		}
+	}
+	if s.ZAPAPIPort < 0 || s.ZAPAPIPort > 65535 {
+		return fmt.Errorf("invalid ZAPAPIPort %d", s.ZAPAPIPort)
 	}
 	if s.RateLimitPerSec < 0 || s.RateLimitBurst < 0 {
 		return fmt.Errorf("negative rate limit (%d, burst %d)", s.RateLimitPerSec, s.RateLimitBurst)
@@ -172,6 +176,9 @@ func RenderSetupRuleset(s NftRuleSpec) (string, error) {
 	} {
 		fmt.Fprintf(&b, "  counter %s { }\n", cname)
 	}
+	if s.ZAPAPIPort > 0 {
+		b.WriteString("  counter zap_api_drop { }\n")
+	}
 
 	// Declare one bounded (size 1) dynamic set for the shared per-job rate budget.
 	if !redirectToProxy && s.RateLimitPerSec > 0 && len(dests) > 0 {
@@ -194,6 +201,9 @@ func RenderSetupRuleset(s NftRuleSpec) (string, error) {
 	fmt.Fprintf(&b, "    iifname %q ip saddr != %s counter name antispoof_drop drop\n", s.BridgeName, s.PauseIP)
 	fmt.Fprintf(&b, "    iifname %q ct mark set %s\n", s.BridgeName, markHex)
 	fmt.Fprintf(&b, "    iifname %q meta l4proto udp counter name udp_drop drop\n", s.BridgeName)
+	if s.ZAPAPIPort > 0 {
+		fmt.Fprintf(&b, "    iifname %q tcp dport %d counter name zap_api_drop drop\n", s.BridgeName, s.ZAPAPIPort)
+	}
 
 	if !redirectToProxy {
 		rateClause := ""
@@ -222,6 +232,9 @@ func RenderSetupRuleset(s NftRuleSpec) (string, error) {
 	}
 	fmt.Fprintf(&b, "    iifname %q ip saddr != %s counter name antispoof_drop drop\n", s.BridgeName, s.PauseIP)
 	fmt.Fprintf(&b, "    iifname %q ct mark set %s\n", s.BridgeName, markHex)
+	if s.ZAPAPIPort > 0 {
+		fmt.Fprintf(&b, "    iifname != \"lo\" tcp dport %d counter name zap_api_drop drop\n", s.ZAPAPIPort)
+	}
 	if redirectToProxy {
 		fmt.Fprintf(&b, "    iifname %q ip saddr %s ip daddr %s tcp dport %d counter name allow_proxy_in accept\n",
 			s.BridgeName, s.PauseIP, s.GatewayIP, s.ProxyPort)

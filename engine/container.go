@@ -91,6 +91,9 @@ func buildDockerCreateArgs(spec ContainerSpec) ([]string, error) {
 	if spec.TmpfsSize != "" {
 		args = append(args, "--tmpfs", "/tmp:size="+spec.TmpfsSize)
 	}
+	if spec.TmpfsZapWrk {
+		args = append(args, "--tmpfs", "/zap/wrk:uid=1000,mode=0700,size=20m")
+	}
 	for _, mount := range spec.Mounts {
 		if !mount.ReadOnly || mount.Target != "/etc/orionweave/ca.pem" {
 			return nil, fmt.Errorf("only the read-only proxy CA mount at /etc/orionweave/ca.pem is allowed")

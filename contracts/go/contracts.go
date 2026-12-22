@@ -107,6 +107,7 @@ type ToolManifest struct {
 	ImageID             string   `json:"image_id,omitempty" yaml:"image_id,omitempty"`
 	CommandTemplate     []string `json:"command_template" yaml:"command_template"`
 	AllowedFlags        []string `json:"allowed_flags" yaml:"allowed_flags"`
+	ValueFlags          []string `json:"value_flags,omitempty" yaml:"value_flags,omitempty"`
 	InputType           string   `json:"input_type" yaml:"input_type"`
 	TimeoutSec          int      `json:"timeout_sec" yaml:"timeout_sec"`
 	CPULimit            string   `json:"cpu_limit" yaml:"cpu_limit"`
