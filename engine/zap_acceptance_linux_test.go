@@ -107,7 +107,8 @@ srv.serve_forever()
 		"--name", name,
 		"--network", netName,
 		"--ip", "172.31.0.2",
-		"-v", logDir + ":/log",
+		"--label", "orionweave.job=" + jobID,
+		"-v", logDir + ":/log:rw",
 	}
 	if tlsCertDir != "" {
 		args = append(args, "-v", tlsCertDir+":/certs:ro")
@@ -121,8 +122,20 @@ srv.serve_forever()
 	t.Cleanup(func() {
 		_ = exec.Command("docker", "rm", "-f", name).Run()
 	})
-	// Wait briefly for Python HTTP server socket to bind.
-	time.Sleep(800 * time.Millisecond)
+	addr := net.JoinHostPort("172.31.0.2", fmt.Sprintf("%d", port))
+	deadline := time.Now().Add(10 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		if c, dialErr := net.DialTimeout("tcp", addr, 200*time.Millisecond); dialErr == nil {
+			_ = c.Close()
+			ready = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("ZAP fixture %s did not become ready within 10s", addr)
+	}
 
 	readHits := func() []zapFixtureHit {
 		raw, err := os.ReadFile(logPath)
