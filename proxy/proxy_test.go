@@ -1488,11 +1488,13 @@ func TestOPALatencyP99Under1ms(t *testing.T) {
 	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
 	p99 := durations[int(float64(runs)*0.99)]
 	// 5ms budget: catches real regressions while tolerating Windows timer jitter.
-	// CI on Linux should see p99 well under 1ms.
-	if p99 > 5*time.Millisecond {
+	// CI on Linux should see p99 well under 1ms. Under -race, skip the hard
+	// latency bound (correctness assertions above still run) and enforce it in
+	// the explicit non-race CI step.
+	if !raceEnabled && p99 > 5*time.Millisecond {
 		t.Fatalf("OPA p99 latency %v exceeds 5ms budget", p99)
 	}
-	t.Logf("OPA latency: p50=%v p95=%v p99=%v", durations[runs/2], durations[int(float64(runs)*0.95)], p99)
+	t.Logf("OPA latency (race=%v): p50=%v p95=%v p99=%v", raceEnabled, durations[runs/2], durations[int(float64(runs)*0.95)], p99)
 }
 
 // BenchmarkOPAEvaluationMeanLatency measures mean ns/op for OPA policy evaluation.
