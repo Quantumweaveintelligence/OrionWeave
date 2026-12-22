@@ -47,9 +47,9 @@ http:
 `
 
 // Minimum unique paths expected from a 30s curated-set run. Observed 269-273
-// across 3 runs on ubuntu-latest (CI run 49769650804). Set at ~25% margin;
-// lower this if slower runners flake rather than increasing the window.
-const nucleiMinUniquePaths = 200
+// in CI run 49769650804 and 188-190 across 257-266 requests on slower
+// ubuntu-latest runners (CI run 51006951143). Lowered to 150 per margin rule.
+const nucleiMinUniquePaths = 150
 
 // Watch paths corresponding to excluded/dropped templates (intrusive, dos, oob).
 // The positive control proves a template targeting these paths is hit when
