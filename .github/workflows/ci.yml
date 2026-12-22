@@ -441,7 +441,7 @@ jobs:
         run: |
           set -euo pipefail
           : > /tmp/zap-acceptance.log
-          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_PYTHON="$(which python3)" "$(which go)" test -v -count=1 ./engine -run '^(TestLinuxZAPHTTPThroughProxyAcceptance|TestLinuxZAPNegativeGuards|TestLinuxZAPForgedSentinelRejected|TestLinuxZAPDirectBypassBlocked)$' 2>&1 | tee -a /tmp/zap-acceptance.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_PYTHON="$(which python3)" "$(which go)" test -v -count=1 ./engine -run '^(TestLinuxZAPHTTPThroughProxyAcceptance|TestLinuxZAPNegativeGuards|TestLinuxZAPForgedSentinelRejected|TestLinuxZAPRouteViolationAbortsJob)$' 2>&1 | tee -a /tmp/zap-acceptance.log
           sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_PYTHON="$(which python3)" SSL_CERT_FILE=/tmp/zap-upstream-bundle.pem ORIONWEAVE_ZAP_TEST_CERT_DIR=/tmp/zap-certs "$(which go)" test -v -count=1 ./engine -run '^TestLinuxZAPHTTPSThroughProxyAcceptance$' 2>&1 | tee -a /tmp/zap-acceptance.log
 
       - name: Assert ZAP acceptance gate passed without skips
@@ -459,7 +459,7 @@ jobs:
             TestLinuxZAPHTTPSThroughProxyAcceptance \
             TestLinuxZAPNegativeGuards \
             TestLinuxZAPForgedSentinelRejected \
-            TestLinuxZAPDirectBypassBlocked; do
+            TestLinuxZAPRouteViolationAbortsJob; do
             cnt=$(grep -cE "^--- PASS: ${name} \(" "$LOG" || true)
             echo "$name=$cnt"
             test "$cnt" -eq 1

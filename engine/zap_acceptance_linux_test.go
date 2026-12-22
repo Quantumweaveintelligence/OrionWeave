@@ -460,7 +460,7 @@ func TestLinuxZAPForgedSentinelRejected(t *testing.T) {
 	}
 }
 
-func TestLinuxZAPDirectBypassBlocked(t *testing.T) {
+func TestLinuxZAPRouteViolationAbortsJob(t *testing.T) {
 	requireRealSandboxDepsOrFatal(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
