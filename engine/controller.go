@@ -770,7 +770,7 @@ func scaledPassthroughTimeout(manifest contracts.ToolManifest, maxRPS float64) (
 		estConns = 650.0
 	}
 	const maxAllowed = 15 * time.Minute
-	needed := time.Duration(estConns/maxRPS)*time.Second + 120*time.Second
+	needed := time.Duration(estConns/maxRPS)*time.Second + 180*time.Second
 	if needed > maxAllowed {
 		return 0, fmt.Errorf("MaxRPS=%v too low for %s (%.0f est connections exceeds %v budget)", maxRPS, manifest.Name, estConns, maxAllowed)
 	}
