@@ -24,7 +24,22 @@ type tlsLabConn struct {
 	TS float64 `json:"ts"`
 }
 
-func startTLSLabServer(t *testing.T, jobID string, port int) func() []tlsLabConn {
+func genTLSLabCertDir(t *testing.T) string {
+	t.Helper()
+	certDir := t.TempDir()
+	_ = os.Chmod(certDir, 0o755)
+	keyPath := filepath.Join(certDir, "srv.key")
+	crtPath := filepath.Join(certDir, "srv.crt")
+	if out, err := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+		"-keyout", keyPath, "-out", crtPath, "-days", "1", "-subj", "/CN=172.31.0.2").CombinedOutput(); err != nil {
+		t.Fatalf("openssl gen cert: %v\n%s", err, string(out))
+	}
+	_ = os.Chmod(keyPath, 0o644)
+	_ = os.Chmod(crtPath, 0o644)
+	return certDir
+}
+
+func startTLSLabServer(t *testing.T, jobID string, port int, certDir string) func() []tlsLabConn {
 	t.Helper()
 	bridge, _, _, err := JobNetworkIDs(jobID)
 	if err != nil {
@@ -37,17 +52,6 @@ func startTLSLabServer(t *testing.T, jobID string, port int) func() []tlsLabConn
 		t.Fatalf("create conn log: %v", err)
 	}
 	_ = os.Chmod(logDir, 0o777)
-
-	certDir := t.TempDir()
-	_ = os.Chmod(certDir, 0o755)
-	keyPath := filepath.Join(certDir, "srv.key")
-	crtPath := filepath.Join(certDir, "srv.crt")
-	if out, err := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-		"-keyout", keyPath, "-out", crtPath, "-days", "1", "-subj", "/CN=172.31.0.2").CombinedOutput(); err != nil {
-		t.Fatalf("openssl gen cert: %v\n%s", err, string(out))
-	}
-	_ = os.Chmod(keyPath, 0o644)
-	_ = os.Chmod(crtPath, 0o644)
 
 	py := fmt.Sprintf(`
 import json, socket, ssl, threading, time
@@ -139,6 +143,7 @@ type tlsLabSandbox struct {
 	*LinuxSandbox
 	t         *testing.T
 	port      int
+	certDir   string
 	readConns func() []tlsLabConn
 }
 
@@ -146,7 +151,7 @@ func (s *tlsLabSandbox) SetupNftables(ctx context.Context, jobID string, scope c
 	if err := s.LinuxSandbox.SetupNftables(ctx, jobID, scope, pinnedDNS); err != nil {
 		return err
 	}
-	s.readConns = startTLSLabServer(s.t, jobID, s.port)
+	s.readConns = startTLSLabServer(s.t, jobID, s.port, s.certDir)
 	return nil
 }
 
@@ -172,6 +177,8 @@ func TestLinuxTLSReconPassthroughPacedParity(t *testing.T) {
 		}
 	}
 
+	certDir := genTLSLabCertDir(t)
+
 	runTool := func(jobID string, maxRPS int, shared *proxy.TargetRateLimiter) ([]contracts.Observation, []tlsLabConn, *proxy.TargetRateLimiter) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
@@ -191,7 +198,7 @@ func TestLinuxTLSReconPassthroughPacedParity(t *testing.T) {
 		baseSB := NewLinuxSandbox()
 		baseSB.LockPath = filepath.Join(t.TempDir(), jobID+".lock")
 		t.Cleanup(func() { _ = baseSB.Teardown(context.Background(), jobID) })
-		sb := &tlsLabSandbox{LinuxSandbox: baseSB, t: t, port: 443}
+		sb := &tlsLabSandbox{LinuxSandbox: baseSB, t: t, port: 443, certDir: certDir}
 		runner := &diagnosticContainerRunner{DockerContainerRunner: NewDockerContainerRunner(), t: t}
 		ctrl := NewJobController(sb, runner, loader, proxyPort)
 		if err := ctrl.Start(ctx); err != nil {
