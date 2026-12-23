@@ -18,6 +18,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Python deps for Go/adapter integration tests
+        run: pip install pydantic
+
       - name: Go tests, vet, and OPA latency benchmark
         run: |
           go test -v -race ./...

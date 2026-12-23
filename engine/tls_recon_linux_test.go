@@ -38,14 +38,22 @@ func startTLSLabServer(t *testing.T, jobID string, port int) func() []tlsLabConn
 	}
 	_ = os.Chmod(logDir, 0o777)
 
+	certDir := t.TempDir()
+	_ = os.Chmod(certDir, 0o755)
+	keyPath := filepath.Join(certDir, "srv.key")
+	crtPath := filepath.Join(certDir, "srv.crt")
+	if out, err := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+		"-keyout", keyPath, "-out", crtPath, "-days", "1", "-subj", "/CN=172.31.0.2").CombinedOutput(); err != nil {
+		t.Fatalf("openssl gen cert: %v\n%s", err, string(out))
+	}
+	_ = os.Chmod(keyPath, 0o644)
+	_ = os.Chmod(crtPath, 0o644)
+
 	py := fmt.Sprintf(`
-import json, os, socket, ssl, subprocess, threading, time
+import json, socket, ssl, threading, time
 LOG = "/log/conns.jsonl"
-subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-    "-keyout", "/tmp/srv.key", "-out", "/tmp/srv.crt", "-days", "1", "-subj", "/CN=172.31.0.2"],
-    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain("/tmp/srv.crt", "/tmp/srv.key")
+ctx.load_cert_chain("/certs/srv.crt", "/certs/srv.key")
 try:
     ctx.set_ciphers("ALL:@SECLEVEL=0")
 except Exception:
@@ -85,7 +93,8 @@ while True:
 		"--ip", "172.31.0.2",
 		"--label", "orionweave.job="+jobID,
 		"-v", logDir+":/log:rw",
-		"python:3.12-alpine", "sh", "-c", "apk add --no-cache openssl >/dev/null && python3 -c '"+py+"'",
+		"-v", certDir+":/certs:ro",
+		"python:3.12-alpine", "python3", "-c", py,
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("start TLS lab server: %v\n%s", err, string(out))
