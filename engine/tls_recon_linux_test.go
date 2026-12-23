@@ -74,7 +74,7 @@ def handle(c):
             f.write(json.dumps({"ts": ts}) + "\n")
     try:
         sc = ctx.wrap_socket(c, server_side=True)
-        sc.settimeout(2.0)
+        sc.settimeout(0.2)
         try: sc.recv(1024)
         except Exception: pass
         sc.close()
@@ -253,6 +253,11 @@ func TestLinuxTLSReconPassthroughPacedParity(t *testing.T) {
 		for _, tool := range []string{"testssl", "sslyze"} {
 			out, err := stepRunner.RunStep(ctx, tool, []ScopedAsset{{Value: "172.31.0.2"}}, []int{443}, scope)
 			if err != nil {
+				connsCount := -1
+				if sb.readConns != nil {
+					connsCount = len(sb.readConns())
+				}
+				t.Logf("%s RunStep diagnostics (maxRPS=%d): stats=%+v lab_conns=%d", tool, maxRPS, tp.TrafficStats(), connsCount)
 				t.Fatalf("%s RunStep (maxRPS=%d) failed: %v", tool, maxRPS, err)
 			}
 			allObs = append(allObs, out.Obs...)
