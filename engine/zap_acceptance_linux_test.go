@@ -346,7 +346,11 @@ func runZAPAcceptance(t *testing.T, jobID string, port int, targetURL string, tl
 
 	res, runErr := ctrl.RunJob(ctx, job, scope)
 	if runErr != nil {
-		t.Logf("ZAP RunJob failed diagnostics: stats=%+v hits=%d", tp.TrafficStats(), len(sb.readHits()))
+		hitsCount := -1
+		if sb.readHits != nil {
+			hitsCount = len(sb.readHits())
+		}
+		t.Logf("ZAP RunJob failed diagnostics: stats=%+v hits=%d", tp.TrafficStats(), hitsCount)
 		t.Fatalf("ZAP RunJob failed: %v", runErr)
 	}
 	obs := parseZAPWithAdapter(t, res, job)
