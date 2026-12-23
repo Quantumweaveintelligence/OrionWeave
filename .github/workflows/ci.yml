@@ -83,15 +83,20 @@ jobs:
         with:
           go-version: "1.27.5"
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Run Linux-gated Go sandbox & nft tests
         timeout-minutes: 14
         run: |
           set -o pipefail
+          pip install pydantic
           nft --version
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP|TestLinuxReconRealToolsIntegration|TestLinuxReconChainEndToEnd|TestLinuxReconChainRealSandbox|TestLinuxReconNegativeScopeBlocked|TestLinuxRunnerCleanupOnError|TestLinuxRunnerStdinAndStdoutCap|TestLinuxTLSToolsPassthroughIntegration|TestToolRunTimeout_Bounds|TestRunCommandWithTimeout_KillsHang|TestValidateDest_GatewayIPRejectedOnAnyPort|TestValidateDest_GatewayIPAndIPv6Rejected|TestParseOriginalDst_ShortOversizedAndNonIPv4|TestAcceptLoopDirectToProxyRejected|TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards|TestServeAcceptLoop_ReleasesSemaphoreSlot|TestServeAcceptLoop_NonDNATPassesThrough|TestServeAcceptLoop_ContextCancel' 2>&1 | tee /tmp/linux-spike-tests.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_PYTHON="$(which python3)" "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP|TestLinuxReconRealToolsIntegration|TestLinuxReconChainEndToEnd|TestLinuxReconChainRealSandbox|TestLinuxReconNegativeScopeBlocked|TestLinuxRunnerCleanupOnError|TestLinuxRunnerStdinAndStdoutCap|TestLinuxTLSToolsPassthroughIntegration|TestLinuxTLSReconPassthroughPacedParity|TestToolRunTimeout_Bounds|TestRunCommandWithTimeout_KillsHang|TestValidateDest_GatewayIPRejectedOnAnyPort|TestValidateDest_GatewayIPAndIPv6Rejected|TestParseOriginalDst_ShortOversizedAndNonIPv4|TestAcceptLoopDirectToProxyRejected|TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards|TestServeAcceptLoop_ReleasesSemaphoreSlot|TestServeAcceptLoop_NonDNATPassesThrough|TestServeAcceptLoop_ContextCancel' 2>&1 | tee /tmp/linux-spike-tests.log
           go test -race -count=20 -timeout 5m ./engine -run 'TestAcceptLoopDirectToProxyRejected|TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards|TestServeAcceptLoop_ReleasesSemaphoreSlot|TestServeAcceptLoop_NonDNATPassesThrough'
 
       - name: Fail if any test was silently skipped
@@ -112,6 +117,7 @@ jobs:
             TestLinuxRunnerCleanupOnError \
             TestLinuxRunnerStdinAndStdoutCap \
             TestLinuxTLSToolsPassthroughIntegration \
+            TestLinuxTLSReconPassthroughPacedParity \
             TestToolRunTimeout_Bounds \
             TestRunCommandWithTimeout_KillsHang \
             TestValidateDest_GatewayIPRejectedOnAnyPort \

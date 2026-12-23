@@ -82,7 +82,7 @@ func (s NftRuleSpec) Validate() error {
 	if s.JobMark == 0 {
 		return fmt.Errorf("JobMark must be non-zero")
 	}
-	if s.SpeaksHTTP && !s.NeedsTLSPassthrough && (s.ProxyPort < 1 || s.ProxyPort > 65535) {
+	if (s.SpeaksHTTP || s.NeedsTLSPassthrough) && (s.ProxyPort < 1 || s.ProxyPort > 65535) {
 		return fmt.Errorf("invalid ProxyPort %d", s.ProxyPort)
 	}
 	if s.DNSStubPort != 0 {
@@ -154,7 +154,7 @@ func RenderSetupRuleset(s NftRuleSpec) (string, error) {
 	}
 	dests := s.normalizedDests()
 	markHex := fmt.Sprintf("0x%08x", s.JobMark)
-	redirectToProxy := s.SpeaksHTTP && !s.NeedsTLSPassthrough
+	redirectToProxy := s.SpeaksHTTP || s.NeedsTLSPassthrough
 
 	var b strings.Builder
 	// `create table` fails atomically with EEXIST if the table already exists, preventing silent merges.

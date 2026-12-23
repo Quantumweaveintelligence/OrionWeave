@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -112,6 +113,7 @@ type ReconStepOutput struct {
 	CNAMEs       map[string][]string // domain -> CNAME targets
 	SharedCDNs   map[string]bool     // ip -> true if shared CDN
 	OpenPorts    map[string][]int    // ip -> open ports
+	TLSPorts     map[string][]int    // ip -> confirmed TLS ports
 	CertSANs     []string
 	URLs         []string
 	Obs          []contracts.Observation
@@ -161,6 +163,16 @@ type ReconResult struct {
 	Observations      []contracts.Observation `json:"observations"`
 	StepResults       []ReconStepResult       `json:"step_results"`
 	AuditLog          []AuditEntry            `json:"audit_log"`
+}
+
+// HasFailedSteps reports whether any step in the recon run failed.
+func (r ReconResult) HasFailedSteps() bool {
+	for _, s := range r.StepResults {
+		if s.Status == "failed" {
+			return true
+		}
+	}
+	return false
 }
 
 func NewReconOrchestrator(gate ScopeGate, runner ReconStepRunner, cfg ReconConfig) *ReconOrchestrator {
@@ -452,6 +464,11 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 		for _, ipAsset := range allowedIPs {
 			if out.SharedCDNs[ipAsset.Value] {
 				o.record(&res, seen, AssetIP, ipAsset.Value, "cdncheck", DecisionSharedCDN, "shared CDN IP excluded from aggressive port scan")
+				res.StepResults = append(res.StepResults, ReconStepResult{
+					Tool:   "tls",
+					Status: "not_scanned",
+					Detail: "not scanned: shared CDN " + ipAsset.Value,
+				})
 			} else {
 				directIPs = append(directIPs, ipAsset)
 			}
@@ -469,11 +486,82 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 	}
 
 	// 5. tlsx (safe-active, TLS passthrough; never fall back to shared CDN IPs)
-	if out, ok, err := runStep("tlsx", directIPs, ports); err != nil {
-		return res, err
-	} else if ok {
-		for _, san := range out.CertSANs {
-			o.checkAndRecordDomain(ctx, &res, seen, scope, san, "tlsx", &allowedDomains)
+	directIPSet := make(map[string]bool, len(directIPs))
+	for _, ipAsset := range directIPs {
+		directIPSet[ipAsset.Value] = true
+	}
+	// 6-7. testssl & sslyze (safe-active, per confirmed TLS ip:port target)
+	type tlsTarget struct {
+		asset ScopedAsset
+		port  int
+	}
+	var confirmedTLSTargets []tlsTarget
+	seenTLSTarget := make(map[string]bool)
+	tlsxFailed := false
+	if len(directIPs) > 0 {
+		out, ok, err := runStep("tlsx", directIPs, ports)
+		if err != nil {
+			return res, err
+		}
+		if !ok {
+			tlsxFailed = true
+		} else {
+			for _, san := range out.CertSANs {
+				o.checkAndRecordDomain(ctx, &res, seen, scope, san, "tlsx", &allowedDomains)
+			}
+			for ip, tports := range out.TLSPorts {
+				if !directIPSet[ip] {
+					continue
+				}
+				for _, p := range tports {
+					targetStr := net.JoinHostPort(ip, strconv.Itoa(p))
+					if seenTLSTarget[targetStr] {
+						continue
+					}
+					seenTLSTarget[targetStr] = true
+					confirmedTLSTargets = append(confirmedTLSTargets, tlsTarget{
+						asset: ScopedAsset{
+							Value:      ip,
+							Kind:       AssetIP,
+							SourceTool: "tlsx",
+							Decision:   DecisionAllowed,
+							Reason:     "confirmed TLS port",
+							Timestamp:  o.cfg.NowFn(),
+						},
+						port: p,
+					})
+				}
+			}
+			sort.Slice(confirmedTLSTargets, func(i, j int) bool {
+				if confirmedTLSTargets[i].asset.Value != confirmedTLSTargets[j].asset.Value {
+					return confirmedTLSTargets[i].asset.Value < confirmedTLSTargets[j].asset.Value
+				}
+				return confirmedTLSTargets[i].port < confirmedTLSTargets[j].port
+			})
+		}
+	}
+
+	for _, tlsTool := range []string{"testssl", "sslyze"} {
+		if tlsxFailed {
+			res.StepResults = append(res.StepResults, ReconStepResult{
+				Tool:   tlsTool,
+				Status: "failed",
+				Detail: "tlsx failed; cannot confirm TLS ports",
+			})
+			continue
+		}
+		if len(confirmedTLSTargets) == 0 {
+			res.StepResults = append(res.StepResults, ReconStepResult{
+				Tool:   tlsTool,
+				Status: "not_scanned",
+				Detail: "not scanned: no confirmed TLS port",
+			})
+			continue
+		}
+		for _, target := range confirmedTLSTargets {
+			if _, _, err := runStep(tlsTool, []ScopedAsset{target.asset}, []int{target.port}); err != nil {
+				return res, err
+			}
 		}
 	}
 

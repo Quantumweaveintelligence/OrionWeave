@@ -49,6 +49,8 @@ type Config struct {
 	DialFn                func(ctx context.Context, network, addr string) (net.Conn, error)
 	PassthroughMaxBytes   int64
 	PassthroughMaxTunnels int
+	PassthroughMaxQueue   int
+	SharedTargetLimiter   *TargetRateLimiter
 }
 
 // TransparentProxy enforces OrionWeave's Layer 2 HTTP(S) and SNI controls.
@@ -63,14 +65,18 @@ type TransparentProxy struct {
 	httpClient        *http.Client
 	windowEnd         time.Time
 
-	mu          sync.Mutex
-	active      map[net.Conn]struct{}
-	listeners   []net.Listener
-	tunnelSlots chan struct{}
-	aborted     atomic.Bool
+	mu               sync.Mutex
+	active           map[net.Conn]struct{}
+	listeners        []net.Listener
+	tunnelSlots      chan struct{}
+	passthroughQueue chan struct{}
+	abortCtx         context.Context
+	abortCancel      context.CancelFunc
+	aborted          atomic.Bool
 
 	interceptedConnections atomic.Uint64
 	passthroughConnections atomic.Uint64
+	passthroughRejections  atomic.Uint64
 	connectAttempts        atomic.Uint64
 	tlsHandshakeFailures   atomic.Uint64
 	routeHandlerMu         sync.RWMutex
@@ -80,6 +86,7 @@ type TransparentProxy struct {
 const (
 	defaultPassthroughMaxBytes   int64 = 64 << 20
 	defaultPassthroughMaxTunnels       = 64
+	defaultPassthroughMaxQueue         = 128
 )
 
 // NewTransparentProxy initializes CA, SSRF guard, embedded OPA, and bounded rate limiter.
@@ -89,6 +96,13 @@ func NewTransparentProxy(ctx context.Context, cfg Config) (*TransparentProxy, er
 	}
 	if cfg.PassthroughMaxTunnels <= 0 {
 		cfg.PassthroughMaxTunnels = defaultPassthroughMaxTunnels
+	}
+	if cfg.PassthroughMaxQueue <= 0 {
+		if cfg.Scope.Limits.MaxQueueDepth > 0 {
+			cfg.PassthroughMaxQueue = cfg.Scope.Limits.MaxQueueDepth
+		} else {
+			cfg.PassthroughMaxQueue = defaultPassthroughMaxQueue
+		}
 	}
 	if cfg.NowFn == nil {
 		cfg.NowFn = func() time.Time { return time.Now().UTC() }
@@ -110,11 +124,14 @@ func NewTransparentProxy(ctx context.Context, cfg Config) (*TransparentProxy, er
 		cfg.Scope.Limits.MaxQueueDepth,
 		time.Duration(cfg.Scope.Limits.MaxWaitMS)*time.Millisecond,
 	)
-	targetRateLimiter := NewTargetRateLimiter(
-		cfg.Scope.Limits.MaxRPS,
-		cfg.Scope.Limits.MaxQueueDepth,
-		time.Duration(cfg.Scope.Limits.MaxWaitMS)*time.Millisecond,
-	)
+	targetRateLimiter := cfg.SharedTargetLimiter
+	if targetRateLimiter == nil {
+		targetRateLimiter = NewTargetRateLimiter(
+			cfg.Scope.Limits.MaxRPS,
+			cfg.Scope.Limits.MaxQueueDepth,
+			time.Duration(cfg.Scope.Limits.MaxWaitMS)*time.Millisecond,
+		)
+	}
 
 	pinned := make(map[string][]netip.Addr, len(cfg.PinnedDNS))
 	for h, ips := range cfg.PinnedDNS {
@@ -131,6 +148,7 @@ func NewTransparentProxy(ctx context.Context, cfg Config) (*TransparentProxy, er
 		return nil, fmt.Errorf("parse window end: %w", err)
 	}
 
+	abortCtx, abortCancel := context.WithCancel(context.Background())
 	p := &TransparentProxy{
 		cfg:               cfg,
 		ca:                ca,
@@ -142,6 +160,9 @@ func NewTransparentProxy(ctx context.Context, cfg Config) (*TransparentProxy, er
 		windowEnd:         windowEnd,
 		active:            make(map[net.Conn]struct{}),
 		tunnelSlots:       make(chan struct{}, cfg.PassthroughMaxTunnels),
+		passthroughQueue:  make(chan struct{}, cfg.PassthroughMaxQueue),
+		abortCtx:          abortCtx,
+		abortCancel:       abortCancel,
 	}
 
 	dialFn := cfg.DialFn
@@ -192,9 +213,15 @@ func (p *TransparentProxy) TrafficStats() contracts.ProxyTrafficStats {
 	return contracts.ProxyTrafficStats{
 		InterceptedConnections: p.interceptedConnections.Load(),
 		PassthroughConnections: p.passthroughConnections.Load(),
+		PassthroughRejections:  p.passthroughRejections.Load(),
 		ConnectAttempts:        p.connectAttempts.Load(),
 		TLSHandshakeFailures:   p.tlsHandshakeFailures.Load(),
 	}
+}
+
+// TargetRateLimiter returns the per-target rate limiter for sharing across sequential jobs.
+func (p *TransparentProxy) TargetRateLimiter() *TargetRateLimiter {
+	return p.targetRateLimiter
 }
 
 // SetRouteViolationHandler registers a per-job callback for CONNECT,
@@ -243,6 +270,9 @@ func (p *TransparentProxy) untrackConn(c net.Conn) {
 // Abort flushes the rate-limiter queue and immediately closes all active connections and listeners.
 func (p *TransparentProxy) Abort() {
 	p.aborted.Store(true)
+	if p.abortCancel != nil {
+		p.abortCancel()
+	}
 	p.limiter.Abort()
 	p.targetRateLimiter.Abort()
 
@@ -514,21 +544,35 @@ func (p *TransparentProxy) ServeTransparentTLS(conn net.Conn, origIPStr string, 
 	}
 
 	if p.cfg.Passthrough {
+		// 1. Bound waiting connections before rate limiting.
 		select {
-		case p.tunnelSlots <- struct{}{}:
-			defer func() { <-p.tunnelSlots }()
+		case p.passthroughQueue <- struct{}{}:
+			defer func() { <-p.passthroughQueue }()
 		default:
-			p.audit(false, "passthrough concurrent tunnel limit reached", "", verifiedHost, origIP.String(), origPort, "", nil)
+			p.passthroughRejections.Add(1)
+			p.audit(false, "passthrough queue limit reached", "", verifiedHost, origIP.String(), origPort, "", nil)
 			return
 		}
-		tunnelCtx, cancel := context.WithDeadline(context.Background(), p.windowEnd)
+		tunnelCtx, cancel := context.WithDeadline(p.abortCtx, p.windowEnd)
 		defer cancel()
 		if err := tunnelCtx.Err(); err != nil {
+			p.passthroughRejections.Add(1)
 			p.audit(false, "passthrough scope window ended", "", verifiedHost, origIP.String(), origPort, "", nil)
 			return
 		}
-		if err := p.limiter.Wait(tunnelCtx); err != nil {
+		// 2. Pace new connections per target IP (MaxRPS + 1 rolling 1s bound).
+		if err := p.targetRateLimiter.Wait(tunnelCtx, origIP.String()); err != nil {
+			p.passthroughRejections.Add(1)
 			p.audit(false, fmt.Sprintf("passthrough rate limit: %v", err), "", verifiedHost, origIP.String(), origPort, "", nil)
+			return
+		}
+		// 3. Acquire active tunnel slot after pacing (bounded by tunnelCtx/Abort).
+		select {
+		case p.tunnelSlots <- struct{}{}:
+			defer func() { <-p.tunnelSlots }()
+		case <-tunnelCtx.Done():
+			p.passthroughRejections.Add(1)
+			p.audit(false, "passthrough concurrent tunnel wait canceled", "", verifiedHost, origIP.String(), origPort, "", nil)
 			return
 		}
 		in := PolicyInput{
@@ -541,10 +585,12 @@ func (p *TransparentProxy) ServeTransparentTLS(conn net.Conn, origIPStr string, 
 		}
 		allowed, err := p.opa.Allowed(tunnelCtx, in)
 		if err != nil || !allowed {
+			p.passthroughRejections.Add(1)
 			p.audit(false, "passthrough blocked by OPA", "", verifiedHost, origIP.String(), origPort, "", nil)
 			return
 		}
 		if _, err := p.ssrf.CheckDial(verifiedHost, origIP.String()); err != nil {
+			p.passthroughRejections.Add(1)
 			p.audit(false, err.Error(), "", verifiedHost, origIP.String(), origPort, "", nil)
 			return
 		}

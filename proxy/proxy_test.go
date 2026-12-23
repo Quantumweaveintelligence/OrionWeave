@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -1216,6 +1217,7 @@ func TestPassthroughRateAndConcurrentLimitsAreEnforced(t *testing.T) {
 		Passthrough:           true,
 		PassthroughMaxBytes:   1024,
 		PassthroughMaxTunnels: 1,
+		PassthroughMaxQueue:   1,
 		DialFn: func(context.Context, string, string) (net.Conn, error) {
 			dialCalls.Add(1)
 			dialed <- time.Now()
@@ -1233,7 +1235,7 @@ func TestPassthroughRateAndConcurrentLimitsAreEnforced(t *testing.T) {
 	defer p.Abort()
 
 	// Reserve one rate slot so the tunnel must wait before dialing upstream.
-	if err := p.limiter.Wait(context.Background()); err != nil {
+	if err := p.targetRateLimiter.Wait(context.Background(), "127.0.0.1"); err != nil {
 		t.Fatalf("reserve initial limiter slot: %v", err)
 	}
 	limiterReservedAt := time.Now()
@@ -1250,10 +1252,10 @@ func TestPassthroughRateAndConcurrentLimitsAreEnforced(t *testing.T) {
 	go func() { handshake1 <- client1.Handshake() }()
 
 	deadline := time.After(time.Second)
-	for len(p.tunnelSlots) != 1 {
+	for len(p.passthroughQueue) != 1 {
 		select {
 		case <-deadline:
-			t.Fatal("first tunnel did not acquire the concurrent slot")
+			t.Fatal("first tunnel did not enter the passthrough queue")
 		default:
 			time.Sleep(time.Millisecond)
 		}
@@ -1303,7 +1305,7 @@ func TestPassthroughRateAndConcurrentLimitsAreEnforced(t *testing.T) {
 	defer mu.Unlock()
 	var rejected, auditedTunnel bool
 	for _, event := range events {
-		if !event.Allowed && strings.Contains(event.Reason, "concurrent tunnel limit") {
+		if !event.Allowed && (strings.Contains(event.Reason, "queue limit") || strings.Contains(event.Reason, "concurrent tunnel limit")) {
 			rejected = true
 		}
 		if event.Allowed && event.Port == 443 && event.Reason != "" {
@@ -1320,8 +1322,8 @@ func TestPassthroughRateAndConcurrentLimitsAreEnforced(t *testing.T) {
 		t.Fatal("expected upstream dial timestamp")
 	}
 	traffic := p.TrafficStats()
-	if traffic.PassthroughConnections < 2 || traffic.InterceptedConnections != 0 {
-		t.Fatalf("unexpected passthrough route counters: %+v", traffic)
+	if traffic.PassthroughConnections < 2 || traffic.InterceptedConnections != 0 || traffic.PassthroughRejections != 1 {
+		t.Fatalf("unexpected passthrough traffic stats: %+v", traffic)
 	}
 }
 
@@ -1695,4 +1697,122 @@ func TestProxyRedirectPassthroughAndScopePerHop(t *testing.T) {
 			t.Fatalf("unexpected audit events for port 8888: %+v", events)
 		}
 	})
+}
+
+
+func TestPeekClientHelloSNI_SSLv2AndShortProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		probe []byte
+	}{
+		{"sslv2_hello", []byte{0x80, 0x1c, 0x01, 0x00, 0x02, 0x00, 0x03}},
+		{"short_probe", []byte{0x16, 0x03}},
+		{"raw_junk", []byte("PROBE")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serverSide, clientSide := net.Pipe()
+			defer serverSide.Close()
+			defer clientSide.Close()
+
+			// Any write back to clientSide during PeekClientHelloSNI must fail the test.
+			clientBuf := make([]byte, 16)
+			wroteBack := make(chan int, 1)
+			go func() {
+				_ = clientSide.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+				n, _ := clientSide.Read(clientBuf)
+				wroteBack <- n
+			}()
+			go func() {
+				_, _ = clientSide.Write(tc.probe)
+			}()
+
+			start := time.Now()
+			sni, replayConn, err := PeekClientHelloSNI(serverSide)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("PeekClientHelloSNI error: %v", err)
+			}
+			if sni != "" {
+				t.Fatalf("expected empty SNI for %s, got %q", tc.name, sni)
+			}
+			if elapsed > 350*time.Millisecond {
+				t.Fatalf("PeekClientHelloSNI stalled for %v on %s", elapsed, tc.name)
+			}
+			got := make([]byte, len(tc.probe))
+			if _, err := io.ReadFull(replayConn, got); err != nil {
+				t.Fatalf("read replayed bytes: %v", err)
+			}
+			if !bytes.Equal(got, tc.probe) {
+				t.Fatalf("replayed bytes %x != %x", got, tc.probe)
+			}
+			_ = clientSide.Close()
+			if n := <-wroteBack; n != 0 {
+				t.Fatalf("PeekClientHelloSNI wrote %d bytes back to client", n)
+			}
+		})
+	}
+}
+
+func TestPassthroughSharedLimiterAndHardStopAbort(t *testing.T) {
+	scope := testScope()
+	scope.TiersAllowed = []contracts.Tier{contracts.TierSafeActive}
+	scope.Limits.MaxRPS = 5
+	scope.Limits.MaxQueueDepth = 32
+	scope.Limits.MaxWaitMS = 5000
+	scope.InScope.Hosts = []string{"127.0.0.1"}
+	scope.InScope.CIDRs = []string{"127.0.0.0/8"}
+
+	regoBytes, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatalf("read scope.rego: %v", err)
+	}
+
+	p1, err := NewTransparentProxy(context.Background(), Config{
+		JobID:       "job-shared-1",
+		Tier:        contracts.TierSafeActive,
+		Scope:       scope,
+		RegoSource:  string(regoBytes),
+		Passthrough: true,
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy p1: %v", err)
+	}
+	defer p1.Abort()
+
+	p2, err := NewTransparentProxy(context.Background(), Config{
+		JobID:               "job-shared-2",
+		Tier:                contracts.TierSafeActive,
+		Scope:               scope,
+		RegoSource:          string(regoBytes),
+		Passthrough:         true,
+		SharedTargetLimiter: p1.TargetRateLimiter(),
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy p2: %v", err)
+	}
+
+	// Exhaust p1's initial burst on 127.0.0.1, then verify p2 shares the same limiter.
+	if err := p1.TargetRateLimiter().Wait(context.Background(), "127.0.0.1"); err != nil {
+		t.Fatalf("p1 wait: %v", err)
+	}
+	start := time.Now()
+	if err := p2.TargetRateLimiter().Wait(context.Background(), "127.0.0.1"); err != nil {
+		t.Fatalf("p2 wait: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+		t.Fatalf("expected shared limiter across jobs to pace p2 (~200ms at 5 RPS), elapsed=%v", elapsed)
+	}
+
+	// Hard stop / Abort must cancel queued waiters immediately.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = p2.TargetRateLimiter().Wait(ctx, "127.0.0.1")
+	waitErr := make(chan error, 1)
+	go func() {
+		waitErr <- p2.TargetRateLimiter().Wait(ctx, "127.0.0.1")
+	}()
+	p2.Abort()
+	if err := <-waitErr; !errors.Is(err, ErrAborted) {
+		t.Fatalf("expected ErrAborted on Abort(), got %v", err)
+	}
 }

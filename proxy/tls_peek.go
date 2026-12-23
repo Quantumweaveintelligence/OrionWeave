@@ -6,14 +6,35 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"time"
 )
+
+const tlsPeekTimeout = 200 * time.Millisecond
 
 // PeekClientHelloSNI reads the TLS ClientHello from conn without terminating TLS,
 // returning the SNI server name (empty if omitted) and a net.Conn that replays the peeked bytes.
+// Non-TLS probes (e.g. SSLv2 0x80 or raw bytes) and short probes never stall or receive bytes back.
 func PeekClientHelloSNI(conn net.Conn) (string, net.Conn, error) {
-	var buf bytes.Buffer
-	tee := io.TeeReader(conn, &buf)
+	_ = conn.SetReadDeadline(time.Now().Add(tlsPeekTimeout))
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
+	var buf bytes.Buffer
+	var first [1]byte
+	n, _ := conn.Read(first[:])
+	if n > 0 {
+		buf.Write(first[:n])
+	}
+	// Only run TLS ClientHello parser on TLS Handshake records (0x16).
+	if n == 0 || first[0] != 0x16 {
+		return "", &prefixConn{
+			Conn: conn,
+			r:    io.MultiReader(bytes.NewReader(buf.Bytes()), conn),
+		}, nil
+	}
+
+	tee := io.TeeReader(io.MultiReader(bytes.NewReader(first[:n]), conn), &buf)
+	// Skip the already-buffered first byte from tee writes by buffering only subsequent bytes.
+	buf.Reset()
 	var sni string
 	// Use crypto/tls Server handshake only to parse ClientHelloInfo, then abort handshake.
 	tlsConn := tls.Server(&readOnlyConn{r: tee}, &tls.Config{

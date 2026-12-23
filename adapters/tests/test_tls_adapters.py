@@ -44,7 +44,8 @@ def test_testssl_adapter_valid_fixture() -> None:
 def test_testssl_adapter_valid_empty_vs_invalid(tmp_path: Path) -> None:
     empty_valid = tmp_path / "valid_empty.json"
     empty_valid.write_text("[]", encoding="utf-8")
-    assert testssl_adapter.parse(empty_valid, _job("testssl")) == []
+    with pytest.raises(ValueError, match="empty JSON array"):
+        testssl_adapter.parse(empty_valid, _job("testssl"))
 
     bad_json = tmp_path / "bad.json"
     bad_json.write_text("{truncated", encoding="utf-8")
@@ -64,10 +65,9 @@ def test_testssl_adapter_valid_empty_vs_invalid(tmp_path: Path) -> None:
 
 def test_testssl_adapter_caps_observations(tmp_path: Path) -> None:
     p = tmp_path / "many.json"
-    p.write_text(
-        json.dumps([{"id": f"c{i}", "ip": "127.0.0.1", "severity": "INFO", "finding": "ok"} for i in range(10)]),
-        encoding="utf-8",
-    )
+    recs = [{"id": f"c{i}", "ip": "127.0.0.1", "severity": "INFO", "finding": "ok"} for i in range(10)]
+    recs.append({"id": "scanTime", "ip": "127.0.0.1", "severity": "INFO", "finding": "5"})
+    p.write_text(json.dumps(recs), encoding="utf-8")
     obs = testssl_adapter.parse(p, _job("testssl", max_obs=3))
     assert len(obs) == 3
 
@@ -84,7 +84,8 @@ def test_sslyze_adapter_valid_fixture() -> None:
 def test_sslyze_adapter_valid_empty_vs_invalid(tmp_path: Path) -> None:
     empty_valid = tmp_path / "valid_empty.json"
     empty_valid.write_text(json.dumps({"server_scan_results": []}), encoding="utf-8")
-    assert sslyze_adapter.parse(empty_valid, _job("sslyze")) == []
+    with pytest.raises(ValueError, match="empty 'server_scan_results'"):
+        sslyze_adapter.parse(empty_valid, _job("sslyze"))
 
     bad_json = tmp_path / "bad.json"
     bad_json.write_text("not json", encoding="utf-8")
@@ -111,10 +112,18 @@ def test_sslyze_adapter_sanitizes_and_caps(tmp_path: Path) -> None:
                 "server_scan_results": [
                     {
                         "server_location": {"hostname": "127.0.0.1", "port": 443, "ip_address": "127.0.0.1"},
+                        "scan_status": "COMPLETED",
                         "scan_result": {
-                            "tls_1_2_cipher_suites": {"result": {"accepted_cipher_suites": [{"c": 1}]}},
-                            "tls_1_3_cipher_suites": {"result": {"accepted_cipher_suites": [{"c": 2}]}},
+                            "tls_1_2_cipher_suites": {
+                                "status": "COMPLETED",
+                                "result": {"accepted_cipher_suites": [{"c": 1}]},
+                            },
+                            "tls_1_3_cipher_suites": {
+                                "status": "COMPLETED",
+                                "result": {"accepted_cipher_suites": [{"c": 2}]},
+                            },
                             "certificate_info": {
+                                "status": "COMPLETED",
                                 "result": {
                                     "certificate_deployments": [
                                         {"received_certificate_chain": [{"subject": long_subject}]}
@@ -135,3 +144,94 @@ def test_sslyze_adapter_sanitizes_and_caps(tmp_path: Path) -> None:
     cert = next(o for o in obs_all if o.check_id == "sslyze:certificate")
     assert len(cert.metadata["subject"]) <= 253
     assert "\x00" not in cert.metadata["subject"]
+
+
+
+def test_testssl_adapter_rejects_fatal_warn_timeout_and_missing_scantime(tmp_path: Path) -> None:
+    no_marker = tmp_path / "no_marker.json"
+    no_marker.write_text(
+        json.dumps([{"id": "TLS1_2", "ip": "127.0.0.1", "severity": "OK", "finding": "offered"}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="scanTime"):
+        testssl_adapter.parse(no_marker, _job("testssl"))
+
+    fatal = tmp_path / "fatal.json"
+    fatal.write_text(
+        json.dumps([
+            {"id": "scanProblem", "ip": "127.0.0.1", "severity": "FATAL", "finding": "Connect failed"},
+            {"id": "scanTime", "ip": "127.0.0.1", "severity": "INFO", "finding": "0"},
+        ]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="testssl scan failed"):
+        testssl_adapter.parse(fatal, _job("testssl"))
+
+    warn_timeout = tmp_path / "warn_timeout.json"
+    warn_timeout.write_text(
+        json.dumps([
+            {"id": "cipher", "ip": "127.0.0.1", "severity": "WARN", "finding": "Connection timed out"},
+            {"id": "scanTime", "ip": "127.0.0.1", "severity": "INFO", "finding": "12"},
+        ]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="testssl scan incomplete"):
+        testssl_adapter.parse(warn_timeout, _job("testssl"))
+
+    normal_warn = tmp_path / "normal_warn.json"
+    normal_warn.write_text(
+        json.dumps([
+            {"id": "TLS1_1", "ip": "127.0.0.1", "severity": "WARN", "finding": "offered (deprecated)"},
+            {"id": "scanTime", "ip": "127.0.0.1", "severity": "INFO", "finding": "5"},
+        ]),
+        encoding="utf-8",
+    )
+    assert len(testssl_adapter.parse(normal_warn, _job("testssl"))) == 1
+
+
+def test_sslyze_adapter_rejects_connectivity_partial_and_missing_target(tmp_path: Path) -> None:
+    no_conn = tmp_path / "no_conn.json"
+    no_conn.write_text(
+        json.dumps({
+            "server_scan_results": [{
+                "server_location": {"hostname": "127.0.0.1", "port": 8443, "ip_address": "127.0.0.1"},
+                "scan_status": "ERROR_NO_CONNECTIVITY",
+                "scan_result": None,
+            }]
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="ERROR_NO_CONNECTIVITY"):
+        sslyze_adapter.parse(no_conn, _job("sslyze"))
+
+    partial = tmp_path / "partial.json"
+    partial.write_text(
+        json.dumps({
+            "server_scan_results": [{
+                "server_location": {"hostname": "127.0.0.1", "port": 8443, "ip_address": "127.0.0.1"},
+                "scan_status": "COMPLETED",
+                "scan_result": {
+                    "tls_1_2_cipher_suites": {"status": "ERROR", "result": None},
+                },
+            }]
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="status='ERROR'"):
+        sslyze_adapter.parse(partial, _job("sslyze"))
+
+    missing_target = tmp_path / "missing_target.json"
+    missing_target.write_text(
+        json.dumps({
+            "server_scan_results": [{
+                "server_location": {"hostname": "127.0.0.1", "port": 8443, "ip_address": "127.0.0.1"},
+                "scan_status": "COMPLETED",
+                "scan_result": {},
+            }]
+        }),
+        encoding="utf-8",
+    )
+    job_two = _job("sslyze")
+    job_two.targets = ["127.0.0.1:8443", "10.0.0.5:443"]
+    with pytest.raises(ValueError, match="missing requested target 10.0.0.5:443"):
+        sslyze_adapter.parse(missing_target, job_two)

@@ -314,14 +314,14 @@ func TestNftRulesTLSToolsPassthroughNoDNAT(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RenderSetupRuleset(%s): %v", tool, err)
 			}
-			if strings.Contains(rules, "redirect to") || strings.Contains(rules, "dnat") {
-				t.Fatalf("%s passthrough ruleset must not contain DNAT/redirect:\n%s", tool, rules)
+			if !strings.Contains(rules, "dnat ip to") {
+				t.Fatalf("%s passthrough ruleset must DNAT to proxy:\n%s", tool, rules)
 			}
 			if !strings.Contains(rules, "default_drop_fwd drop") {
 				t.Fatalf("%s passthrough ruleset must contain default_drop_fwd drop:\n%s", tool, rules)
 			}
-			if !strings.Contains(rules, "allow_target_fwd accept") && !strings.Contains(rules, "ip daddr 93.184.216.34") {
-				t.Fatalf("%s passthrough ruleset missing target allowlist rule:\n%s", tool, rules)
+			if strings.Contains(rules, "allow_fwd accept") {
+				t.Fatalf("%s passthrough ruleset must not allow direct forward bypass:\n%s", tool, rules)
 			}
 		})
 	}
