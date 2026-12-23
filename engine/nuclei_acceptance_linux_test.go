@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -21,8 +22,8 @@ import (
 )
 
 const (
-	nucleiAcceptanceMaxRPS = 50
-	nucleiAcceptanceWindow = 30 * time.Second
+	nucleiAcceptanceMaxRPS      = 50
+	nucleiAcceptanceMaxDeadline = 90 * time.Second
 )
 
 // Canary paths used by the routing-probe template below.
@@ -46,10 +47,9 @@ http:
         status: [200]
 `
 
-// Minimum unique paths expected from a 30s curated-set run. Observed 269-273
-// in CI run 49769650804 and 188-190 across 257-266 requests on slower
-// ubuntu-latest runners (CI run 51006951143). Lowered to 150 per margin rule.
-const nucleiMinUniquePaths = 150
+// Minimum unique paths required before the completion-driven acceptance run
+// stops Nuclei early (bounded by nucleiAcceptanceMaxDeadline).
+const nucleiMinUniquePaths = 200
 
 // Watch paths corresponding to excluded/dropped templates (intrusive, dos, oob).
 // The positive control proves a template targeting these paths is hit when
@@ -462,7 +462,7 @@ func canaryScope(now time.Time) contracts.ScopeRecord {
 			Window: contracts.ScopeWindow{
 				TZ:    "UTC",
 				Start: now.Add(-time.Hour).Format(time.RFC3339),
-				End:   now.Add(nucleiAcceptanceWindow).Format(time.RFC3339),
+				End:   now.Add(nucleiAcceptanceMaxDeadline).Format(time.RFC3339),
 			},
 		},
 	}
@@ -593,7 +593,7 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 			Window: contracts.ScopeWindow{
 				TZ:    "UTC",
 				Start: now.Add(-time.Hour).Format(time.RFC3339),
-				End:   now.Add(nucleiAcceptanceWindow).Format(time.RFC3339),
+				End:   now.Add(nucleiAcceptanceMaxDeadline).Format(time.RFC3339),
 			},
 		},
 	}
@@ -635,8 +635,59 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 		Targets:      []string{"http://172.31.0.2"},
 	}
 
-	res, runErr := ctrl.RunJob(ctx, job, scope)
-	t.Logf("RunJob finished: err=%v res=%+v", runErr, res)
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	defer jobCancel()
+	type runOut struct {
+		res []byte
+		err error
+	}
+	runCh := make(chan runOut, 1)
+	go func() {
+		res, runErr := ctrl.RunJob(jobCtx, job, scope)
+		runCh <- runOut{res: res, err: runErr}
+	}()
+
+	// Poll fixture hits until >= nucleiMinUniquePaths unique paths arrive, then
+	// cancel Nuclei cleanly. Hitting the 90s deadline first or any non-cancel
+	// error is a failure.
+	deadlineTimer := time.NewTimer(nucleiAcceptanceMaxDeadline)
+	defer deadlineTimer.Stop()
+	pollTicker := time.NewTicker(250 * time.Millisecond)
+	defer pollTicker.Stop()
+
+waitLoop:
+	for {
+		select {
+		case out := <-runCh:
+			t.Fatalf("Nuclei exited before reaching %d unique paths: err=%v res=%+v", nucleiMinUniquePaths, out.err, out.res)
+		case <-deadlineTimer.C:
+			jobCancel()
+			<-runCh
+			t.Fatalf("timed out after %v before reaching %d unique paths", nucleiAcceptanceMaxDeadline, nucleiMinUniquePaths)
+		case <-pollTicker.C:
+			sb.mu.Lock()
+			fn := sb.readHits
+			sb.mu.Unlock()
+			if fn == nil {
+				continue
+			}
+			unique := make(map[string]bool)
+			for _, h := range fn() {
+				unique[h.Path] = true
+			}
+			if len(unique) >= nucleiMinUniquePaths {
+				jobCancel()
+				break waitLoop
+			}
+		}
+	}
+
+	out := <-runCh
+	runErr := out.err
+	t.Logf("RunJob finished after reaching >=%d unique paths: err=%v res=%+v", nucleiMinUniquePaths, runErr, out.res)
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		t.Fatalf("RunJob failed with unexpected non-cancel error: %v", runErr)
+	}
 
 	sb.mu.Lock()
 	fn := sb.readHits
