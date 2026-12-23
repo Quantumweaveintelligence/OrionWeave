@@ -76,6 +76,10 @@ jobs:
           docker build -t orionweave/httpx:1.6.10 tools/httpx
           docker build -t orionweave/sslyze:7.0.1 tools/sslyze
           docker build -t orionweave/testssl:3.2.5 tools/testssl
+          if [ "${CI:-}" = "true" ]; then
+            printf '\nimage_id: "%s"\n' "$(docker image inspect --format '{{.Id}}' orionweave/sslyze:7.0.1)" >> tools/sslyze/manifest.yaml
+            printf '\nimage_id: "%s"\n' "$(docker image inspect --format '{{.Id}}' orionweave/testssl:3.2.5)" >> tools/testssl/manifest.yaml
+          fi
           sudo REQUIRE_GVISOR=true bash spikes/02_gvisor_playwright.sh
 
       - name: Run Spike 04 (namespace model proof)
