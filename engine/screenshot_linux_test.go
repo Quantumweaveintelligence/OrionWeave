@@ -228,9 +228,7 @@ func TestLinuxScreenshotSandboxRedactionAndBypassGuards(t *testing.T) {
 	if err := ctrl.SetProxyCACertPEM(tp.CACertPEM()); err != nil {
 		t.Fatalf("SetProxyCACertPEM: %v", err)
 	}
-	go odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
-		tp.ServeTransparentTLS(conn.Conn, conn.OrigIP.String(), conn.OrigPort)
-	})
+	startProductionProxyLoop(odl, tp, &proxyLoopStats{})
 
 	// Capture redaction-test (port 80), port-8080 (non-80/443), bypass-check, and out-of-scope 172.31.0.4 (403).
 	urls := []string{
@@ -369,9 +367,7 @@ func TestLinuxScreenshotAbortMidCapture(t *testing.T) {
 	defer tp.Abort()
 	_ = ctrl.SetProxyTrafficMonitor(tp)
 	_ = ctrl.SetProxyCACertPEM(tp.CACertPEM())
-	go odl.ServeAcceptLoop(ctx, func(conn *OrigDstConn) {
-		tp.ServeTransparentTLS(conn.Conn, conn.OrigIP.String(), conn.OrigPort)
-	})
+	startProductionProxyLoop(odl, tp, &proxyLoopStats{})
 
 	start := time.Now()
 	res, err := CaptureScreenshots(ctx, ctrl, loader, store, jobID, scope, map[string][]string{"172.31.0.2": {"172.31.0.2"}}, []string{"http://172.31.0.2/slow"}, ScreenshotConfig{TimeoutMS: 14000})
