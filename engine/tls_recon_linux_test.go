@@ -278,8 +278,9 @@ func TestLinuxTLSReconPassthroughPacedParity(t *testing.T) {
 
 	// Unthrottled baseline (high RPS) vs paced 20 conn/s across two TransparentProxy jobs sharing TargetRateLimiter.
 	baseObs, _, _ := runTool("tls-base", 1000, nil, []string{"testssl", "sslyze"})
-	pacedObs1, pacedConns1, limiter1 := runTool("tls-paced-1", 20, nil, []string{"testssl"})
-	pacedObs2, pacedConns2, _ := runTool("tls-paced-2", 20, limiter1, []string{"sslyze"})
+	shared := proxy.NewTargetRateLimiter(20, 512, 120*time.Second)
+	pacedObs1, pacedConns1, _ := runTool("tls-paced-1", 20, shared, []string{"testssl"})
+	pacedObs2, pacedConns2, _ := runTool("tls-paced-2", 20, shared, []string{"sslyze"})
 	pacedObs := append(pacedObs1, pacedObs2...)
 	pacedConns := append(pacedConns1, pacedConns2...)
 

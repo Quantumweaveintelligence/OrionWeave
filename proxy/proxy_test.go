@@ -1803,17 +1803,18 @@ func TestPassthroughSharedLimiterAndHardStopAbort(t *testing.T) {
 		t.Fatalf("expected shared limiter across jobs to pace p2 (~200ms at 5 RPS), elapsed=%v", elapsed)
 	}
 
-	// Hard stop / Abort must cancel queued waiters immediately.
+	// Hard stop / Abort on borrower p2 must not poison shared limiter; owner p1.Abort() aborts it.
+	p2.Abort()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = p2.TargetRateLimiter().Wait(ctx, "127.0.0.1")
+	_ = p1.TargetRateLimiter().Wait(ctx, "127.0.0.1")
 	waitErr := make(chan error, 1)
 	go func() {
-		waitErr <- p2.TargetRateLimiter().Wait(ctx, "127.0.0.1")
+		waitErr <- p1.TargetRateLimiter().Wait(ctx, "127.0.0.1")
 	}()
-	p2.Abort()
+	p1.Abort()
 	if err := <-waitErr; !errors.Is(err, ErrAborted) {
-		t.Fatalf("expected ErrAborted on Abort(), got %v", err)
+		t.Fatalf("expected ErrAborted on owner p1.Abort(), got %v", err)
 	}
 }
 

@@ -274,7 +274,9 @@ func (p *TransparentProxy) Abort() {
 		p.abortCancel()
 	}
 	p.limiter.Abort()
-	p.targetRateLimiter.Abort()
+	if p.cfg.SharedTargetLimiter == nil {
+		p.targetRateLimiter.Abort()
+	}
 
 	p.mu.Lock()
 	for _, l := range p.listeners {
