@@ -7,8 +7,6 @@ value_flags:
   - "--timeout-ms"
   - "--max-bytes"
 command_template:
-  - "--url"
-  - "{{targets}}"
   - "--timeout-ms"
   - "15000"
   - "--max-bytes"

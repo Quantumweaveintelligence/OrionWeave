@@ -234,17 +234,22 @@ def capture_url(url: str, capture_raw: bool, timeout_ms: int, max_bytes: int) ->
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", required=True)
+    parser.add_argument("target_url", nargs="?")
+    parser.add_argument("--url")
     parser.add_argument("--raw", action="store_true")
     parser.add_argument("--timeout-ms", type=int, default=15000)
     parser.add_argument("--max-bytes", type=int, default=5 * 1024 * 1024)
     args = parser.parse_args()
 
+    url = args.url or args.target_url
+    if not url:
+        parser.error("target URL is required")
+
     capture_raw = args.raw or os.environ.get("ORIONWEAVE_CAPTURE_RAW") == "1"
     timeout_ms = int(os.environ.get("ORIONWEAVE_CAPTURE_TIMEOUT_MS", str(args.timeout_ms)))
     max_bytes = int(os.environ.get("ORIONWEAVE_CAPTURE_MAX_BYTES", str(args.max_bytes)))
 
-    out = capture_url(args.url, capture_raw, timeout_ms, max_bytes)
+    out = capture_url(url, capture_raw, timeout_ms, max_bytes)
     sys.stdout.write(json.dumps(out) + "\n")
     return 0
 
