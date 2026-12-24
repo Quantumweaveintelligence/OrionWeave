@@ -92,6 +92,8 @@ type JobController struct {
 	proxyTrafficMonitor ProxyTrafficMonitor
 	jobProxyTraffic     map[string]contracts.ProxyTrafficStats
 	proxyCACertPEM      []byte
+	evidenceStore       *EvidenceStore
+	screenshotCfg       ScreenshotConfig
 
 	gracePeriod time.Duration
 	timerFn     func(d time.Duration, f func()) *time.Timer
@@ -159,6 +161,20 @@ func (c *JobController) SetProxyCACertPEM(certPEM []byte) error {
 	}
 	c.proxyCACertPEM = append([]byte(nil), certPEM...)
 	return nil
+}
+
+// SetEvidenceStore attaches an EvidenceStore whose expired artifacts are purged at Start.
+func (c *JobController) SetEvidenceStore(store *EvidenceStore) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.evidenceStore = store
+}
+
+// SetScreenshotConfig configures raw/timeout/byte options forwarded to the screenshot container.
+func (c *JobController) SetScreenshotConfig(cfg ScreenshotConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.screenshotCfg = cfg
 }
 
 // ProxyTrafficForJob returns the route counters captured for a job.
@@ -279,6 +295,16 @@ func (c *JobController) Start(ctx context.Context) error {
 	if err == nil && len(swept) > 0 {
 		log.Printf("startup reap cleaned %d orphan(s): %v", len(swept), swept)
 	}
+	if err == nil {
+		c.mu.Lock()
+		store := c.evidenceStore
+		c.mu.Unlock()
+		if store != nil {
+			if _, perr := store.PurgeExpired(c.nowFn()); perr != nil {
+				return fmt.Errorf("startup evidence purge: %w", perr)
+			}
+		}
+	}
 	return err
 }
 
@@ -314,6 +340,7 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	}
 	isNuclei := strings.EqualFold(manifest.Name, "nuclei")
 	isZAP := strings.EqualFold(manifest.Name, "zap")
+	isScreenshot := strings.EqualFold(manifest.Name, "screenshot")
 	c.mu.Lock()
 	proxyMonitor := c.proxyTrafficMonitor
 	proxyCACertPEM := append([]byte(nil), c.proxyCACertPEM...)
@@ -415,7 +442,7 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 
 	var routeViolationMu sync.Mutex
 	routeViolationReason := ""
-	enforcesProxyRoute := isNuclei || isZAP
+	enforcesProxyRoute := isNuclei || isZAP || isScreenshot
 	if enforcesProxyRoute {
 		proxyMonitor.SetRouteViolationHandler(func(reason string) {
 			routeViolationMu.Lock()
@@ -579,6 +606,20 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 
 	// Step 4: Start tool container
 	env := buildEnv(manifest)
+	if isScreenshot {
+		c.mu.Lock()
+		ssCfg := c.screenshotCfg
+		c.mu.Unlock()
+		if ssCfg.CaptureRaw {
+			env["ORIONWEAVE_CAPTURE_RAW"] = "1"
+		}
+		if ssCfg.TimeoutMS > 0 {
+			env["ORIONWEAVE_CAPTURE_TIMEOUT_MS"] = fmt.Sprintf("%d", ssCfg.TimeoutMS)
+		}
+		if ssCfg.MaxBytes > 0 {
+			env["ORIONWEAVE_CAPTURE_MAX_BYTES"] = fmt.Sprintf("%d", ssCfg.MaxBytes)
+		}
+	}
 	toolUser := "10001:10001"
 	var zapNonce string
 	if isZAP {
@@ -593,6 +634,8 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	tmpfsSize := "64m"
 	if isZAP {
 		tmpfsSize = "1024m"
+	} else if manifest.Name == "screenshot" {
+		tmpfsSize = "512m"
 	}
 	jobTimeout := time.Duration(manifest.TimeoutSec) * time.Second
 	if manifest.NeedsTLSPassthrough && !manifest.SpeaksHTTP {
@@ -979,7 +1022,8 @@ func writeZAPTempReport(data []byte) (string, error) {
 func validateHTTPToolProxyRequirements(manifest contracts.ToolManifest, hasMonitor, hasCACert bool) error {
 	isNuclei := strings.EqualFold(manifest.Name, "nuclei")
 	isZAP := strings.EqualFold(manifest.Name, "zap")
-	if !isNuclei && !isZAP {
+	isScreenshot := strings.EqualFold(manifest.Name, "screenshot")
+	if !isNuclei && !isZAP && !isScreenshot {
 		return nil
 	}
 	tool := manifest.Name

@@ -1,0 +1,32 @@
+name: screenshot
+version: "1.0.0"
+image: "orionweave/screenshot"
+image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001"  # provisional local
+value_flags:
+  - "--url"
+  - "--timeout-ms"
+  - "--max-bytes"
+command_template:
+  - "--url"
+  - "{{targets}}"
+  - "--timeout-ms"
+  - "15000"
+  - "--max-bytes"
+  - "5242880"
+allowed_flags:
+  - "--url"
+  - "--raw"
+  - "--timeout-ms"
+  - "--max-bytes"
+input_type: urls
+timeout_sec: 120
+cpu_limit: "1.0"
+mem_limit: "1024m"
+output_format: json
+tier: safe-active
+engine_family: orionweave-chromium
+speaks_http: true
+needs_tls_passthrough: false
+requires_http2: false
+network_profile: target
+licence: Apache-2.0

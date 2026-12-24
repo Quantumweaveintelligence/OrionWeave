@@ -76,9 +76,11 @@ jobs:
           docker build -t orionweave/httpx:1.6.10 tools/httpx
           docker build -t orionweave/sslyze:7.0.1 tools/sslyze
           docker build -t orionweave/testssl:3.2.5 tools/testssl
+          docker build -t orionweave/screenshot:1.0.0 tools/screenshot
           if [ "${CI:-}" = "true" ]; then
             printf '\nimage_id: "%s"\n' "$(docker image inspect --format '{{.Id}}' orionweave/sslyze:7.0.1)" >> tools/sslyze/manifest.yaml
             printf '\nimage_id: "%s"\n' "$(docker image inspect --format '{{.Id}}' orionweave/testssl:3.2.5)" >> tools/testssl/manifest.yaml
+            printf '\nimage_id: "%s"\n' "$(docker image inspect --format '{{.Id}}' orionweave/screenshot:1.0.0)" >> tools/screenshot/manifest.yaml
           fi
           sudo REQUIRE_GVISOR=true bash spikes/02_gvisor_playwright.sh
 
@@ -103,7 +105,7 @@ jobs:
           uname -r
           docker version --format '{{.Server.Version}}'
           sudo id -u
-          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_PYTHON="$(which python3)" "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP|TestLinuxReconRealToolsIntegration|TestLinuxReconChainEndToEnd|TestLinuxReconChainRealSandbox|TestLinuxReconNegativeScopeBlocked|TestLinuxRunnerCleanupOnError|TestLinuxRunnerStdinAndStdoutCap|TestLinuxTLSToolsPassthroughIntegration|TestLinuxTLSReconPassthroughPacedParity|TestToolRunTimeout_Bounds|TestRunCommandWithTimeout_KillsHang|TestValidateDest_GatewayIPRejectedOnAnyPort|TestValidateDest_GatewayIPAndIPv6Rejected|TestParseOriginalDst_ShortOversizedAndNonIPv4|TestAcceptLoopDirectToProxyRejected|TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards|TestServeAcceptLoop_ReleasesSemaphoreSlot|TestServeAcceptLoop_NonDNATPassesThrough|TestServeAcceptLoop_ContextCancel' 2>&1 | tee /tmp/linux-spike-tests.log
+          sudo ORIONWEAVE_REQUIRE_SANDBOX=1 ORIONWEAVE_PYTHON="$(which python3)" "$(which go)" test -v -race -count=1 ./engine -run 'TestNftRulesSyntaxCheckWithNft|TestFlockSingleJobGateAndStaleReap|TestLinuxNftCreateTableCollisionInUnshare|TestLinuxAbortWorksWhenTableHalfTornDown|TestLinuxToolContainerCannotOpenRawSocket|TestLinuxVerifyCleanFailsClosedOnCommandError|TestLinuxVerifyCleanAndReap|TestLinuxSandboxEnforcementHTTPxAndFailClosed|TestLinuxSandboxConntrackAbortAndNoStaleReuse|TestLinuxSandboxNaabuSharedRateBucket|TestLinuxSandboxSIGKILLCrashRecovery|TestLinuxSandboxOutputDropDNSRefusedAndInputDrop|TestLinuxVAPTReapFailsClosedOnMissingBinary|TestLinuxVAPTReapNftSurvivesContainerRemoveFailure|TestLinuxVAPTReapConntrackCleanStartNoError|TestLinuxDeleteConntrackForSeededEntry|TestFlockNeverTwoHoldersUnderContention|TestLinuxAbortIdempotent|TestLinuxSandboxReleaseLockThenTeardown|TestLinuxControllerTaintRecoveryWithRealFlock|TestLinuxControllerVerifyCleanRecoveryWithRealFlock|TestLinuxReapDeletesConntrackForPauseIP|TestLinuxReconRealToolsIntegration|TestLinuxReconChainEndToEnd|TestLinuxReconChainRealSandbox|TestLinuxReconNegativeScopeBlocked|TestLinuxRunnerCleanupOnError|TestLinuxRunnerStdinAndStdoutCap|TestLinuxTLSToolsPassthroughIntegration|TestLinuxTLSReconPassthroughPacedParity|TestLinuxScreenshotSandboxRedactionAndBypassGuards|TestLinuxScreenshotAbortMidCapture|TestToolRunTimeout_Bounds|TestRunCommandWithTimeout_KillsHang|TestValidateDest_GatewayIPRejectedOnAnyPort|TestValidateDest_GatewayIPAndIPv6Rejected|TestParseOriginalDst_ShortOversizedAndNonIPv4|TestAcceptLoopDirectToProxyRejected|TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards|TestServeAcceptLoop_ReleasesSemaphoreSlot|TestServeAcceptLoop_NonDNATPassesThrough|TestServeAcceptLoop_ContextCancel' 2>&1 | tee /tmp/linux-spike-tests.log
           go test -race -count=20 -timeout 5m ./engine -run 'TestAcceptLoopDirectToProxyRejected|TestServeAcceptLoop_OrigDstFailureClosesAndNeverForwards|TestServeAcceptLoop_ReleasesSemaphoreSlot|TestServeAcceptLoop_NonDNATPassesThrough'
 
       - name: Fail if any test was silently skipped
@@ -125,6 +127,8 @@ jobs:
             TestLinuxRunnerStdinAndStdoutCap \
             TestLinuxTLSToolsPassthroughIntegration \
             TestLinuxTLSReconPassthroughPacedParity \
+            TestLinuxScreenshotSandboxRedactionAndBypassGuards \
+            TestLinuxScreenshotAbortMidCapture \
             TestToolRunTimeout_Bounds \
             TestRunCommandWithTimeout_KillsHang \
             TestValidateDest_GatewayIPRejectedOnAnyPort \
