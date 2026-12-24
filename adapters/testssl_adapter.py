@@ -26,8 +26,18 @@ _SEVERITY_MAP = {
 }
 
 
+_FATAL_WARN_MARKERS = (
+    "timed out",
+    "timeout",
+    "interrupted",
+    "failed to connect",
+    "unable to open a socket",
+    "scan aborted",
+)
+
+
 def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list[Observation]:
-    # Contract: malformed or unknown tool output raises ValueError so callers can fail the job closed.
+    # Contract: malformed, incomplete, or fatal tool output raises ValueError so callers fail the job closed.
     if not raw_path.exists():
         raise ValueError(f"testssl output file not found: {raw_path}")
     size = raw_path.stat().st_size
@@ -45,14 +55,15 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
 
     if not isinstance(payload, list):
         raise ValueError(f"testssl output schema invalid: expected JSON array, got {type(payload).__name__}")  # noqa: TRY004 - schema errors are parse failures by contract
+    if not payload:
+        raise ValueError("testssl output incomplete: empty JSON array")
 
     sha = compute_file_sha256(raw_path)
     ref = evidence_ref or f"evidence/{job.job_id}/{raw_path.name}"
     observations: list[Observation] = []
+    saw_completion_marker = False
 
     for rec in payload:
-        if len(observations) >= job.max_observations:
-            break
         if not isinstance(rec, dict):
             raise ValueError("testssl output schema invalid: array element is not an object")  # noqa: TRY004 - schema errors are parse failures by contract
         raw_id = rec.get("id")
@@ -64,11 +75,25 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
         if not finding_id or not raw_sev:
             raise ValueError("testssl output schema invalid: missing required 'id' or 'severity'")
 
+        finding_text = safe_text(rec.get("finding"), max_len=512)
+        if raw_sev == "FATAL" or finding_id.lower() == "scanproblem":
+            raise ValueError(f"testssl scan failed ({finding_id}): {finding_text}")
+        if raw_sev == "WARN":
+            lower_finding = finding_text.lower()
+            if any(m in lower_finding for m in _FATAL_WARN_MARKERS):
+                raise ValueError(f"testssl scan incomplete ({finding_id}): {finding_text}")
+
+        if finding_id == "scanTime":
+            saw_completion_marker = True
+            continue
+
+        if len(observations) >= job.max_observations:
+            continue
+
         sev = _SEVERITY_MAP.get(raw_sev, "info")
         target = safe_text(rec.get("ip"), max_len=253) or safe_text(rec.get("fqdn"), max_len=253)
         if not target:
             continue
-        finding_text = safe_text(rec.get("finding"), max_len=512)
         observations.append(
             Observation(
                 tool="testssl",
@@ -89,4 +114,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
                 evidence_sha256=sha,
             )
         )
+
+    if not saw_completion_marker:
+        raise ValueError("testssl output incomplete: missing 'scanTime' completion marker")
     return observations

@@ -19,5 +19,12 @@
     "port": "8443",
     "severity": "HIGH",
     "finding": "NOT ok (self signed)"
+  },
+  {
+    "id": "scanTime",
+    "ip": "127.0.0.1",
+    "port": "8443",
+    "severity": "INFO",
+    "finding": "12"
   }
 ]

@@ -594,6 +594,15 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	if isZAP {
 		tmpfsSize = "1024m"
 	}
+	jobTimeout := time.Duration(manifest.TimeoutSec) * time.Second
+	if manifest.NeedsTLSPassthrough && !manifest.SpeaksHTTP {
+		scaled, terr := scaledPassthroughTimeout(manifest, scope.Limits.MaxRPS)
+		if terr != nil {
+			c.setState(JobStateFailed)
+			return nil, terr
+		}
+		jobTimeout = scaled
+	}
 	spec := ContainerSpec{
 		Image:          verifiedImage,
 		Command:        argv,
@@ -611,7 +620,7 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		PidsLimit:      256,
 		TmpfsSize:      tmpfsSize,
 		TmpfsZapWrk:    isZAP,
-		Timeout:        time.Duration(manifest.TimeoutSec) * time.Second,
+		Timeout:        jobTimeout,
 		Labels:         map[string]string{"orionweave.job": job.JobID, "orionweave.tool": manifest.Name},
 	}
 
@@ -740,9 +749,36 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		c.setState(JobStateFailed)
 		return stdout, fmt.Errorf("tool %s exited with code %d", manifest.Name, result.ExitCode)
 	}
+	if manifest.NeedsTLSPassthrough && proxyMonitor != nil {
+		delta := proxyMonitor.TrafficStats().Difference(proxyStatsBefore)
+		if delta.PassthroughRejections > 0 {
+			c.setState(JobStateFailed)
+			return stdout, fmt.Errorf("passthrough proxy rejected %d connections (queue/rate/scope/timeout)", delta.PassthroughRejections)
+		}
+	}
 
 	c.setState(JobStateDone)
 	return stdout, nil
+}
+
+func scaledPassthroughTimeout(manifest contracts.ToolManifest, maxRPS float64) (time.Duration, error) {
+	if maxRPS <= 0 {
+		return 0, fmt.Errorf("passthrough TLS tool %s requires MaxRPS > 0, got %v", manifest.Name, maxRPS)
+	}
+	estConns := 250.0
+	if strings.EqualFold(manifest.Name, "sslyze") {
+		estConns = 650.0
+	}
+	const maxAllowed = 15 * time.Minute
+	needed := time.Duration(estConns/maxRPS)*time.Second + 180*time.Second
+	if needed > maxAllowed {
+		return 0, fmt.Errorf("MaxRPS=%v too low for %s (%.0f est connections exceeds %v budget)", maxRPS, manifest.Name, estConns, maxAllowed)
+	}
+	base := time.Duration(manifest.TimeoutSec) * time.Second
+	if needed > base {
+		return needed, nil
+	}
+	return base, nil
 }
 
 func (c *JobController) handleWindowEnd(ctx context.Context, jobID string, hardStop bool, cancel context.CancelFunc, jobAborted *sync.Once) {

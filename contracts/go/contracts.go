@@ -38,6 +38,7 @@ type ScopeLimits struct {
 type ProxyTrafficStats struct {
 	InterceptedConnections uint64 `json:"intercepted_connections"`
 	PassthroughConnections uint64 `json:"passthrough_connections"`
+	PassthroughRejections  uint64 `json:"passthrough_rejections"`
 	ConnectAttempts        uint64 `json:"connect_attempts"`
 	TLSHandshakeFailures   uint64 `json:"tls_handshake_failures"`
 }
@@ -53,6 +54,7 @@ func (s ProxyTrafficStats) Difference(before ProxyTrafficStats) ProxyTrafficStat
 	return ProxyTrafficStats{
 		InterceptedConnections: delta(s.InterceptedConnections, before.InterceptedConnections),
 		PassthroughConnections: delta(s.PassthroughConnections, before.PassthroughConnections),
+		PassthroughRejections:  delta(s.PassthroughRejections, before.PassthroughRejections),
 		ConnectAttempts:        delta(s.ConnectAttempts, before.ConnectAttempts),
 		TLSHandshakeFailures:   delta(s.TLSHandshakeFailures, before.TLSHandshakeFailures),
 	}

@@ -7,6 +7,7 @@
         "port": 8443,
         "ip_address": "127.0.0.1"
       },
+      "scan_status": "COMPLETED",
       "scan_result": {
         "tls_1_2_cipher_suites": {
           "status": "COMPLETED",
