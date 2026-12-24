@@ -281,7 +281,7 @@ func TestTLSReconJobLevelAdapterFailClosed(t *testing.T) {
 			if err := ctrl.Start(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			stepRunner := NewControllerReconStepRunner(ctrl, loader, "tls", nil)
+			stepRunner := NewControllerReconStepRunner(ctrl, loader, "tls", map[string][]string{})
 			stepRunner.AdaptersDir = filepath.Clean("../adapters")
 			_, err := stepRunner.RunStep(context.Background(), tc.tool, []ScopedAsset{{Value: "93.184.216.34"}}, []int{443}, testTLSScope())
 			if err == nil {
@@ -354,7 +354,7 @@ func TestTLSReconPassthroughRejectionsControlAndFailClosed(t *testing.T) {
 			if err := ctrl.Start(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			stepRunner := NewControllerReconStepRunner(ctrl, loader, "tls", nil)
+			stepRunner := NewControllerReconStepRunner(ctrl, loader, "tls", map[string][]string{})
 			stepRunner.AdaptersDir = filepath.Clean("../adapters")
 			out, err := stepRunner.RunStep(context.Background(), "testssl", []ScopedAsset{{Value: "93.184.216.34"}}, []int{443}, testTLSScope())
 			if tc.wantErr == "" {
