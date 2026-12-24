@@ -187,6 +187,8 @@ type CorrelatedFinding struct {
 	CheckID             string   `json:"check_id"`
 	CWE                 []string `json:"cwe"`
 	OWASP               []string `json:"owasp"`
-	RawEvidenceRef      string   `json:"raw_evidence_ref"`
-	RedactedEvidenceRef string   `json:"redacted_evidence_ref"`
+	RawEvidenceRef         string   `json:"raw_evidence_ref"`
+	RedactedEvidenceRef    string   `json:"redacted_evidence_ref"`
+	RawEvidenceSHA256      string   `json:"raw_evidence_sha256,omitempty"`
+	RedactedEvidenceSHA256 string   `json:"redacted_evidence_sha256,omitempty"`
 }
