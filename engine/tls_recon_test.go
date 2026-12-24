@@ -281,7 +281,7 @@ func TestTLSReconJobLevelAdapterFailClosed(t *testing.T) {
 			if err := ctrl.Start(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			stepRunner := NewControllerReconStepRunner(ctrl, loader, "tls", nil)
+			stepRunner := NewControllerReconStepRunner(ctrl, loader, "tls", map[string][]string{})
 			stepRunner.AdaptersDir = filepath.Clean("../adapters")
 			_, err := stepRunner.RunStep(context.Background(), tc.tool, []ScopedAsset{{Value: "93.184.216.34"}}, []int{443}, testTLSScope())
 			if err == nil {
@@ -305,5 +305,70 @@ func TestTLSReconScaledTimeoutFromMaxRPS(t *testing.T) {
 	}
 	if got <= 120*time.Second {
 		t.Fatalf("expected scaled timeout > 120s at MaxRPS=5, got %v", got)
+	}
+}
+
+func TestTLSReconPassthroughRejectionsControlAndFailClosed(t *testing.T) {
+	pyBin := os.Getenv("ORIONWEAVE_PYTHON")
+	if pyBin == "" {
+		pyBin = "python3"
+	}
+	if err := exec.Command(pyBin, "-c", "import pydantic").Run(); err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("python3 with pydantic required in CI: %v", err)
+		}
+		t.Skipf("skipping python adapter subprocess test on local host without pydantic: %v", err)
+	}
+
+	loader := NewManifestLoader("../tools")
+	mTestssl, err := loader.Load("testssl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	validJSON := `[{"id":"TLS1_2","ip":"93.184.216.34","severity":"OK","finding":"offered"},{"id":"scanTime","ip":"93.184.216.34","severity":"INFO","finding":"1"}]`
+
+	for _, tc := range []struct {
+		name       string
+		rejections uint64
+		wantErr    string
+	}{
+		{"zero_rejections_control_succeeds", 0, ""},
+		{"positive_rejections_fails_closed", 1, "passthrough proxy rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			monitor := &fakeProxyTrafficMonitor{}
+			runner := &mockRunner{
+				startHook: func() {
+					monitor.mu.Lock()
+					monitor.stats.PassthroughRejections = tc.rejections
+					monitor.mu.Unlock()
+				},
+				waitResult:  ContainerResult{ExitCode: 0},
+				captureData: []byte(validJSON),
+			}
+			ctrl := NewJobController(&mockSandbox{}, runner, loader, 18080)
+			ctrl.inspectImageID = func(_ context.Context, _ string) (string, error) { return mTestssl.ImageDigest + "\n", nil }
+			if err := ctrl.SetProxyTrafficMonitor(monitor); err != nil {
+				t.Fatal(err)
+			}
+			if err := ctrl.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			stepRunner := NewControllerReconStepRunner(ctrl, loader, "tls", map[string][]string{})
+			stepRunner.AdaptersDir = filepath.Clean("../adapters")
+			out, err := stepRunner.RunStep(context.Background(), "testssl", []ScopedAsset{{Value: "93.184.216.34"}}, []int{443}, testTLSScope())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected zero-rejections control to succeed, got %v", err)
+				}
+				if len(out.Obs) != 1 {
+					t.Fatalf("expected 1 observation from zero-rejections control, got %d", len(out.Obs))
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }

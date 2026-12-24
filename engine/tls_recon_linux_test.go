@@ -179,7 +179,7 @@ func TestLinuxTLSReconPassthroughPacedParity(t *testing.T) {
 
 	certDir := genTLSLabCertDir(t)
 
-	runTool := func(jobID string, maxRPS int, shared *proxy.TargetRateLimiter) ([]contracts.Observation, []tlsLabConn, *proxy.TargetRateLimiter) {
+	runTool := func(jobID string, maxRPS int, shared *proxy.TargetRateLimiter, tools []string) ([]contracts.Observation, []tlsLabConn, *proxy.TargetRateLimiter) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
@@ -257,7 +257,7 @@ func TestLinuxTLSReconPassthroughPacedParity(t *testing.T) {
 		stepRunner.AdaptersDir = filepath.Clean("../adapters")
 
 		var allObs []contracts.Observation
-		for _, tool := range []string{"testssl", "sslyze"} {
+		for _, tool := range tools {
 			out, err := stepRunner.RunStep(ctx, tool, []ScopedAsset{{Value: "172.31.0.2"}}, []int{443}, scope)
 			if err != nil {
 				connsCount := -1
@@ -276,11 +276,15 @@ func TestLinuxTLSReconPassthroughPacedParity(t *testing.T) {
 		return allObs, sb.readConns(), tp.TargetRateLimiter()
 	}
 
-	// Unthrottled baseline (high RPS) vs paced 20 conn/s (shared limiter across tools).
-	baseObs, _, _ := runTool("tls-base", 1000, nil)
-	pacedObs, pacedConns, _ := runTool("tls-paced", 20, nil)
+	// Unthrottled baseline (high RPS) vs paced 20 conn/s across two TransparentProxy jobs sharing TargetRateLimiter.
+	baseObs, _, _ := runTool("tls-base", 1000, nil, []string{"testssl", "sslyze"})
+	shared := proxy.NewTargetRateLimiter(20, 512, 120*time.Second)
+	pacedObs1, pacedConns1, _ := runTool("tls-paced-1", 20, shared, []string{"testssl"})
+	pacedObs2, pacedConns2, _ := runTool("tls-paced-2", 20, shared, []string{"sslyze"})
+	pacedObs := append(pacedObs1, pacedObs2...)
+	pacedConns := append(pacedConns1, pacedConns2...)
 
-	// Assert rolling 1s peak <= MaxRPS + 1 (21) with burst=1.
+	// Assert rolling 1s peak <= MaxRPS + 1 (21) with burst=1 across combined timestamps.
 	var ts []time.Time
 	for _, c := range pacedConns {
 		sec := int64(c.TS)
@@ -291,8 +295,17 @@ func TestLinuxTLSReconPassthroughPacedParity(t *testing.T) {
 		t.Fatalf("paced TLS rate bound (MaxRPS+1=21) exceeded: %v", err)
 	}
 
+	// Confirm testssl reports weak protocols (TLS 1.0 and TLS 1.1) as offered on the lab server.
+	pacedSig := obsSignature(pacedObs)
+	for _, key := range []string{"testssl|testssl:TLS1|172.31.0.2/172.31.0.2", "testssl|testssl:TLS1_1|172.31.0.2/172.31.0.2"} {
+		val, ok := pacedSig[key]
+		if !ok || !strings.Contains(strings.ToLower(val), "offered") {
+			t.Fatalf("expected %s to report offered on lab server, got ok=%v val=%q", key, ok, val)
+		}
+	}
+
 	// Compare finding values and severities (not only IDs).
-	if !reflect.DeepEqual(obsSignature(baseObs), obsSignature(pacedObs)) {
-		t.Fatalf("parity mismatch between unthrottled and paced runs:\nbase:  %v\npaced: %v", obsSignature(baseObs), obsSignature(pacedObs))
+	if !reflect.DeepEqual(obsSignature(baseObs), pacedSig) {
+		t.Fatalf("parity mismatch between unthrottled and paced runs:\nbase:  %v\npaced: %v", obsSignature(baseObs), pacedSig)
 	}
 }
