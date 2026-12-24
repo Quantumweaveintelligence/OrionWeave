@@ -242,6 +242,10 @@ def main() -> int:
     args = parser.parse_args()
 
     url = args.url or args.target_url
+    if not url and not sys.stdin.isatty():
+        stdin_lines = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
+        if stdin_lines:
+            url = stdin_lines[0]
     if not url:
         parser.error("target URL is required")
 
