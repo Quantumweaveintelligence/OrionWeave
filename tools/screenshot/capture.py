@@ -188,7 +188,7 @@ def capture_url(url: str, capture_raw: bool, timeout_ms: int, max_bytes: int) ->
             page.on("dialog", lambda d: d.dismiss())
             page.on("download", lambda d: d.cancel())
 
-            resp = page.goto(url, wait_until="load", timeout=timeout_ms)
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             if resp is None:
                 result["reason"] = "no_response"
                 return result
@@ -197,7 +197,7 @@ def capture_url(url: str, capture_raw: bool, timeout_ms: int, max_bytes: int) ->
                 result["reason"] = f"http_{resp.status}"
                 return result
 
-            page.wait_for_timeout(200)
+            page.wait_for_timeout(500)
 
             raw_bytes: bytes | None = None
             if capture_raw:

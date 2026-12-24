@@ -31,7 +31,7 @@ def parse(raw_path: Path) -> dict[str, Any]:
         raise ValueError(f"screenshot output is not valid JSON: {exc}") from exc
     _check_depth(doc)
     if not isinstance(doc, dict):
-        raise ValueError("screenshot output schema invalid: expected JSON object")
+        raise TypeError("screenshot output schema invalid: expected JSON object")
 
     status = doc.get("status")
     if status not in ("captured", "blank", "failed"):
@@ -39,7 +39,7 @@ def parse(raw_path: Path) -> dict[str, Any]:
 
     http_status = doc.get("http_status", 0)
     if not isinstance(http_status, int) or isinstance(http_status, bool):
-        raise ValueError("screenshot output invalid http_status")
+        raise TypeError("screenshot output invalid http_status")
     if http_status >= 400:
         status = "failed"
 
