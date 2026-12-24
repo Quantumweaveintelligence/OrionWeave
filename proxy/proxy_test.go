@@ -1816,3 +1816,435 @@ func TestPassthroughSharedLimiterAndHardStopAbort(t *testing.T) {
 		t.Fatalf("expected ErrAborted on Abort(), got %v", err)
 	}
 }
+
+func TestProxyPassthroughOutOfScopeBlocked(t *testing.T) {
+	regoBytes, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatalf("read scope.rego: %v", err)
+	}
+	now := time.Now().UTC()
+	baseScope := func() contracts.ScopeRecord {
+		s := testScope()
+		s.TiersAllowed = []contracts.Tier{contracts.TierSafeActive}
+		s.InScope.Hosts = []string{"127.0.0.1"}
+		s.InScope.CIDRs = []string{"127.0.0.0/8"}
+		s.InScope.Ports = []int{443}
+		s.Limits.MaxRPS = 20
+		s.Limits.MaxQueueDepth = 16
+		s.Limits.MaxWaitMS = 5000
+		s.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+		s.Limits.Window.End = now.Add(time.Minute).Format(time.RFC3339)
+		return s
+	}
+
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	runCase := func(t *testing.T, rego string, scope contracts.ScopeRecord, pinned map[string][]string, origIP string, origPort int) (int64, uint64, []AuditEvent) {
+		t.Helper()
+		var dialCalls atomic.Int64
+		var mu sync.Mutex
+		var events []AuditEvent
+
+		p, err := NewTransparentProxy(context.Background(), Config{
+			JobID:                 "job-passthrough-scope",
+			Tier:                  contracts.TierSafeActive,
+			Scope:                 scope,
+			PinnedDNS:             pinned,
+			RegoSource:            rego,
+			NowFn:                 time.Now,
+			Passthrough:           true,
+			PassthroughMaxTunnels: 8,
+			PassthroughMaxQueue:   8,
+			DialFn: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				dialCalls.Add(1)
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, upLn.Addr().String())
+			},
+			AuditSink: func(ev AuditEvent) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy: %v", err)
+		}
+		defer p.Abort()
+
+		cliLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen client: %v", err)
+		}
+		defer cliLn.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srvConn, err := cliLn.Accept()
+			if err != nil {
+				return
+			}
+			p.ServeTransparentTLS(srvConn, origIP, origPort)
+		}()
+
+		toolConn, err := net.DialTimeout("tcp", cliLn.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial client: %v", err)
+		}
+		_, _ = toolConn.Write([]byte("PROBE"))
+		_ = toolConn.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("ServeTransparentTLS did not return")
+		}
+		mu.Lock()
+		evCopy := append([]AuditEvent(nil), events...)
+		mu.Unlock()
+		return dialCalls.Load(), p.TrafficStats().PassthroughRejections, evCopy
+	}
+
+	t.Run("in_scope_control_dials_once", func(t *testing.T) {
+		dials, rej, events := runCase(t, string(regoBytes), baseScope(), map[string][]string{"127.0.0.1": {"127.0.0.1"}}, "127.0.0.1", 443)
+		if dials != 1 || rej != 0 {
+			t.Fatalf("in-scope control: got dials=%d rej=%d, want dials=1 rej=0", dials, rej)
+		}
+		if len(events) == 0 || !events[0].Allowed {
+			t.Fatalf("expected allowed audit event, got %+v", events)
+		}
+	})
+
+	t.Run("out_of_scope_port_blocked_by_opa", func(t *testing.T) {
+		dials, rej, events := runCase(t, string(regoBytes), baseScope(), map[string][]string{"127.0.0.1": {"127.0.0.1"}}, "127.0.0.1", 8443)
+		if dials != 0 || rej != 1 {
+			t.Fatalf("out-of-scope port: got dials=%d rej=%d, want dials=0 rej=1", dials, rej)
+		}
+		if len(events) != 1 || events[0].Allowed || !strings.Contains(events[0].Reason, "passthrough blocked by OPA") {
+			t.Fatalf("expected OPA deny audit event, got %+v", events)
+		}
+	})
+
+	t.Run("passes_opa_blocked_by_ssrf_always_denied", func(t *testing.T) {
+		// Use permissive Rego policy so OPA passes and p.ssrf.CheckDial enforces alwaysDeniedPrefixes.
+		allowAllRego := "package orionweave.scope\nimport rego.v1\nallowed := true\n"
+		s := baseScope()
+		s.InScope.Hosts = []string{"169.254.169.254"}
+		s.InScope.CIDRs = []string{"169.254.0.0/16"}
+		dials, rej, events := runCase(t, allowAllRego, s, map[string][]string{"169.254.169.254": {"169.254.169.254"}}, "169.254.169.254", 443)
+		if dials != 0 || rej != 1 {
+			t.Fatalf("always-denied metadata IP: got dials=%d rej=%d, want dials=0 rej=1", dials, rej)
+		}
+		if len(events) != 1 || events[0].Allowed || !strings.Contains(events[0].Reason, "unconditionally denied SSRF range") {
+			t.Fatalf("expected SSRF always-denied audit event, got %+v", events)
+		}
+	})
+}
+
+func TestProxyPassthroughAbortClosesActiveTunnel(t *testing.T) {
+	regoBytes, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatalf("read scope.rego: %v", err)
+	}
+	now := time.Now().UTC()
+	scope := testScope()
+	scope.TiersAllowed = []contracts.Tier{contracts.TierSafeActive}
+	scope.InScope.Hosts = []string{"127.0.0.1"}
+	scope.InScope.CIDRs = []string{"127.0.0.0/8"}
+	scope.InScope.Ports = []int{443}
+	scope.Limits.MaxRPS = 20
+	scope.Limits.MaxQueueDepth = 8
+	scope.Limits.MaxWaitMS = 5000
+	scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+	scope.Limits.Window.End = now.Add(time.Minute).Format(time.RFC3339)
+
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	upAccepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := upLn.Accept()
+		if err == nil {
+			upAccepted <- c
+		}
+	}()
+
+	p, err := NewTransparentProxy(context.Background(), Config{
+		JobID:                 "job-passthrough-abort-active",
+		Tier:                  contracts.TierSafeActive,
+		Scope:                 scope,
+		PinnedDNS:             map[string][]string{"127.0.0.1": {"127.0.0.1"}},
+		RegoSource:            string(regoBytes),
+		NowFn:                 time.Now,
+		Passthrough:           true,
+		PassthroughMaxTunnels: 4,
+		PassthroughMaxQueue:   4,
+		DialFn: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, upLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+
+	cliLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen client: %v", err)
+	}
+	defer cliLn.Close()
+
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		srvConn, err := cliLn.Accept()
+		if err != nil {
+			return
+		}
+		p.ServeTransparentTLS(srvConn, "127.0.0.1", 443)
+	}()
+
+	toolConn, err := net.DialTimeout("tcp", cliLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial client: %v", err)
+	}
+	defer toolConn.Close()
+
+	// Prove bytes flow in both directions before Abort().
+	_ = toolConn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := toolConn.Write([]byte("PING")); err != nil {
+		t.Fatalf("client write PING: %v", err)
+	}
+	var upPeerSide net.Conn
+	select {
+	case upPeerSide = <-upAccepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not accept connection")
+	}
+	defer upPeerSide.Close()
+	_ = upPeerSide.SetDeadline(time.Now().Add(2 * time.Second))
+
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(upPeerSide, buf); err != nil || string(buf) != "PING" {
+		t.Fatalf("upstream read PING failed: got %q err=%v", string(buf), err)
+	}
+	if _, err := upPeerSide.Write([]byte("PONG")); err != nil {
+		t.Fatalf("upstream write PONG: %v", err)
+	}
+	if _, err := io.ReadFull(toolConn, buf); err != nil || string(buf) != "PONG" {
+		t.Fatalf("client read PONG failed: got %q err=%v", string(buf), err)
+	}
+
+	// Hard stop must close the active tunnel and both sides promptly.
+	p.Abort()
+	select {
+	case <-serveDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("active passthrough ServeTransparentTLS did not exit after Abort()")
+	}
+
+	_ = toolConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, err := toolConn.Read(buf); err == nil {
+		t.Fatal("expected client side of active tunnel to be closed after Abort()")
+	}
+	_ = upPeerSide.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, err := upPeerSide.Read(buf); err == nil {
+		t.Fatal("expected upstream side of active tunnel to be closed after Abort()")
+	}
+}
+
+func TestProxyPassthroughTwoProxiesSharedLimiterOverlap(t *testing.T) {
+	regoBytes, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatalf("read scope.rego: %v", err)
+	}
+	now := time.Now().UTC()
+	scope := testScope()
+	scope.TiersAllowed = []contracts.Tier{contracts.TierSafeActive}
+	scope.InScope.Hosts = []string{"127.0.0.1"}
+	scope.InScope.CIDRs = []string{"127.0.0.0/8"}
+	scope.InScope.Ports = []int{443}
+	scope.Limits.MaxRPS = 5
+	scope.Limits.MaxQueueDepth = 32
+	scope.Limits.MaxWaitMS = 10000
+	scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+	scope.Limits.Window.End = now.Add(time.Minute).Format(time.RFC3339)
+
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	runTwoProxies := func(useShared bool) (int, uint64, uint64, int) {
+		var mu sync.Mutex
+		var dials []time.Time
+		dialFn := func(ctx context.Context, network, _ string) (net.Conn, error) {
+			mu.Lock()
+			dials = append(dials, time.Now())
+			mu.Unlock()
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, upLn.Addr().String())
+		}
+
+		p1, err := NewTransparentProxy(context.Background(), Config{
+			JobID:                 "job-overlap-1",
+			Tier:                  contracts.TierSafeActive,
+			Scope:                 scope,
+			PinnedDNS:             map[string][]string{"127.0.0.1": {"127.0.0.1"}},
+			RegoSource:            string(regoBytes),
+			NowFn:                 time.Now,
+			Passthrough:           true,
+			PassthroughMaxTunnels: 32,
+			PassthroughMaxQueue:   32,
+			DialFn:                dialFn,
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy p1: %v", err)
+		}
+		defer p1.Abort()
+
+		var shared *TargetRateLimiter
+		if useShared {
+			shared = p1.TargetRateLimiter()
+		}
+		p2, err := NewTransparentProxy(context.Background(), Config{
+			JobID:                 "job-overlap-2",
+			Tier:                  contracts.TierSafeActive,
+			Scope:                 scope,
+			PinnedDNS:             map[string][]string{"127.0.0.1": {"127.0.0.1"}},
+			RegoSource:            string(regoBytes),
+			NowFn:                 time.Now,
+			Passthrough:           true,
+			PassthroughMaxTunnels: 32,
+			PassthroughMaxQueue:   32,
+			SharedTargetLimiter:   shared,
+			DialFn:                dialFn,
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy p2: %v", err)
+		}
+		defer p2.Abort()
+
+		cliLn1, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen cli1: %v", err)
+		}
+		defer cliLn1.Close()
+		cliLn2, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen cli2: %v", err)
+		}
+		defer cliLn2.Close()
+
+		serveLoop := func(ln net.Listener, p *TransparentProxy) {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go p.ServeTransparentTLS(c, "127.0.0.1", 443)
+			}
+		}
+		go serveLoop(cliLn1, p1)
+		go serveLoop(cliLn2, p2)
+
+		// Send 16 overlapping connections (8 per proxy) at MaxRPS=5 (>3s span).
+		const perProxy = 8
+		var wg sync.WaitGroup
+		startGate := make(chan struct{})
+		fire := func(addr string) {
+			defer wg.Done()
+			<-startGate
+			c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+			if err != nil {
+				t.Errorf("dial %s: %v", addr, err)
+				return
+			}
+			_, _ = c.Write([]byte("PROBE"))
+			_ = c.Close()
+		}
+		for i := 0; i < perProxy; i++ {
+			wg.Add(2)
+			go fire(cliLn1.Addr().String())
+			go fire(cliLn2.Addr().String())
+		}
+		close(startGate)
+		wg.Wait()
+
+		// Wait briefly for all dialed tunnels to record stats.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(dials)
+			mu.Unlock()
+			if n == perProxy*2 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		mu.Lock()
+		ts := append([]time.Time(nil), dials...)
+		mu.Unlock()
+		sort.Slice(ts, func(i, j int) bool { return ts[i].Before(ts[j]) })
+		peak := 0
+		for i := range ts {
+			cnt := 1
+			for j := i + 1; j < len(ts) && ts[j].Sub(ts[i]) < time.Second; j++ {
+				cnt++
+			}
+			if cnt > peak {
+				peak = cnt
+			}
+		}
+		return len(ts), p1.TrafficStats().PassthroughRejections, p2.TrafficStats().PassthroughRejections, peak
+	}
+
+	// Shared limiter across p1 and p2: all 16 dial, 0 rejections, peak <= MaxRPS+1 (6).
+	sharedDials, rej1, rej2, sharedPeak := runTwoProxies(true)
+	if sharedDials != 16 {
+		t.Fatalf("shared limiter: expected all 16 connections to dial, got %d", sharedDials)
+	}
+	if rej1 != 0 || rej2 != 0 {
+		t.Fatalf("shared limiter: expected 0 rejections on both proxies, got p1=%d p2=%d", rej1, rej2)
+	}
+	if sharedPeak > 6 {
+		t.Fatalf("shared limiter: rolling 1s peak %d exceeded MaxRPS+1 (6)", sharedPeak)
+	}
+
+	// Negative control (SharedTargetLimiter: nil): independent limiters exceed MaxRPS+1.
+	unsharedDials, _, _, unsharedPeak := runTwoProxies(false)
+	if unsharedDials != 16 {
+		t.Fatalf("unshared control: expected 16 dials, got %d", unsharedDials)
+	}
+	if unsharedPeak <= 6 {
+		t.Fatalf("unshared control: expected rolling 1s peak > 6 without SharedTargetLimiter, got %d", unsharedPeak)
+	}
+}
