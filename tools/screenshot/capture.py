@@ -199,18 +199,20 @@ def capture_url(url: str, capture_raw: bool, timeout_ms: int, max_bytes: int) ->
 
             page.wait_for_timeout(500)
 
+            cdp = context.new_cdp_session(page)
             raw_bytes: bytes | None = None
             if capture_raw:
-                raw_bytes = page.screenshot(full_page=False, type="png")
+                raw_b64 = cdp.send("Page.captureScreenshot", {"format": "png"})["data"]
+                raw_bytes = base64.b64decode(raw_b64)
                 if len(raw_bytes) > max_bytes:
                     result["reason"] = f"raw_png_exceeds_max_bytes:{len(raw_bytes)}"
                     return result
 
             # Freeze page scripts via CDP before masking so page JS cannot revert masks.
-            cdp = context.new_cdp_session(page)
             cdp.send("Emulation.setScriptExecutionDisabled", {"value": True})
             page.evaluate(MASK_JS)
-            redacted_bytes = page.screenshot(full_page=False, type="png")
+            red_b64 = cdp.send("Page.captureScreenshot", {"format": "png"})["data"]
+            redacted_bytes = base64.b64decode(red_b64)
             if len(redacted_bytes) > max_bytes:
                 result["reason"] = f"redacted_png_exceeds_max_bytes:{len(redacted_bytes)}"
                 return result
