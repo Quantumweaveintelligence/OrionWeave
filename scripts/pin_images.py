@@ -44,7 +44,16 @@ TOOL_REPOS: dict[str, str] = {
     "katana": "projectdiscovery/katana",
     "naabu": "projectdiscovery/naabu",
     "httpx": "projectdiscovery/httpx",
+    "nuclei": "projectdiscovery/nuclei",
+    "sslyze": "nabla-c0d3/sslyze",
+    "testssl": "testssl/testssl.sh",
+    "zap": "zaproxy/zaproxy",
 }
+
+
+def is_local_image(image: str) -> bool:
+    """Return True for locally-built images not hosted on a remote registry."""
+    return image.startswith("orionweave/")
 
 
 def split_image_ref(ref: str) -> tuple[str, str | None, str | None]:
@@ -129,6 +138,11 @@ def resolve_with_registry_api(ref: str) -> str:
         with urllib.request.urlopen(token_url, timeout=20) as resp:
             token = json.loads(resp.read(MAX_HTTP_BYTES).decode("utf-8"))["token"]
         headers["Authorization"] = f"Bearer {token}"
+    elif registry == "ghcr.io":
+        token_url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repo}:pull"
+        with urllib.request.urlopen(token_url, timeout=20) as resp:
+            token = json.loads(resp.read(MAX_HTTP_BYTES).decode("utf-8"))["token"]
+        headers["Authorization"] = f"Bearer {token}"
 
     manifest_url = f"https://{registry}/v2/{repo}/manifests/{tag}"
     req = urllib.request.Request(manifest_url, headers=headers, method="HEAD")
@@ -206,6 +220,8 @@ def pin_manifest(path: Path) -> bool:
     version = m.get("version", "")
     if not image or not version or version == "latest":
         raise RuntimeError(f"{path}: missing image or explicit version")
+    if is_local_image(image):
+        return False
 
     tag = version if version.startswith("v") else f"v{version}"
     ref = f"{image}:{tag}"
@@ -227,6 +243,25 @@ def pin_manifest(path: Path) -> bool:
     return changed
 
 
+def _resolve_from_tag(lines: list[str], idx: int, ref: str, rest: str) -> tuple[str, str | None, str | None]:
+    image, tag, digest = split_image_ref(ref)
+    if not tag:
+        tag_match = TAG_COMMENT_RE.search(rest or "")
+        if not tag_match:
+            for prev_idx in range(idx - 1, -1, -1):
+                prev = lines[prev_idx].strip()
+                if not prev:
+                    continue
+                if not prev.startswith("#"):
+                    break
+                tag_match = TAG_COMMENT_RE.search(prev)
+                if tag_match:
+                    break
+        if tag_match:
+            tag = tag_match.group(1)
+    return image, tag, digest
+
+
 def pin_dockerfile(path: Path) -> bool:
     lines = path.read_text(encoding="utf-8").splitlines()
     new_lines: list[str] = []
@@ -242,13 +277,7 @@ def pin_dockerfile(path: Path) -> bool:
             continue
 
         prefix, ref, stage, rest = match.groups()
-        image, tag, _ = split_image_ref(ref)
-        if not tag:
-            tag_match = TAG_COMMENT_RE.search(rest or "")
-            if not tag_match and i > 0:
-                tag_match = TAG_COMMENT_RE.search(lines[i - 1])
-            if tag_match:
-                tag = tag_match.group(1)
+        image, tag, _ = _resolve_from_tag(lines, i, ref, rest)
         if not tag or tag == "latest":
             raise RuntimeError(f"{path}: cannot resolve Dockerfile base image without explicit tag: {ref}")
 
@@ -280,6 +309,60 @@ def fetch_latest_github_release(repo: str) -> str | None:
         return None
 
 
+def _check_local_dockerfile_froms(
+    name: str,
+    version: str,
+    pinned: str,
+    dpath: Path,
+    latest: str | None,
+) -> tuple[list[str], bool]:
+    rows: list[str] = []
+    has_drift = False
+    release_drift = bool(latest and latest.lstrip("v") != version.lstrip("v"))
+    if release_drift:
+        has_drift = True
+
+    if not dpath.is_file():
+        rows.append(f"| `{name}` | `{version}` | `{pinned[:19]}...` | `local-build` | `{latest or '-'}` | not verified (missing Dockerfile) |")
+        return rows, True
+
+    lines = dpath.read_text(encoding="utf-8").splitlines()
+    from_entries: list[tuple[str, str | None, str | None]] = []
+    for idx, line in enumerate(lines):
+        match = FROM_RE.match(line.strip())
+        if not match or match.group(2).lower() == "scratch":
+            continue
+        _, ref, _, rest = match.groups()
+        from_entries.append(_resolve_from_tag(lines, idx, ref, rest))
+
+    if not from_entries:
+        rows.append(f"| `{name}` | `{version}` | `{pinned[:19]}...` | `local-build` | `{latest or '-'}` | not verified (no FROM base image) |")
+        return rows, True
+
+    release_status = "NEW RELEASE" if release_drift else "OK (local-build)"
+    rows.append(f"| `{name}` | `{version}` | `{pinned[:19]}...` | `local-build` | `{latest or '-'}` | {release_status} |")
+
+    for base_image, base_tag, base_pinned in from_entries:
+        label = f"{name} (FROM {base_image}:{base_tag or '?'})"
+        pinned_col = f"`{base_pinned[:19]}...`" if base_pinned else "none"
+        if not base_tag or base_tag == "latest" or not is_valid_digest(base_pinned):
+            rows.append(f"| `{label}` | `{base_tag or '-'}` | {pinned_col} | not verified | - | not verified (missing tag or digest) |")
+            has_drift = True
+            continue
+        try:
+            current_digest = resolve_digest(f"{base_image}:{base_tag}")
+        except (OSError, RuntimeError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            rows.append(f"| `{label}` | `{base_tag}` | {pinned_col} | not verified | - | not verified ({exc}) |")
+            has_drift = True
+            continue
+        status = "OK"
+        if base_pinned != current_digest:
+            status = "DIGEST DRIFT"
+            has_drift = True
+        rows.append(f"| `{label}` | `{base_tag}` | {pinned_col} | `{current_digest[:19]}...` | - | {status} |")
+    return rows, has_drift
+
+
 def drift_report(tools_dir: Path) -> tuple[str, bool]:
     rows: list[str] = [
         "| Tool | Pinned Version | Pinned Digest | Upstream Tag Digest | Latest Release | Status |",
@@ -292,15 +375,25 @@ def drift_report(tools_dir: Path) -> tuple[str, bool]:
         version = m.get("version", "")
         image = m.get("image", "")
         pinned = m.get("image_digest", "")
+        latest = fetch_latest_github_release(TOOL_REPOS[name]) if name in TOOL_REPOS else None
+
+        if is_local_image(image):
+            local_rows, local_drift = _check_local_dockerfile_froms(
+                name, version, pinned, mpath.parent / "Dockerfile", latest
+            )
+            rows.extend(local_rows)
+            if local_drift:
+                has_drift = True
+            continue
+
         tag = version if version.startswith("v") else f"v{version}"
         try:
             current_digest = resolve_digest(f"{image}:{tag}")
         except (OSError, RuntimeError, urllib.error.URLError, json.JSONDecodeError) as exc:
-            rows.append(f"| `{name}` | `{version}` | `{pinned[:19]}...` | error | - | ERROR: {exc} |")
+            rows.append(f"| `{name}` | `{version}` | `{pinned[:19]}...` | error | `{latest or '-'}` | ERROR: {exc} |")
             has_drift = True
             continue
 
-        latest = fetch_latest_github_release(TOOL_REPOS[name]) if name in TOOL_REPOS else None
         status = "OK"
         if pinned != current_digest:
             status = "DIGEST DRIFT"
