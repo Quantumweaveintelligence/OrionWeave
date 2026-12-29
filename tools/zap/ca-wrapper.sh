@@ -1,16 +1,146 @@
 #!/bin/sh
 set -eu
 
-# Enforce passive-only execution: reject standalone -a (alpha/active rules).
-# Whole-token match so -api / -config api.* inside -z values are not rejected.
+validate_zap_z_arg() {
+  zval="$1"
+  if [ -z "$zval" ]; then
+    echo "error: empty ZAP -z value" >&2
+    exit 2
+  fi
+  case "$zval" in
+    *\"*|*\'*|*\`*|*\;*|*\$*|*\|*|*\&*)
+      echo "error: forbidden character in ZAP -z value" >&2
+      exit 2
+      ;;
+  esac
+  old_ifs="$IFS"
+  IFS=$(printf ' \t\nx')
+  IFS="${IFS%x}"
+  set -f
+  # Word-split on whitespace only (globbing disabled by set -f).
+  set -- $zval
+  set +f
+  IFS="$old_ifs"
+  if [ "$#" -lt 2 ] || [ $(($# % 2)) -ne 0 ]; then
+    echo "error: ZAP -z must contain -config key=value pairs" >&2
+    exit 2
+  fi
+  seen_keys=" "
+  while [ "$#" -ge 2 ]; do
+    flag="$1"
+    kv="$2"
+    shift 2
+    if [ "$flag" != "-config" ]; then
+      echo "error: forbidden ZAP -z token $flag (only -config allowed)" >&2
+      exit 2
+    fi
+    case "$kv" in
+      *=*)
+        key="${kv%%=*}"
+        val="${kv#*=}"
+        ;;
+      *)
+        echo "error: invalid ZAP -z -config entry $kv" >&2
+        exit 2
+        ;;
+    esac
+    if [ -z "$key" ] || [ -z "$val" ]; then
+      echo "error: invalid ZAP -z -config entry $kv" >&2
+      exit 2
+    fi
+    case "$seen_keys" in
+      *" $key "*)
+        echo "error: duplicate ZAP -z -config key $key" >&2
+        exit 2
+        ;;
+    esac
+    seen_keys="${seen_keys}${key} "
+    case "$key=$val" in
+      ajaxSpider.enabled=false|api.addrs.addr.name=127.0.0.1|api.addrs.addr.regex=false|api.disablekey=true)
+        ;;
+      spider.maxChildren=*)
+        case "$val" in
+          ''|*[!0-9]*)
+            echo "error: forbidden ZAP -z -config option $key=$val" >&2
+            exit 2
+            ;;
+        esac
+        if [ "$val" -lt 1 ] || [ "$val" -gt 500 ]; then
+          echo "error: forbidden ZAP -z -config option $key=$val" >&2
+          exit 2
+        fi
+        ;;
+      spider.maxDepth=*)
+        case "$val" in
+          ''|*[!0-9]*)
+            echo "error: forbidden ZAP -z -config option $key=$val" >&2
+            exit 2
+            ;;
+        esac
+        if [ "$val" -lt 1 ] || [ "$val" -gt 5 ]; then
+          echo "error: forbidden ZAP -z -config option $key=$val" >&2
+          exit 2
+        fi
+        ;;
+      *)
+        echo "error: forbidden ZAP -z -config option $key=$val" >&2
+        exit 2
+        ;;
+    esac
+  done
+}
+
+# Enforce passive-only execution: reject standalone -a (alpha/active rules),
+# clustered short flags (getopt -dz / -da / -dj), duplicate -z, and validate -z values.
+expect_z=0
+seen_z=0
 for arg in "$@"; do
+  if [ "$expect_z" -eq 1 ]; then
+    validate_zap_z_arg "$arg"
+    expect_z=0
+    continue
+  fi
   case "$arg" in
     -a|-j|--ajax|--ajax-spider)
       echo "error: forbidden flag $arg (alpha/active/ajax scan rules disabled)" >&2
       exit 2
       ;;
+    -z)
+      if [ "$seen_z" -eq 1 ]; then
+        echo "error: duplicate ZAP -z flag" >&2
+        exit 2
+      fi
+      seen_z=1
+      expect_z=1
+      ;;
+    -z=*)
+      if [ "$seen_z" -eq 1 ]; then
+        echo "error: duplicate ZAP -z flag" >&2
+        exit 2
+      fi
+      seen_z=1
+      validate_zap_z_arg "${arg#-z=}"
+      ;;
+    -z?*)
+      if [ "$seen_z" -eq 1 ]; then
+        echo "error: duplicate ZAP -z flag" >&2
+        exit 2
+      fi
+      seen_z=1
+      validate_zap_z_arg "${arg#-z}"
+      ;;
+    --*)
+      ;;
+    -??*)
+      echo "error: forbidden clustered short flag $arg" >&2
+      exit 2
+      ;;
   esac
 done
+if [ "$expect_z" -eq 1 ]; then
+  echo "error: missing value for -z" >&2
+  exit 2
+fi
 
 CA_PEM="/etc/orionweave/ca.pem"
 if [ ! -r "$CA_PEM" ]; then

@@ -980,29 +980,6 @@ func generateReportNonce() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-func validateZAPCommandTemplate(template []string) error {
-	for _, tok := range template {
-		trimmed := strings.TrimSpace(tok)
-		lower := strings.ToLower(trimmed)
-		if strings.Contains(lower, "zap-full-scan.py") || strings.Contains(lower, "zap-api-scan.py") {
-			return fmt.Errorf("ZAP manifest may not invoke active scan script %q", tok)
-		}
-		// -j (lowercase) enables modern/ajax spider in zap-baseline.py; -J (uppercase) is JSON report output.
-		if trimmed == "-j" || lower == "-a" || lower == "--ajax" || lower == "--ajax-spider" {
-			return fmt.Errorf("ZAP manifest may not include forbidden flag %q", tok)
-		}
-		for _, sub := range strings.Fields(trimmed) {
-			subLower := strings.ToLower(sub)
-			if sub == "-j" || subLower == "-a" || subLower == "--ajax" || subLower == "--ajax-spider" ||
-				subLower == "-addoninstall" || subLower == "-addonupdate" || subLower == "-cmd" ||
-				strings.Contains(subLower, "ajaxspider.enabled=true") {
-				return fmt.Errorf("ZAP manifest -z option contains forbidden token %q", sub)
-			}
-		}
-	}
-	return nil
-}
-
 func extractSentinelReport(stdout []byte, nonce string) ([]byte, error) {
 	if !validReportNonceRe.MatchString(nonce) {
 		return nil, fmt.Errorf("invalid report nonce %q", nonce)

@@ -24,6 +24,11 @@ func BuildArgv(m contracts.ToolManifest, targets []netip.Addr, ports []uint16, r
 	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags, m.ValueFlags...); err != nil {
 		return nil, err
 	}
+	if isZAPManifest(m) {
+		if err := validateZAPCommandTemplate(m.CommandTemplate); err != nil {
+			return nil, err
+		}
+	}
 
 	targetStrs := make([]string, len(targets))
 	for i, t := range targets {
@@ -305,6 +310,11 @@ func BuildDomainArgv(m contracts.ToolManifest, domains []string, ports []uint16,
 	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags, m.ValueFlags...); err != nil {
 		return nil, err
 	}
+	if isZAPManifest(m) {
+		if err := validateZAPCommandTemplate(m.CommandTemplate); err != nil {
+			return nil, err
+		}
+	}
 	validated := make([]string, 0, len(domains))
 	for _, raw := range domains {
 		d, err := ValidateDomain(raw)
@@ -320,6 +330,11 @@ func BuildDomainArgv(m contracts.ToolManifest, domains []string, ports []uint16,
 func BuildURLArgv(m contracts.ToolManifest, urls []string, ports []uint16, rate int) ([]string, error) {
 	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags, m.ValueFlags...); err != nil {
 		return nil, err
+	}
+	if isZAPManifest(m) {
+		if err := validateZAPCommandTemplate(m.CommandTemplate); err != nil {
+			return nil, err
+		}
 	}
 	validated := make([]string, 0, len(urls))
 	for _, raw := range urls {
@@ -373,4 +388,114 @@ func buildTemplateArgv(template, targets []string, ports []uint16, rate int) ([]
 		argv = append(argv, targets...)
 	}
 	return argv, nil
+}
+
+func isZAPManifest(m contracts.ToolManifest) bool {
+	return strings.EqualFold(m.Name, "zap") || strings.EqualFold(m.EngineFamily, "owasp-zap")
+}
+
+func validateZAPCommandTemplate(template []string) error {
+	seenZ := false
+	for i := 0; i < len(template); i++ {
+		part := template[i]
+		trimmed := strings.TrimSpace(part)
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "zap-full-scan.py") || strings.Contains(lower, "zap-api-scan.py") {
+			return fmt.Errorf("ZAP manifest may not invoke active scan script %q", part)
+		}
+		// -j (lowercase) enables modern/ajax spider in zap-baseline.py; -J (uppercase) is JSON report output.
+		if trimmed == "-j" || lower == "-a" || lower == "--ajax" || lower == "--ajax-spider" {
+			return fmt.Errorf("ZAP manifest may not include forbidden flag %q", part)
+		}
+		if trimmed == "-z" {
+			if seenZ {
+				return fmt.Errorf("duplicate ZAP -z flag")
+			}
+			seenZ = true
+			if i+1 >= len(template) {
+				return fmt.Errorf("ZAP -z flag missing value")
+			}
+			if err := validateZAPConfigArg(template[i+1]); err != nil {
+				return err
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(trimmed, "-z") {
+			return fmt.Errorf("ZAP -z flag must be a separate token from its value, got %q", part)
+		}
+		for _, sub := range strings.Fields(trimmed) {
+			subLower := strings.ToLower(sub)
+			if sub == "-j" || subLower == "-a" || subLower == "--ajax" || subLower == "--ajax-spider" ||
+				subLower == "-addoninstall" || subLower == "-addonupdate" || subLower == "-cmd" ||
+				strings.Contains(subLower, "ajaxspider.enabled=true") {
+				return fmt.Errorf("ZAP manifest -z option contains forbidden token %q", sub)
+			}
+		}
+	}
+	return nil
+}
+
+func validateZAPConfigArg(val string) error {
+	if strings.TrimSpace(val) == "" {
+		return fmt.Errorf("ZAP -z value must not be empty")
+	}
+	if strings.ContainsAny(val, "\"'`;$|&\n\r") {
+		return fmt.Errorf("ZAP -z value contains forbidden characters")
+	}
+	tokens := strings.Fields(val)
+	if len(tokens) < 2 || len(tokens)%2 != 0 {
+		return fmt.Errorf("ZAP -z value must consist of -config key=value pairs")
+	}
+	seen := make(map[string]bool, len(tokens)/2)
+	for i := 0; i < len(tokens); i += 2 {
+		if tokens[i] != "-config" {
+			return fmt.Errorf("ZAP -z only allows -config pairs, got %q", tokens[i])
+		}
+		key, v, ok := strings.Cut(tokens[i+1], "=")
+		if !ok || key == "" || v == "" {
+			return fmt.Errorf("ZAP -z -config entry %q must be key=value", tokens[i+1])
+		}
+		if seen[key] {
+			return fmt.Errorf("duplicate ZAP -z -config key %q", key)
+		}
+		seen[key] = true
+		switch key {
+		case "ajaxSpider.enabled":
+			if v != "false" {
+				return fmt.Errorf("ZAP -z -config %s must be false, got %q", key, v)
+			}
+		case "spider.maxChildren":
+			if strings.ContainsAny(v, "+-") {
+				return fmt.Errorf("ZAP -z -config %s must be 1..500, got %q", key, v)
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 500 {
+				return fmt.Errorf("ZAP -z -config %s must be 1..500, got %q", key, v)
+			}
+		case "spider.maxDepth":
+			if strings.ContainsAny(v, "+-") {
+				return fmt.Errorf("ZAP -z -config %s must be 1..5, got %q", key, v)
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 5 {
+				return fmt.Errorf("ZAP -z -config %s must be 1..5, got %q", key, v)
+			}
+		case "api.addrs.addr.name":
+			if v != "127.0.0.1" {
+				return fmt.Errorf("ZAP -z -config %s must be 127.0.0.1, got %q", key, v)
+			}
+		case "api.addrs.addr.regex":
+			if v != "false" {
+				return fmt.Errorf("ZAP -z -config %s must be false, got %q", key, v)
+			}
+		case "api.disablekey":
+			if v != "true" {
+				return fmt.Errorf("ZAP -z -config %s must be true, got %q", key, v)
+			}
+		default:
+			return fmt.Errorf("disallowed ZAP -z -config key %q", key)
+		}
+	}
+	return nil
 }
