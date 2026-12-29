@@ -398,7 +398,10 @@ func TestLinuxZAPNegativeGuards(t *testing.T) {
 		{"forbids_-a", "-a", true, "forbidden flag -a"},
 		{"forbids_-j", "-j", true, "forbidden flag -j"},
 		{"forbids_--ajax", "--ajax", true, "forbidden flag --ajax"},
+		{"forbids_--hook", "--hook", true, "forbidden long flag --hook"},
 		{"forbids_-z_ajax_true", "-z", true, "forbidden ZAP -z -config option ajaxSpider.enabled=true"},
+		{"forbids_-z_children_overflow", "-z", true, "forbidden ZAP -z -config option spider.maxChildren=18446744073709551617"},
+		{"forbids_-z_depth_overflow", "-z", true, "forbidden ZAP -z -config option spider.maxDepth=18446744073709551617"},
 		{"forbids_-z_proxy_chain", "-z=", true, "forbidden ZAP -z -config option connection.proxyChain.enabled=true"},
 		{"forbids_clustered_-dz", "-dz", true, "forbidden clustered short flag -dz"},
 		{"missing_ca", "-t", false, "missing or unreadable ephemeral CA"},
@@ -416,6 +419,10 @@ func TestLinuxZAPNegativeGuards(t *testing.T) {
 			switch tc.name {
 			case "forbids_-z_ajax_true":
 				args = append(args, verifiedID, "-z", "-config ajaxSpider.enabled=true")
+			case "forbids_-z_children_overflow":
+				args = append(args, verifiedID, "-z", "-config spider.maxChildren=18446744073709551617")
+			case "forbids_-z_depth_overflow":
+				args = append(args, verifiedID, "-z", "-config spider.maxDepth=18446744073709551617")
 			case "forbids_-z_proxy_chain":
 				args = append(args, verifiedID, "-z=-config connection.proxyChain.enabled=true")
 			case "forbids_clustered_-dz":

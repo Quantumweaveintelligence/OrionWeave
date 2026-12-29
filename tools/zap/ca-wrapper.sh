@@ -60,7 +60,7 @@ validate_zap_z_arg() {
         ;;
       spider.maxChildren=*)
         case "$val" in
-          ''|*[!0-9]*)
+          ''|*[!0-9]*|????*)
             echo "error: forbidden ZAP -z -config option $key=$val" >&2
             exit 2
             ;;
@@ -72,7 +72,7 @@ validate_zap_z_arg() {
         ;;
       spider.maxDepth=*)
         case "$val" in
-          ''|*[!0-9]*)
+          ''|*[!0-9]*|????*)
             echo "error: forbidden ZAP -z -config option $key=$val" >&2
             exit 2
             ;;
@@ -129,7 +129,11 @@ for arg in "$@"; do
       seen_z=1
       validate_zap_z_arg "${arg#-z}"
       ;;
-    --*)
+    --)
+      ;;
+    --?*)
+      echo "error: forbidden long flag $arg" >&2
+      exit 2
       ;;
     -??*)
       echo "error: forbidden clustered short flag $arg" >&2
