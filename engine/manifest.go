@@ -93,6 +93,11 @@ func validateManifest(m contracts.ToolManifest) error {
 	if err := checkAllowedFlags(m.CommandTemplate, m.AllowedFlags, m.ValueFlags...); err != nil {
 		return err
 	}
+	if isZAPManifest(m) {
+		if err := validateZAPCommandTemplate(m.CommandTemplate); err != nil {
+			return err
+		}
+	}
 	if m.TimeoutSec < 1 {
 		return fmt.Errorf("timeout_sec must be >= 1")
 	}

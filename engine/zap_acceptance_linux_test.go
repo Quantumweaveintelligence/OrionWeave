@@ -398,6 +398,9 @@ func TestLinuxZAPNegativeGuards(t *testing.T) {
 		{"forbids_-a", "-a", true, "forbidden flag -a"},
 		{"forbids_-j", "-j", true, "forbidden flag -j"},
 		{"forbids_--ajax", "--ajax", true, "forbidden flag --ajax"},
+		{"forbids_-z_ajax_true", "-z", true, "forbidden ZAP -z -config option ajaxSpider.enabled=true"},
+		{"forbids_-z_proxy_chain", "-z=", true, "forbidden ZAP -z -config option connection.proxyChain.enabled=true"},
+		{"forbids_clustered_-dz", "-dz", true, "forbidden clustered short flag -dz"},
 		{"missing_ca", "-t", false, "missing or unreadable ephemeral CA"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -410,9 +413,18 @@ func TestLinuxZAPNegativeGuards(t *testing.T) {
 			if tc.mountCA {
 				args = append(args, "--mount", fmt.Sprintf("type=bind,src=%s,dst=/etc/orionweave/ca.pem,ro", caPath))
 			}
-			args = append(args, verifiedID, tc.flag)
-			if tc.flag == "-t" {
-				args = append(args, "http://127.0.0.1")
+			switch tc.name {
+			case "forbids_-z_ajax_true":
+				args = append(args, verifiedID, "-z", "-config ajaxSpider.enabled=true")
+			case "forbids_-z_proxy_chain":
+				args = append(args, verifiedID, "-z=-config connection.proxyChain.enabled=true")
+			case "forbids_clustered_-dz":
+				args = append(args, verifiedID, "-dz", "-config ajaxSpider.enabled=true")
+			default:
+				args = append(args, verifiedID, tc.flag)
+				if tc.flag == "-t" {
+					args = append(args, "http://127.0.0.1")
+				}
 			}
 
 			var stderr bytes.Buffer

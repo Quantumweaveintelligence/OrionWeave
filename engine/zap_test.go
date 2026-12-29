@@ -396,9 +396,12 @@ func TestZAPControllerTemplateGuard(t *testing.T) {
 	if err := validateZAPCommandTemplate(m.CommandTemplate); err != nil {
 		t.Fatalf("manifest template should pass: %v", err)
 	}
-	// Whole-token -api inside -z value must pass; standalone -a must fail.
-	if err := validateZAPCommandTemplate([]string{"-t", "{{targets}}", "-z", "-config api.disablekey=true -api"}); err != nil {
-		t.Fatalf("expected -api inside -z value to pass whole-token -a check: %v", err)
+	// Whole-token -api outside -z passes the standalone -a check; -api inside -z is rejected by the strict -z allowlist.
+	if err := validateZAPCommandTemplate([]string{"-t", "{{targets}}", "-api", "-z", "-config api.disablekey=true"}); err != nil {
+		t.Fatalf("expected -api outside -z to pass whole-token -a check: %v", err)
+	}
+	if err := validateZAPCommandTemplate([]string{"-t", "{{targets}}", "-z", "-config api.disablekey=true -api"}); err == nil {
+		t.Fatal("expected -api inside -z value to be rejected by strict -z allowlist")
 	}
 	for _, bad := range [][]string{
 		{"-t", "{{targets}}", "-a"},
@@ -445,5 +448,50 @@ func TestZAPAbortsOnPassthroughRoute(t *testing.T) {
 	}
 	if sb.abortCalled.Load() != 1 || monitor.aborts.Load() != 1 {
 		t.Fatalf("expected sandbox and monitor aborts=1, got sb=%d monitor=%d", sb.abortCalled.Load(), monitor.aborts.Load())
+	}
+}
+
+func TestZAPConfigAllowlist(t *testing.T) {
+	m := loadZAPManifestForTest(t)
+	if err := validateZAPCommandTemplate(m.CommandTemplate); err != nil {
+		t.Fatalf("valid ZAP manifest -z rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{"empty", ""},
+		{"ajax_spider_enabled", "-config ajaxSpider.enabled=true"},
+		{"api_listen_all", "-config api.addrs.addr.name=0.0.0.0"},
+		{"api_regex_true", "-config api.addrs.addr.regex=true"},
+		{"api_disablekey_false", "-config api.disablekey=false"},
+		{"spider_children_over_cap", "-config spider.maxChildren=501"},
+		{"spider_depth_zero", "-config spider.maxDepth=0"},
+		{"unknown_proxy_chain", "-config connection.proxyChain.enabled=true"},
+		{"non_config_token", "-autorun /tmp/plan.yaml"},
+		{"duplicate_key", "-config ajaxSpider.enabled=false -config ajaxSpider.enabled=false"},
+		{"shell_metachar", "-config ajaxSpider.enabled=false;id"},
+		{"odd_tokens", "-config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateZAPConfigArg(tc.val); err == nil {
+				t.Fatalf("expected validateZAPConfigArg(%q) to fail", tc.val)
+			}
+			bad := m
+			bad.CommandTemplate = []string{"-t", "{{targets}}", "-z", tc.val}
+			if _, err := BuildURLArgv(bad, []string{"https://example.com"}, []uint16{443}, 10); err == nil {
+				t.Fatalf("expected BuildURLArgv to reject tampered -z %q", tc.val)
+			}
+		})
+	}
+	for _, badTmpl := range [][]string{
+		{"-t", "{{targets}}", "-z=-config ajaxSpider.enabled=false"},
+		{"-t", "{{targets}}", "-z-config ajaxSpider.enabled=false"},
+		{"-t", "{{targets}}", "-z", "-config ajaxSpider.enabled=false", "-z", "-config api.disablekey=true"},
+	} {
+		if err := validateZAPCommandTemplate(badTmpl); err == nil {
+			t.Fatalf("expected validateZAPCommandTemplate(%v) to fail", badTmpl)
+		}
 	}
 }
