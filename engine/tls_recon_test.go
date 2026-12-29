@@ -372,3 +372,122 @@ func TestTLSReconPassthroughRejectionsControlAndFailClosed(t *testing.T) {
 		})
 	}
 }
+
+type preStartWindowRunner struct {
+	*mockRunner
+	onCreate    func()
+	startCalled bool
+}
+
+func (r *preStartWindowRunner) Create(ctx context.Context, spec ContainerSpec) (string, error) {
+	if r.onCreate != nil {
+		r.onCreate()
+	}
+	return r.mockRunner.Create(ctx, spec)
+}
+
+func (r *preStartWindowRunner) Start(ctx context.Context, id string) error {
+	r.startCalled = true
+	return r.mockRunner.Start(ctx, id)
+}
+
+func TestTLSReconWindowShorterThanScaledTimeoutFailsPreLaunch(t *testing.T) {
+	loader := NewManifestLoader("../tools")
+	m, err := loader.Load("sslyze")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	makeJob := func(id string) contracts.ScanJob {
+		return contracts.ScanJob{
+			Version: "1.0.0", JobID: id, EngagementID: "eng-1",
+			Tool: "sslyze", Tier: contracts.TierSafeActive, ScopeSHA256: strings.Repeat("0", 64),
+			PinnedDNS: map[string][]string{}, Targets: []string{"93.184.216.34"},
+		}
+	}
+
+	t.Run("pre_launch_rejects_before_netns", func(t *testing.T) {
+		sb := &mockSandbox{}
+		runner := &preStartWindowRunner{mockRunner: &mockRunner{waitResult: ContainerResult{ExitCode: 0}}}
+		ctrl := NewJobController(sb, runner, loader, 18080)
+		ctrl.nowFn = func() time.Time { return now }
+		ctrl.inspectImageID = func(_ context.Context, _ string) (string, error) { return m.ImageDigest + "\n", nil }
+		_ = ctrl.Start(context.Background())
+
+		scope := testTLSScope()
+		scope.Limits.MaxRPS = 5 // sslyze scaled = 650/5 + 180 = 310s
+		scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+		scope.Limits.Window.End = now.Add(60 * time.Second).Format(time.RFC3339)
+
+		if _, err := ctrl.RunJob(context.Background(), makeJob("win-short"), scope); err == nil || !strings.Contains(err.Error(), "scope window remaining") {
+			t.Fatalf("expected pre-launch window error, got %v", err)
+		}
+		if sb.createCalled || runner.startCalled {
+			t.Fatalf("expected fail before CreateNetns/Start, got createCalled=%v startCalled=%v", sb.createCalled, runner.startCalled)
+		}
+	})
+
+	t.Run("pre_start_recheck_aborts_before_start", func(t *testing.T) {
+		cur := now
+		sb := &mockSandbox{}
+		runner := &preStartWindowRunner{
+			mockRunner: &mockRunner{waitResult: ContainerResult{ExitCode: 0}},
+			onCreate:   func() { cur = cur.Add(30 * time.Second) },
+		}
+		ctrl := NewJobController(sb, runner, loader, 18080)
+		ctrl.nowFn = func() time.Time { return cur }
+		ctrl.inspectImageID = func(_ context.Context, _ string) (string, error) { return m.ImageDigest + "\n", nil }
+		_ = ctrl.Start(context.Background())
+
+		scope := testTLSScope()
+		scope.Limits.MaxRPS = 5 // sslyze scaled = 310s
+		scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+		scope.Limits.Window.End = now.Add(320 * time.Second).Format(time.RFC3339) // 320s initially >= 310s, shrinks to 290s < 310s at Create
+
+		if _, err := ctrl.RunJob(context.Background(), makeJob("win-shrink"), scope); err == nil || !strings.Contains(err.Error(), "scope window remaining") {
+			t.Fatalf("expected pre-start window error, got %v", err)
+		}
+		if runner.startCalled {
+			t.Fatal("expected Start not to be called when window shrank below scaled timeout")
+		}
+		if runner.removeCalled.Load() != 1 || sb.teardownCalled.Load() != 1 {
+			t.Fatalf("expected container remove and sandbox teardown, got remove=%d teardown=%d", runner.removeCalled.Load(), sb.teardownCalled.Load())
+		}
+	})
+
+	t.Run("sufficient_window_succeeds", func(t *testing.T) {
+		sb := &mockSandbox{}
+		runner := &preStartWindowRunner{mockRunner: &mockRunner{waitResult: ContainerResult{ExitCode: 0}}}
+		ctrl := NewJobController(sb, runner, loader, 18080)
+		ctrl.nowFn = func() time.Time { return now }
+		ctrl.inspectImageID = func(_ context.Context, _ string) (string, error) { return m.ImageDigest + "\n", nil }
+		_ = ctrl.Start(context.Background())
+
+		scope := testTLSScope()
+		scope.Limits.MaxRPS = 5 // scaled = 310s
+		scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+		scope.Limits.Window.End = now.Add(400 * time.Second).Format(time.RFC3339)
+
+		if _, err := ctrl.RunJob(context.Background(), makeJob("win-ok"), scope); err != nil {
+			t.Fatalf("expected sufficient window to succeed, got %v", err)
+		}
+		if !runner.startCalled {
+			t.Fatal("expected Start to be called")
+		}
+	})
+}
+
+func TestControllerClearProxyRejectsActiveJob(t *testing.T) {
+	ctrl := NewJobController(&mockSandbox{}, &mockRunner{}, NewManifestLoader("../tools"), 18080)
+	_ = ctrl.SetProxyTrafficMonitor(&fakeProxyTrafficMonitor{})
+	_ = ctrl.SetProxyCACertPEM(testProxyCACertPEM(t))
+	if err := ctrl.ClearProxy(); err != nil {
+		t.Fatalf("ClearProxy when idle: %v", err)
+	}
+	ctrl.mu.Lock()
+	ctrl.activeID = "active-job"
+	ctrl.mu.Unlock()
+	if err := ctrl.ClearProxy(); err == nil || !strings.Contains(err.Error(), "active") {
+		t.Fatalf("expected active-job error from ClearProxy, got %v", err)
+	}
+}

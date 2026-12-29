@@ -6,7 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	"net/netip"
 	"regexp"
+	"strings"
+	"time"
 )
 
 var validDigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
@@ -99,6 +103,84 @@ func (s ScopeRecord) SHA256() (string, error) {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// Validate checks ScopeRecord structural and security-limit invariants.
+func (s ScopeRecord) Validate() error {
+	if s.Version != "1.0.0" {
+		return fmt.Errorf("unsupported scope version %q (want 1.0.0)", s.Version)
+	}
+	if strings.TrimSpace(s.EngagementID) == "" {
+		return fmt.Errorf("engagement_id is required")
+	}
+	if len(s.TiersAllowed) == 0 {
+		return fmt.Errorf("tiers_allowed must not be empty")
+	}
+	for _, t := range s.TiersAllowed {
+		switch t {
+		case TierPassive, TierSafeActive, TierIntrusive:
+		default:
+			return fmt.Errorf("invalid tier %q", t)
+		}
+	}
+	if s.InScope.WildcardPolicy != "" && s.InScope.WildcardPolicy != "queue_for_admin" && s.InScope.WildcardPolicy != "auto_include" {
+		return fmt.Errorf("invalid wildcard_policy %q", s.InScope.WildcardPolicy)
+	}
+	for _, h := range s.InScope.Hosts {
+		if strings.TrimSpace(h) == "" {
+			return fmt.Errorf("in_scope.hosts must not contain empty entries")
+		}
+	}
+	for _, w := range s.InScope.Wildcards {
+		if !strings.HasPrefix(w, "*.") || len(w) <= 2 {
+			return fmt.Errorf("invalid wildcard %q (must start with '*.')", w)
+		}
+	}
+	if math.IsNaN(s.Limits.MaxRPS) || math.IsInf(s.Limits.MaxRPS, 0) || s.Limits.MaxRPS <= 0 {
+		return fmt.Errorf("limits.max_rps must be > 0, got %v", s.Limits.MaxRPS)
+	}
+	if s.Limits.MaxQueueDepth <= 0 {
+		return fmt.Errorf("limits.max_queue_depth must be > 0, got %d", s.Limits.MaxQueueDepth)
+	}
+	if s.Limits.MaxWaitMS <= 0 {
+		return fmt.Errorf("limits.max_wait_ms must be > 0, got %d", s.Limits.MaxWaitMS)
+	}
+	if strings.TrimSpace(s.Limits.Window.TZ) == "" {
+		return fmt.Errorf("limits.window.tz is required")
+	}
+	start, err := time.Parse(time.RFC3339, s.Limits.Window.Start)
+	if err != nil {
+		return fmt.Errorf("invalid limits.window.start: %w", err)
+	}
+	end, err := time.Parse(time.RFC3339, s.Limits.Window.End)
+	if err != nil {
+		return fmt.Errorf("invalid limits.window.end: %w", err)
+	}
+	if !start.Before(end) {
+		return fmt.Errorf("limits.window.start (%s) must be before end (%s)", s.Limits.Window.Start, s.Limits.Window.End)
+	}
+	if len(s.InScope.IPVersions) == 0 {
+		return fmt.Errorf("in_scope.ip_versions must not be empty")
+	}
+	for _, v := range s.InScope.IPVersions {
+		if v != 4 && v != 6 {
+			return fmt.Errorf("invalid ip_version %d (want 4 or 6)", v)
+		}
+	}
+	for _, p := range s.InScope.Ports {
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("invalid in_scope port %d", p)
+		}
+	}
+	for _, c := range s.InScope.CIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(c)); err != nil {
+			return fmt.Errorf("invalid in_scope cidr %q: %w", c, err)
+		}
+	}
+	if _, err := s.SHA256(); err != nil {
+		return err
+	}
+	return nil
 }
 
 type ToolManifest struct {

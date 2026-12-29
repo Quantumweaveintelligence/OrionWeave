@@ -163,6 +163,33 @@ func (c *JobController) SetProxyCACertPEM(certPEM []byte) error {
 	return nil
 }
 
+// ClearProxy removes the per-job proxy traffic monitor, CA certificate, and port between jobs.
+func (c *JobController) ClearProxy() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activeID != "" {
+		return errors.New("cannot clear proxy while a job is active")
+	}
+	c.proxyTrafficMonitor = nil
+	c.proxyCACertPEM = nil
+	c.proxyPort = 0
+	return nil
+}
+
+// SetProxyPort updates the proxy listener port before RunJob when no job is active.
+func (c *JobController) SetProxyPort(port int) error {
+	if port <= 0 || port > 65535 {
+		return fmt.Errorf("invalid proxy port %d", port)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activeID != "" {
+		return errors.New("cannot change proxy port while a job is active")
+	}
+	c.proxyPort = port
+	return nil
+}
+
 // SetEvidenceStore attaches an EvidenceStore whose expired artifacts are purged at Start.
 func (c *JobController) SetEvidenceStore(store *EvidenceStore) {
 	c.mu.Lock()
@@ -495,6 +522,20 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		c.setState(JobStateFailed)
 		return nil, fmt.Errorf("window has already ended")
 	}
+	isPassthroughTLS := manifest.NeedsTLSPassthrough && !manifest.SpeaksHTTP
+	jobTimeout := time.Duration(manifest.TimeoutSec) * time.Second
+	if isPassthroughTLS {
+		scaled, terr := scaledPassthroughTimeout(manifest, scope.Limits.MaxRPS)
+		if terr != nil {
+			c.setState(JobStateFailed)
+			return nil, terr
+		}
+		jobTimeout = scaled
+		if remaining < jobTimeout {
+			c.setState(JobStateFailed)
+			return nil, fmt.Errorf("scope window remaining (%v) is shorter than scaled passthrough timeout (%v) for %s", remaining.Round(time.Second), jobTimeout, manifest.Name)
+		}
+	}
 
 	c.mu.Lock()
 	jobAborted := c.aborted
@@ -637,15 +678,6 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 	} else if manifest.Name == "screenshot" {
 		tmpfsSize = "512m"
 	}
-	jobTimeout := time.Duration(manifest.TimeoutSec) * time.Second
-	if manifest.NeedsTLSPassthrough && !manifest.SpeaksHTTP {
-		scaled, terr := scaledPassthroughTimeout(manifest, scope.Limits.MaxRPS)
-		if terr != nil {
-			c.setState(JobStateFailed)
-			return nil, terr
-		}
-		jobTimeout = scaled
-	}
 	spec := ContainerSpec{
 		Image:          verifiedImage,
 		Command:        argv,
@@ -687,6 +719,24 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer rmCancel()
 		return c.runner.Remove(rmCtx, containerID)
+	}
+
+	// Re-check remaining scope window just before starting container.
+	remainingNow := time.Until(windowEnd)
+	if c.nowFn != nil {
+		remainingNow = windowEnd.Sub(c.nowFn())
+	}
+	if remainingNow <= 0 || (isPassthroughTLS && remainingNow < jobTimeout) {
+		rmErr := removeContainer()
+		if rmErr != nil {
+			removeFailed = true
+		}
+		c.setState(JobStateFailed)
+		winErr := fmt.Errorf("scope window remaining (%v) is shorter than scaled passthrough timeout (%v) for %s", remainingNow.Round(time.Second), jobTimeout, manifest.Name)
+		if remainingNow <= 0 {
+			winErr = fmt.Errorf("window ended before container start")
+		}
+		return nil, errors.Join(winErr, rmErr)
 	}
 
 	if err := c.runner.Start(runCtx, containerID); err != nil {
