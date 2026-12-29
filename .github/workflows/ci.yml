@@ -271,7 +271,7 @@ jobs:
           TMP_TPL=$(mktemp -d)
           trap 'rm -rf "$TMP_TPL"; docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
           docker cp "$CID:/home/orion/nuclei-templates" "$TMP_TPL/templates"
-          docker run --rm -v "$(pwd)/tools/nuclei/curate_templates.py:/audit.py:ro" -v "$TMP_TPL/templates:/templates:ro" python:3.12-alpine@sha256:7e8fa302a22b218fe786f6ec9eb7c04398282d58c6b95cc43147aad869d295b5 sh -c 'pip install -q --no-cache-dir PyYAML==6.0.2 && python3 /audit.py --audit-dir /templates --verify-sha256 /templates/sha256sums.txt'
+          docker run --rm -v "$(pwd)/tools/nuclei/curate_templates.py:/audit.py:ro" -v "$TMP_TPL/templates:/templates:ro" python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc sh -c 'pip install -q --no-cache-dir PyYAML==6.0.2 && python3 /audit.py --audit-dir /templates --verify-sha256 /templates/sha256sums.txt'
           docker run --rm --network=none --read-only --tmpfs /tmp orionweave/nuclei:3.11.1 -type=http -exclude-type=code,dns,file,headless,javascript,ssl,tcp,websocket,whois,workflow -tags=cve,misconfig,exposure,tech -exclude-tags=dos,fuzz,intrusive -severity=info,low,medium,high,critical -ni -duc -validate
 
           # Ephemeral CI-only runner pin: BuildKit .Id is not reproducible across
