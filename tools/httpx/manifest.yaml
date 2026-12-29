@@ -1,8 +1,8 @@
 name: httpx
-version: "1.6.10"
+version: "1.13.1"
 image: "projectdiscovery/httpx"
 # Pinned digest from `docker inspect --format='{{index .RepoDigests 0}}' projectdiscovery/httpx:v1.6.10`
-image_digest: "sha256:2d5b7a7d8bb4e590da4ad1a1674f9b95db5ab6f69b605d123df7e210ea91a64b"  # source-tag: v1.6.10
+image_digest: "sha256:2dece1996bc88c191c0ec179c9fb4c8d04e3df5abb69584ee13a907ff0200360"  # source-tag: v1.13.1
 command_template:
   - "-json"
   - "-silent"

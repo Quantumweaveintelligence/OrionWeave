@@ -1,8 +1,8 @@
 name: katana
-version: "1.8.0"
+version: "1.9.0"
 image: "projectdiscovery/katana"
 # Unpinned placeholder: run .github/workflows/pin-images.yml (workflow_dispatch) to resolve real sha256 digest.
-image_digest: "sha256:20c42a63b71f0c2e95cb02d973e8887e70ad65ea9cb818183f163143275e746c"  # source-tag: v1.8.0
+image_digest: "sha256:5ef26e3fe506130acd818f098e63c4b295b399af501df29a9509d5c872b5e456"  # source-tag: v1.9.0
 command_template:
   - "-silent"
   - "-jsonl"

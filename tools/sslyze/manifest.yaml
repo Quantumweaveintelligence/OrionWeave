@@ -1,5 +1,5 @@
 name: sslyze
-version: "7.0.1"
+version: "7.1.0"
 image: "orionweave/sslyze"
 image_digest: "sha256:9aa68353e8a8ae14b460f21c5b5508da8b71e3283746c592db828fbf9d080081"  # source-tag: 7.0.1
 # Tiering rationale (safe-active):

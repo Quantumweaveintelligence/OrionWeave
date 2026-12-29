@@ -1,4 +1,4 @@
-# Verified wheel hashes for sslyze==7.0.1 on linux/amd64 Python 3.12 (cp312 manylinux)
+# Verified wheel hashes for sslyze==7.1.0 on linux/amd64 Python 3.12 (cp312 manylinux)
 annotated-types==0.8.0 \
     --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
 cffi==2.1.1 \
@@ -15,8 +15,8 @@ pydantic==2.14.4 \
     --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc
 pydantic_core==2.50.5 \
     --hash=sha256:470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d
-sslyze==7.0.1 \
-    --hash=sha256:f1834d4d042c87746adaa350884c1fc4ce76ff1541c9c19f0b475ebef80ed0e4
+sslyze==7.1.0 \
+    --hash=sha256:9cc41a5fbd7a215a3b5432b9f676c784d767ea028c7706b55636514dcd6091de
 tls_parser==2.0.2 \
     --hash=sha256:67621c6afa721c7afdb9c50d3c38119f22c9c1b93823af27e05a78e3a6fd0e5e
 typing-extensions==4.16.0 \

@@ -8,7 +8,7 @@ set -euo pipefail
 RUNTIME="${DOCKER_RUNTIME:-runsc}"
 REQUIRE_GVISOR="${REQUIRE_GVISOR:-false}"
 SKIP_PLAYWRIGHT="${SKIP_PLAYWRIGHT:-false}"
-HTTPX_IMAGE="${HTTPX_IMAGE:-orionweave/httpx:1.6.10}"
+HTTPX_IMAGE="${HTTPX_IMAGE:-orionweave/httpx:1.13.1}"
 PLAYWRIGHT_IMAGE="${PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.49.0-noble}"
 
 echo "[1/3] Checking sandbox runtime (${RUNTIME})..."
