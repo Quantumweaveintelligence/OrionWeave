@@ -2,7 +2,8 @@
 # source-tag: v3.11.1
 # templates-commit: e7a2f7f0267cc447568b0463bf398a85685e6793 (v10.5.4)
 
-FROM python:3.12-alpine@sha256:7e8fa302a22b218fe786f6ec9eb7c04398282d58c6b95cc43147aad869d295b5 AS template-curator
+# source-tag: 3.12-alpine
+FROM python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc AS template-curator
 
 ARG TEMPLATES_COMMIT=e7a2f7f0267cc447568b0463bf398a85685e6793
 RUN apk add --no-cache git && pip install --no-cache-dir PyYAML==6.0.2
@@ -20,7 +21,8 @@ RUN git init /build/src \
  && python3 /build/curate_templates.py --src /build/src --dst /build/curated \
  && python3 /build/curate_templates.py --audit-dir /build/curated --verify-sha256 /build/curated/sha256sums.txt
 
-FROM projectdiscovery/nuclei:v3.11.1@sha256:9fd705284ac4b5f721fa1e23bf366f26e985cd4ec65927fe9a53cb3fcb0417a6
+# source-tag: v3.11.1
+FROM projectdiscovery/nuclei:v3.11.1@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb
 
 RUN adduser -D -u 10001 orion \
  && mkdir -p /etc/orionweave /home/orion/nuclei-templates /home/orion/.config/nuclei /work \
