@@ -2249,3 +2249,263 @@ func TestProxyPassthroughTwoProxiesSharedLimiterOverlap(t *testing.T) {
 		t.Fatalf("unshared control: expected rolling 1s peak > 6 without SharedTargetLimiter, got %d", unsharedPeak)
 	}
 }
+
+func TestProxyPassthroughSSLv2AndSSLv3StubRelay(t *testing.T) {
+	regoBytes, err := os.ReadFile(filepath.Clean("../policy/scope.rego"))
+	if err != nil {
+		t.Fatalf("read policy: %v", err)
+	}
+	regoSource := string(regoBytes)
+
+	newPassthroughProxy := func(t *testing.T, allowedPort int) *TransparentProxy {
+		t.Helper()
+		now := time.Now().UTC()
+		scope := contracts.ScopeRecord{
+			Version:      "1.0.0",
+			EngagementID: "eng-sslv23",
+			InScope: contracts.InScope{
+				Hosts:          []string{"127.0.0.1"},
+				CIDRs:          []string{"127.0.0.1/32"},
+				Ports:          []int{allowedPort},
+				IPVersions:     []int{4},
+				WildcardPolicy: "queue_for_admin",
+			},
+			OutOfScope:   contracts.OutOfScope{Hosts: []string{}, Paths: []string{}, DangerousURLs: []string{}, MethodsBlocked: []string{}},
+			TiersAllowed: []contracts.Tier{contracts.TierSafeActive},
+			Limits: contracts.ScopeLimits{
+				MaxRPS:        20,
+				MaxQueueDepth: 16,
+				MaxWaitMS:     2000,
+				Window: contracts.ScopeWindow{
+					TZ:    "UTC",
+					Start: now.Add(-time.Minute).Format(time.RFC3339),
+					End:   now.Add(10 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		}
+		tp, err := NewTransparentProxy(context.Background(), Config{
+			JobID:       "job-sslv23",
+			Tier:        contracts.TierSafeActive,
+			Scope:       scope,
+			PinnedDNS:   map[string][]string{"127.0.0.1": {"127.0.0.1"}},
+			RegoSource:  regoSource,
+			Passthrough: true,
+		})
+		if err != nil {
+			t.Fatalf("NewTransparentProxy: %v", err)
+		}
+		return tp
+	}
+
+	// Exact wire-format SSLv2 and SSLv3 ClientHello/ServerHello fixtures:
+	// - SSLv2 ClientHello: 2-byte header (0x80 0x10 = 16B payload) + 16B body = 18B.
+	// - SSLv2 ServerHello: 2-byte header (0x80 0x0b = 11B payload) + 11B body = 13B.
+	// - SSLv3 ClientHello: 5-byte record (0x16 0x03 0x00 0x00 0x2d = 45B) + 4B hs (0x01 0x00 0x00 0x29 = 41B) + 41B body = 50B.
+	// - SSLv3 ServerHello: 5-byte record (0x16 0x03 0x00 0x00 0x2a = 42B) + 4B hs (0x02 0x00 0x00 0x26 = 38B) + 38B body = 47B.
+	sslv2ClientHello := []byte{
+		0x80, 0x10,
+		0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04,
+		0x07, 0x00, 0xc0,
+		0x01, 0x02, 0x03, 0x04,
+	}
+	sslv2ServerHello := []byte{
+		0x80, 0x0b,
+		0x04, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+	sslv3ClientHello := []byte{
+		0x16, 0x03, 0x00, 0x00, 0x2d,
+		0x01, 0x00, 0x00, 0x29,
+		0x03, 0x00,
+		0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+		0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+		0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67,
+		0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f,
+		0x00, 0x00, 0x02, 0x00, 0x2f, 0x01, 0x00,
+	}
+	sslv3ServerHello := []byte{
+		0x16, 0x03, 0x00, 0x00, 0x2a,
+		0x02, 0x00, 0x00, 0x26,
+		0x03, 0x00,
+		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+		0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+		0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+		0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+		0x00, 0x00, 0x2f, 0x00,
+	}
+
+	cases := []struct {
+		name        string
+		clientHello []byte
+		serverHello []byte
+		splitWrites bool
+	}{
+		{
+			name:        "sslv2_passthrough_relay",
+			clientHello: sslv2ClientHello,
+			serverHello: sslv2ServerHello,
+		},
+		{
+			name:        "sslv2_split_write_relay",
+			clientHello: sslv2ClientHello,
+			serverHello: sslv2ServerHello,
+			splitWrites: true,
+		},
+		{
+			name:        "sslv3_passthrough_relay",
+			clientHello: sslv3ClientHello,
+			serverHello: sslv3ServerHello,
+		},
+		{
+			name:        "sslv3_split_write_relay",
+			clientHello: sslv3ClientHello,
+			serverHello: sslv3ServerHello,
+			splitWrites: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stubLn, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen stub: %v", err)
+			}
+			defer stubLn.Close()
+			stubPort := stubLn.Addr().(*net.TCPAddr).Port
+
+			stubGot := make(chan []byte, 1)
+			stubErr := make(chan error, 1)
+			go func() {
+				c, aerr := stubLn.Accept()
+				if aerr != nil {
+					stubErr <- aerr
+					return
+				}
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				buf := make([]byte, len(tc.clientHello))
+				if _, rerr := io.ReadFull(c, buf); rerr != nil {
+					stubErr <- rerr
+					return
+				}
+				stubGot <- buf
+				if _, werr := c.Write(tc.serverHello); werr != nil {
+					stubErr <- werr
+					return
+				}
+			}()
+
+			tp := newPassthroughProxy(t, stubPort)
+			defer tp.Abort()
+
+			cliConn, srvConn := net.Pipe()
+			defer cliConn.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tp.ServeTransparentTLS(srvConn, "127.0.0.1", stubPort)
+			}()
+
+			_ = cliConn.SetDeadline(time.Now().Add(3 * time.Second))
+			if tc.splitWrites {
+				if _, err := cliConn.Write(tc.clientHello[:1]); err != nil {
+					t.Fatalf("client write part 1: %v", err)
+				}
+				time.Sleep(5 * time.Millisecond)
+				if _, err := cliConn.Write(tc.clientHello[1:5]); err != nil {
+					t.Fatalf("client write part 2: %v", err)
+				}
+				time.Sleep(5 * time.Millisecond)
+				if _, err := cliConn.Write(tc.clientHello[5:]); err != nil {
+					t.Fatalf("client write part 3: %v", err)
+				}
+			} else {
+				if _, err := cliConn.Write(tc.clientHello); err != nil {
+					t.Fatalf("client write: %v", err)
+				}
+			}
+			gotServerHello := make([]byte, len(tc.serverHello))
+			if _, err := io.ReadFull(cliConn, gotServerHello); err != nil {
+				t.Fatalf("client read ServerHello: %v", err)
+			}
+			_ = cliConn.Close()
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("ServeTransparentTLS did not return after client close")
+			}
+
+			select {
+			case sErr := <-stubErr:
+				t.Fatalf("stub error: %v", sErr)
+			case gotClientHello := <-stubGot:
+				if !bytes.Equal(gotClientHello, tc.clientHello) {
+					t.Fatalf("stub ClientHello mismatch: got %x, want %x", gotClientHello, tc.clientHello)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for stub ClientHello")
+			}
+
+			if !bytes.Equal(gotServerHello, tc.serverHello) {
+				t.Fatalf("client ServerHello mismatch: got %x, want %x", gotServerHello, tc.serverHello)
+			}
+			stats := tp.TrafficStats()
+			if stats.PassthroughConnections != 1 || stats.PassthroughRejections != 0 {
+				t.Fatalf("unexpected passthrough stats: %+v", stats)
+			}
+		})
+	}
+
+	t.Run("sslv3_out_of_scope_port_blocked", func(t *testing.T) {
+		stubLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen stub: %v", err)
+		}
+		defer stubLn.Close()
+		stubPort := stubLn.Addr().(*net.TCPAddr).Port
+
+		accepted := make(chan struct{}, 1)
+		go func() {
+			c, aerr := stubLn.Accept()
+			if aerr == nil {
+				_ = c.Close()
+				accepted <- struct{}{}
+			}
+		}()
+
+		// Scope only permits port 443, not stubPort.
+		tp := newPassthroughProxy(t, 443)
+		defer tp.Abort()
+
+		cliConn, srvConn := net.Pipe()
+		defer cliConn.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tp.ServeTransparentTLS(srvConn, "127.0.0.1", stubPort)
+		}()
+
+		_ = cliConn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = cliConn.Write(sslv3ClientHello)
+		buf := make([]byte, 8)
+		n, rerr := cliConn.Read(buf)
+		if n != 0 || rerr == nil || errors.Is(rerr, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected immediate EOF/close on blocked port, got n=%d err=%v", n, rerr)
+		}
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeTransparentTLS did not return on blocked port")
+		}
+		select {
+		case <-accepted:
+			t.Fatal("out-of-scope stub should not have received any connection")
+		default:
+		}
+		stats := tp.TrafficStats()
+		if stats.PassthroughRejections != 1 {
+			t.Fatalf("expected PassthroughRejections == 1, got %+v", stats)
+		}
+	})
+}
