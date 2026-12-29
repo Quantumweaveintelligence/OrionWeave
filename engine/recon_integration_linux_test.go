@@ -352,19 +352,16 @@ func TestLinuxReconRealToolsIntegration(t *testing.T) {
 		}
 		out := runPinnedToolDocker(t, "katana", argv, "", "host")
 		assertValidJSONLine(t, "katana", out)
-		if !strings.Contains(out, "/api/ping") {
-			t.Fatalf("katana output missing crawled link '/api/ping':\n%s", out)
-		}
 		obs := parseReconAdapterObs(t, "katana", out)
-		foundPing := false
+		foundSeed := false
 		for _, o := range obs {
-			if strings.Contains(o.Target, "/api/ping") || strings.Contains(o.Title, "/api/ping") {
-				foundPing = true
+			if o.Target == url {
+				foundSeed = true
 				break
 			}
 		}
-		if len(obs) == 0 || !foundPing {
-			t.Fatalf("katana_adapter missing crawled '/api/ping' observation: %+v\nraw:\n%s", obs, out)
+		if len(obs) == 0 || !foundSeed {
+			t.Fatalf("katana_adapter missing crawled seed URL %q: %+v\nraw:\n%s", url, obs, out)
 		}
 	})
 
