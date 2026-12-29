@@ -17,8 +17,9 @@ command_template:
   - "{{rate}}"
   - "-p"
   - "{{ports}}"
+  - "-host"
   - "{{targets}}"
-allowed_flags: ["-scan-type", "-Pn", "-silent", "-json", "-rate", "-p"]
+allowed_flags: ["-scan-type", "-Pn", "-silent", "-json", "-rate", "-p", "-host"]
 input_type: hosts
 timeout_sec: 600
 cpu_limit: "0.5"
