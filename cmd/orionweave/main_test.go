@@ -283,6 +283,136 @@ func TestCLIScanRunnerValidationAndFailureHandling(t *testing.T) {
 	}
 }
 
+type localAddrConn struct {
+	net.Conn
+	localAddr net.Addr
+}
+
+func (c *localAddrConn) LocalAddr() net.Addr { return c.localAddr }
+
+type fakeConnListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+}
+
+func (l *fakeConnListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *fakeConnListener) Close() error {
+	select {
+	case <-l.closed:
+	default:
+		close(l.closed)
+	}
+	return nil
+}
+
+func (l *fakeConnListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080} }
+
+func TestProxyListenerRejectsNonGatewayAndKeepsAccepting(t *testing.T) {
+	var hitCount int
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hitCount++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	upURL := strings.TrimPrefix(upstream.URL, "http://")
+	hostPort := strings.Split(upURL, ":")
+	var upPort int
+	_, _ = fmt.Sscanf(hostPort[1], "%d", &upPort)
+
+	scope := contracts.ScopeRecord{
+		Version:      "1.0.0",
+		EngagementID: "eng-gw-test",
+		InScope:      contracts.InScope{Hosts: []string{"127.0.0.1"}, Ports: []int{upPort}, IPVersions: []int{4}, WildcardPolicy: "queue_for_admin"},
+		OutOfScope:   contracts.OutOfScope{Hosts: []string{}, Paths: []string{}, DangerousURLs: []string{}, MethodsBlocked: []string{}},
+		TiersAllowed: []contracts.Tier{contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS: 10, MaxQueueDepth: 8, MaxWaitMS: 1000,
+			Window: contracts.ScopeWindow{TZ: "UTC", Start: time.Now().UTC().Add(-time.Minute).Format(time.RFC3339), End: time.Now().UTC().Add(time.Minute).Format(time.RFC3339)},
+		},
+	}
+
+	regoBytes, err := os.ReadFile(filepath.Clean("../../policy/scope.rego"))
+	if err != nil {
+		t.Fatalf("read policy: %v", err)
+	}
+	tp, err := proxy.NewTransparentProxy(context.Background(), proxy.Config{
+		JobID:      "gw-test",
+		Tier:       contracts.TierSafeActive,
+		Scope:      scope,
+		PinnedDNS:  map[string][]string{"127.0.0.1": {"127.0.0.1"}},
+		RegoSource: string(regoBytes),
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy: %v", err)
+	}
+	defer tp.Abort()
+
+	gatewayIP := netip.MustParseAddr("127.0.0.1")
+	ln := &fakeConnListener{
+		conns:  make(chan net.Conn, 2),
+		closed: make(chan struct{}),
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go handleAcceptedConn(c, gatewayIP, tp, "127.0.0.1", upPort, false)
+		}
+	}()
+
+	// 1. Rejected non-gateway connection: LocalAddr is 10.0.0.1, not 127.0.0.1.
+	badClient, badServer := net.Pipe()
+	ln.conns <- &localAddrConn{Conn: badServer, localAddr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 8080}}
+	_ = badClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	_, rerr := badClient.Read(buf)
+	_ = badClient.Close()
+	if rerr == nil || errors.Is(rerr, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected rejected non-gateway connection to be closed immediately (EOF), got err=%v", rerr)
+	}
+
+	// 2. Subsequent gateway connection must still be accepted and served.
+	goodClient, goodServer := net.Pipe()
+	ln.conns <- &localAddrConn{Conn: goodServer, localAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080}}
+	req, _ := http.NewRequest(http.MethodGet, upstream.URL+"/", nil)
+	req.Host = upURL
+	req.Close = true
+	go func() {
+		_ = req.Write(goodClient)
+	}()
+	_ = goodClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	respBytes, gerr := io.ReadAll(goodClient)
+	_ = goodClient.Close()
+	if gerr != nil {
+		t.Fatalf("expected clean read on second connection after rejection, err=%v body=%q", gerr, string(respBytes))
+	}
+	if !strings.Contains(string(respBytes), "200 OK") {
+		t.Fatalf("expected 200 OK on second connection, got %q", string(respBytes))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hitCount != 1 {
+		t.Fatalf("expected upstream hitCount == 1 (only second conn served), got %d", hitCount)
+	}
+}
+
 func writeTestManifest(t *testing.T, dir, name, inputType string, speaksHTTP bool) {
 	t.Helper()
 	sub := filepath.Join(dir, name)

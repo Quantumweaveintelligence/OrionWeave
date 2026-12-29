@@ -17,13 +17,7 @@ func startProxyListenerLoop(ctx context.Context, rawLn net.Listener, gatewayIP n
 		return nil, err
 	}
 	go odl.ServeAcceptLoop(ctx, func(conn *engine.OrigDstConn) {
-		if tcpAddr, ok := conn.Conn.LocalAddr().(*net.TCPAddr); ok {
-			if addr, aok := netip.AddrFromSlice(tcpAddr.IP); !aok || addr.Unmap() != gatewayIP {
-				_ = conn.Conn.Close()
-				return
-			}
-		}
-		serveProxyConn(conn.Conn, tp, conn.OrigIP.String(), conn.OrigPort, passthrough)
+		handleAcceptedConn(conn.Conn, gatewayIP, tp, conn.OrigIP.String(), conn.OrigPort, passthrough)
 	})
 	return odl.Close, nil
 }

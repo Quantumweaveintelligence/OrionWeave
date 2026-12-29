@@ -168,7 +168,7 @@ func TestLinuxCLIScanRunnerRealSandbox(t *testing.T) {
 	}
 	gap := time.Duration((hits[1].TS - hits[0].TS) * float64(time.Second))
 	t.Logf("CLI E2E timing: total=%v cross_job_gap=%v", totalElapsed, gap)
-	if gap < 15*time.Second {
-		t.Fatalf("expected cross-job gap >= 15s with SharedTargetLimiter at MaxRPS=0.05 (20s), got %v", gap)
+	if gap < 19*time.Second {
+		t.Fatalf("expected cross-job gap >= 19s with SharedTargetLimiter at MaxRPS=0.05 (20s), got %v", gap)
 	}
 }
