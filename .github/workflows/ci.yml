@@ -50,7 +50,7 @@ jobs:
 
   linux-spikes:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install nftables, conntrack, and pinned gVisor runsc
