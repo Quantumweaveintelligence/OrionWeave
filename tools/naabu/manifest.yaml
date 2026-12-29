@@ -7,7 +7,6 @@ image_digest: "sha256:03f64a9708841df1faa84d91644836212df54f17fa684c6362dbb87a6f
 # Targets passed as positional args after -- by the command builder.
 # -rate is requests/sec for connect scans. nft ct state new limit set 10-20% above this.
 command_template:
-  - "naabu"
   - "-scan-type"
   - "c"
   - "-Pn"

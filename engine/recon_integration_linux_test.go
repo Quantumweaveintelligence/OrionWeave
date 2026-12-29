@@ -364,7 +364,7 @@ func TestLinuxReconRealToolsIntegration(t *testing.T) {
 			}
 		}
 		if len(obs) == 0 || !foundPing {
-			t.Fatalf("katana_adapter missing crawled '/api/ping' observation: %+v", obs)
+			t.Fatalf("katana_adapter missing crawled '/api/ping' observation: %+v\nraw:\n%s", obs, out)
 		}
 	})
 
