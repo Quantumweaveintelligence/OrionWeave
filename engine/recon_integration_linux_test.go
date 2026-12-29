@@ -333,6 +333,10 @@ func TestLinuxReconRealToolsIntegration(t *testing.T) {
 		if labHits.Load() == 0 {
 			t.Fatal("lab HTTP server received 0 hits from httpx")
 		}
+		obs := parseReconAdapterObs(t, "httpx", out)
+		if len(obs) == 0 || !strings.Contains(obs[0].Target, fmt.Sprintf(":%d", httpPort)) {
+			t.Fatalf("httpx_adapter parsed unexpected observations: %+v", obs)
+		}
 	})
 
 	// 2. katana (real pinned image + BuildURLArgv)
@@ -350,6 +354,17 @@ func TestLinuxReconRealToolsIntegration(t *testing.T) {
 		assertValidJSONLine(t, "katana", out)
 		if !strings.Contains(out, "/api/ping") {
 			t.Fatalf("katana output missing crawled link '/api/ping':\n%s", out)
+		}
+		obs := parseReconAdapterObs(t, "katana", out)
+		foundPing := false
+		for _, o := range obs {
+			if strings.Contains(o.Target, "/api/ping") || strings.Contains(o.Title, "/api/ping") {
+				foundPing = true
+				break
+			}
+		}
+		if len(obs) == 0 || !foundPing {
+			t.Fatalf("katana_adapter missing crawled '/api/ping' observation: %+v", obs)
 		}
 	})
 
@@ -387,6 +402,10 @@ func TestLinuxReconRealToolsIntegration(t *testing.T) {
 		if !strings.Contains(out, "93.184.216.34") {
 			t.Fatalf("dnsx output missing resolved A record '93.184.216.34':\n%s", out)
 		}
+		obs := parseReconAdapterObs(t, "dnsx", out)
+		if len(obs) == 0 || !strings.Contains(obs[0].Title+fmt.Sprint(obs[0].Metadata), "93.184.216.34") {
+			t.Fatalf("dnsx_adapter missing resolved A record '93.184.216.34': %+v", obs)
+		}
 	})
 
 	// 5. cdncheck (real pinned image + BuildArgv with -i, offline)
@@ -405,6 +424,62 @@ func TestLinuxReconRealToolsIntegration(t *testing.T) {
 			t.Fatalf("cdncheck output missing expected provider 'cloudflare':\n%s", out)
 		}
 	})
+
+	// 6. naabu (real pinned image, TCP connect scan against lab HTTP port + adapter parse)
+	t.Run("naabu", func(t *testing.T) {
+		m, err := loader.Load("naabu")
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv, err := BuildArgv(m, []netip.Addr{netip.MustParseAddr("127.0.0.1")}, []uint16{uint16(httpPort)}, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := runPinnedToolDocker(t, "naabu", argv, "", "host")
+		assertValidJSONLine(t, "naabu", out)
+		obs := parseReconAdapterObs(t, "naabu", out)
+		wantPort := fmt.Sprintf("127.0.0.1:%d", httpPort)
+		foundPort := false
+		for _, o := range obs {
+			if strings.Contains(o.Target, wantPort) || strings.Contains(o.Title, wantPort) {
+				foundPort = true
+				break
+			}
+		}
+		if len(obs) == 0 || !foundPort {
+			t.Fatalf("naabu_adapter missing open port %q: %+v", wantPort, obs)
+		}
+	})
+}
+
+func parseReconAdapterObs(t *testing.T, tool string, rawOut string) []contracts.Observation {
+	t.Helper()
+	rawFile := filepath.Join(t.TempDir(), tool+".jsonl")
+	if err := os.WriteFile(rawFile, []byte(rawOut), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pyBin := os.Getenv("ORIONWEAVE_PYTHON")
+	if pyBin == "" {
+		pyBin = "python3"
+	}
+	script := fmt.Sprintf(
+		"import json, pathlib, sys; from orionweave_contracts.models import ScanJob; import %s_adapter as a; "+
+			"job = ScanJob(version='1.0.0', job_id='e2e-%s', engagement_id='eng-e2e', tool=%q, tier='safe-active', scope_sha256='0'*64, targets=['127.0.0.1']); "+
+			"obs = a.parse(pathlib.Path(sys.argv[1]), job); "+
+			"print(json.dumps([o.model_dump(mode='json') for o in obs]))",
+		tool, tool, tool,
+	)
+	cmd := exec.Command(pyBin, "-c", script, rawFile)
+	cmd.Env = append(os.Environ(), "PYTHONPATH=../contracts/python:../adapters")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s_adapter parse failed: %v\n%s", tool, err, string(out))
+	}
+	var obs []contracts.Observation
+	if err := json.Unmarshal(out, &obs); err != nil {
+		t.Fatalf("unmarshal %s_adapter output: %v\n%s", tool, err, string(out))
+	}
+	return obs
 }
 
 type labScopeGate struct {
@@ -1284,7 +1359,7 @@ func TestLinuxTLSToolsPassthroughIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		argv = append(argv, target)
-		out := runLocal(t, "orionweave/sslyze:7.0.1", toolRunTimeout(&m), argv...)
+		out := runLocal(t, m.Image+":"+m.Version, toolRunTimeout(&m), argv...)
 
 		var parsed struct {
 			ServerScanResults []struct {

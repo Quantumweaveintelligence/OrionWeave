@@ -1,5 +1,5 @@
-# source-tag: v1.2.1
-FROM projectdiscovery/dnsx:v1.2.1@sha256:cafa4d9797ffbd297c7d1be040abf50dbc3d5f084e0282c4be58afdad0dd8ece
+# source-tag: v1.2.2
+FROM projectdiscovery/dnsx:v1.2.2@sha256:8fced0bedf3655e06c9f1805f6277d60d4988a4b13209e24b3d7cde7baa656ec
 
 RUN adduser -D -u 10001 orion && mkdir -p /work && chown -R orion:orion /work
 

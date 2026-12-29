@@ -73,12 +73,12 @@ jobs:
       - name: Build Httpx, SSLyze, and testssl images & Run Spike 02 (gVisor runsc + Playwright)
         timeout-minutes: 8
         run: |
-          docker build -t orionweave/httpx:1.6.10 tools/httpx
-          docker build -t orionweave/sslyze:7.0.1 tools/sslyze
+          docker build -t orionweave/httpx:1.13.1 tools/httpx
+          docker build -t orionweave/sslyze:7.1.0 tools/sslyze
           docker build -t orionweave/testssl:3.2.5 tools/testssl
           docker build -t orionweave/screenshot:1.0.0 tools/screenshot
           if [ "${CI:-}" = "true" ]; then
-            printf '\nimage_id: "%s"\n' "$(docker image inspect --format '{{.Id}}' orionweave/sslyze:7.0.1)" >> tools/sslyze/manifest.yaml
+            printf '\nimage_id: "%s"\n' "$(docker image inspect --format '{{.Id}}' orionweave/sslyze:7.1.0)" >> tools/sslyze/manifest.yaml
             printf '\nimage_id: "%s"\n' "$(docker image inspect --format '{{.Id}}' orionweave/testssl:3.2.5)" >> tools/testssl/manifest.yaml
             printf '\nimage_id: "%s"\n' "$(docker image inspect --format '{{.Id}}' orionweave/screenshot:1.0.0)" >> tools/screenshot/manifest.yaml
           fi
