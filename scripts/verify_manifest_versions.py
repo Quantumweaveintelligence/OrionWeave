@@ -25,7 +25,10 @@ TOOL_VERSION_PROBES: dict[str, tuple[list[str], list[str]]] = {
     "subfinder": ([], ["-version"]),
     "testssl": ([], ["--version"]),
     "tlsx": ([], ["-version"]),
-    "zap": (["--entrypoint", "/zap/zap.sh"], ["-version"]),
+    "zap": (
+        ["--entrypoint", "/zap/zap.sh", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m"],
+        ["-dir", "/tmp/zap", "-version"],
+    ),
 }
 
 
