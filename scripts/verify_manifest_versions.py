@@ -25,10 +25,7 @@ TOOL_VERSION_PROBES: dict[str, tuple[list[str], list[str]]] = {
     "subfinder": ([], ["-version"]),
     "testssl": ([], ["--version"]),
     "tlsx": ([], ["-version"]),
-    "zap": (
-        ["--entrypoint", "/zap/zap.sh", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m"],
-        ["-dir", "/tmp/zap", "-version"],
-    ),
+    "zap": (["--entrypoint", "/zap/zap.sh"], ["-dir", "/tmp/zap", "-version"]),
 }
 
 
@@ -63,6 +60,12 @@ def probe_container_version(name: str, ref: str) -> str:
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=16m",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "XDG_CONFIG_HOME=/tmp/.config",
         *extra_docker,
         ref,
         *args,
