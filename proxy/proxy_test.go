@@ -2509,3 +2509,177 @@ func TestProxyPassthroughSSLv2AndSSLv3StubRelay(t *testing.T) {
 		}
 	})
 }
+
+func TestProxyOutOfScopeHostDeniedOnHTTPAndTLSPassthrough(t *testing.T) {
+	regoBytes, err := os.ReadFile(filepath.Clean("../policy/scope.rego"))
+	if err != nil {
+		t.Fatalf("read scope.rego: %v", err)
+	}
+	regoSource := string(regoBytes)
+
+	var httpHits atomic.Int32
+	httpUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer httpUpstream.Close()
+
+	httpPort := httpUpstream.Listener.Addr().(*net.TCPAddr).Port
+
+	tlsStubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tls stub: %v", err)
+	}
+	defer tlsStubLn.Close()
+	tlsPort := tlsStubLn.Addr().(*net.TCPAddr).Port
+
+	var tlsDials atomic.Int32
+	go func() {
+		for {
+			c, aerr := tlsStubLn.Accept()
+			if aerr != nil {
+				return
+			}
+			tlsDials.Add(1)
+			buf := make([]byte, 64)
+			_ = c.SetReadDeadline(time.Now().Add(time.Second))
+			n, _ := c.Read(buf)
+			if n > 0 {
+				_, _ = c.Write([]byte("TLS-STUB-OK"))
+			}
+			_ = c.Close()
+		}
+	}()
+
+	now := time.Now().UTC()
+	scope := contracts.ScopeRecord{
+		Version:      "1.0.0",
+		EngagementID: "eng-oos-host",
+		InScope: contracts.InScope{
+			Hosts:          []string{"api.example.com"},
+			Wildcards:      []string{"*.example.com"},
+			CIDRs:          []string{"127.0.0.1/32"},
+			Ports:          []int{httpPort, tlsPort},
+			IPVersions:     []int{4},
+			WildcardPolicy: "auto_include",
+		},
+		OutOfScope: contracts.OutOfScope{
+			Hosts:          []string{"excluded.example.com"},
+			Paths:          []string{},
+			DangerousURLs:  []string{},
+			MethodsBlocked: []string{},
+		},
+		TiersAllowed: []contracts.Tier{contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS:        20,
+			MaxQueueDepth: 16,
+			MaxWaitMS:     2000,
+			Window: contracts.ScopeWindow{
+				TZ:    "UTC",
+				Start: now.Add(-time.Minute).Format(time.RFC3339),
+				End:   now.Add(10 * time.Minute).Format(time.RFC3339),
+			},
+		},
+	}
+	pinnedDNS := map[string][]string{
+		"api.example.com":      {"127.0.0.1"},
+		"excluded.example.com": {"127.0.0.1"},
+	}
+
+	// 1. HTTP interception: excluded.example.com denied (403), sibling api.example.com allowed (200).
+	httpTP, err := NewTransparentProxy(context.Background(), Config{
+		JobID:      "job-oos-http",
+		Tier:       contracts.TierSafeActive,
+		Scope:      scope,
+		PinnedDNS:  pinnedDNS,
+		RegoSource: regoSource,
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy http: %v", err)
+	}
+	defer httpTP.Abort()
+
+	reqDenied := httptest.NewRequest(http.MethodGet, "http://excluded.example.com:"+strconv.Itoa(httpPort)+"/", nil)
+	recDenied := httptest.NewRecorder()
+	httpTP.HandleHTTP(recDenied, reqDenied, "127.0.0.1", httpPort, "")
+	if recDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for excluded.example.com on HTTP, got %d", recDenied.Code)
+	}
+	if httpHits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP upstream hits for excluded host, got %d", httpHits.Load())
+	}
+
+	reqAllowed := httptest.NewRequest(http.MethodGet, "http://api.example.com:"+strconv.Itoa(httpPort)+"/", nil)
+	recAllowed := httptest.NewRecorder()
+	httpTP.HandleHTTP(recAllowed, reqAllowed, "127.0.0.1", httpPort, "")
+	if recAllowed.Code != http.StatusOK || httpHits.Load() != 1 {
+		t.Fatalf("expected 200 and 1 hit for sibling api.example.com, got code=%d hits=%d", recAllowed.Code, httpHits.Load())
+	}
+
+	// 2. TLS passthrough: SNI excluded.example.com denied (PassthroughRejections=1, 0 dials),
+	//    sibling SNI api.example.com relayed to stub (1 dial).
+	tlsTP, err := NewTransparentProxy(context.Background(), Config{
+		JobID:       "job-oos-tls",
+		Tier:        contracts.TierSafeActive,
+		Scope:       scope,
+		PinnedDNS:   pinnedDNS,
+		RegoSource:  regoSource,
+		Passthrough: true,
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy tls: %v", err)
+	}
+	defer tlsTP.Abort()
+
+	buildTLSClientHelloWithSNI := func(sni string) []byte {
+		sniBytes := []byte(sni)
+		extLen := 5 + len(sniBytes)
+		exts := append([]byte{0x00, 0x00, byte(extLen >> 8), byte(extLen), byte((extLen - 2) >> 8), byte(extLen - 2), 0x00, byte(len(sniBytes) >> 8), byte(len(sniBytes))}, sniBytes...)
+		hsBody := []byte{0x03, 0x03}
+		hsBody = append(hsBody, make([]byte, 32)...)
+		hsBody = append(hsBody, 0x00, 0x00, 0x02, 0x00, 0x2f, 0x01, 0x00)
+		extTotal := 2 + len(exts) - 2
+		hsBody = append(hsBody, byte(extTotal>>8), byte(extTotal))
+		hsBody = append(hsBody, exts...)
+		hs := append([]byte{0x01, 0x00, byte(len(hsBody) >> 8), byte(len(hsBody))}, hsBody...)
+		return append([]byte{0x16, 0x03, 0x01, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+	}
+
+	c1, s1 := net.Pipe()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		tlsTP.ServeTransparentTLS(s1, "127.0.0.1", tlsPort)
+	}()
+	_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = c1.Write(buildTLSClientHelloWithSNI("excluded.example.com"))
+	_, _ = c1.Read(make([]byte, 8))
+	_ = c1.Close()
+	<-done1
+
+	if tlsDials.Load() != 0 || tlsTP.TrafficStats().PassthroughRejections != 1 {
+		t.Fatalf("expected 0 dials and 1 rejection for excluded.example.com, got dials=%d stats=%+v", tlsDials.Load(), tlsTP.TrafficStats())
+	}
+
+	c2, s2 := net.Pipe()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		tlsTP.ServeTransparentTLS(s2, "127.0.0.1", tlsPort)
+	}()
+	_ = c2.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c2.Write(buildTLSClientHelloWithSNI("api.example.com")); err != nil {
+		t.Fatalf("write allowed SNI hello: %v", err)
+	}
+	reply := make([]byte, len("TLS-STUB-OK"))
+	if _, err := io.ReadFull(c2, reply); err != nil {
+		t.Fatalf("read allowed SNI reply: %v", err)
+	}
+	_ = c2.Close()
+	<-done2
+
+	if string(reply) != "TLS-STUB-OK" || tlsDials.Load() != 1 || tlsTP.TrafficStats().PassthroughRejections != 1 {
+		t.Fatalf("expected sibling api.example.com passthrough to succeed; reply=%q dials=%d stats=%+v", string(reply), tlsDials.Load(), tlsTP.TrafficStats())
+	}
+}
