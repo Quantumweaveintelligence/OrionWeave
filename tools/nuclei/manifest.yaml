@@ -1,5 +1,7 @@
 name: nuclei
 version: "3.11.1"
+template_release: "v10.5.4"
+template_commit: "e7a2f7f0267cc447568b0463bf398a85685e6793"
 image: "orionweave/nuclei"
 # Provisional local WSL2 Docker image ID (.Id), NOT a registry RepoDigest and
 # NOT reproducible across machines. Preflight verifies the runtime Docker .Id

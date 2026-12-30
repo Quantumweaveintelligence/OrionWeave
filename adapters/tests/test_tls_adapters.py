@@ -24,6 +24,7 @@ def _job(tool: str, max_obs: int = 50) -> ScanJob:
         job_id="job-tls-1",
         engagement_id="eng-1",
         tool=tool,
+        tool_version="7.1.0" if tool == "sslyze" else "3.2.5",
         tier="safe-active",
         scope_sha256="a" * 64,
         targets=["127.0.0.1"],

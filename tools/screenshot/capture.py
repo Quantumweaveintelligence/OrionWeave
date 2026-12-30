@@ -236,6 +236,7 @@ def capture_url(url: str, capture_raw: bool, timeout_ms: int, max_bytes: int) ->
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--version", action="version", version="orionweave-screenshot 1.0.0")
     parser.add_argument("target_url", nargs="?")
     parser.add_argument("--url")
     parser.add_argument("--raw", action="store_true")

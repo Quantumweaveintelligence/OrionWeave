@@ -12,10 +12,11 @@ from orionweave_contracts import ScanJob
 
 def _job(max_obs: int = 5000) -> ScanJob:
     return ScanJob(
-        version="1.0.0",
+        version="1.1.0",
         job_id="test-naabu-1",
         engagement_id="eng-1",
         tool="naabu",
+        tool_version="2.8.0",
         tier="safe-active",
         scope_sha256="a" * 64,
         pinned_dns={"example.com": ["93.184.216.34"]},

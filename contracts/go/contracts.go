@@ -206,6 +206,16 @@ type ToolManifest struct {
 	IntelHosts          []string `json:"intel_hosts,omitempty" yaml:"intel_hosts,omitempty"`
 	UnsupportedReason   string   `json:"unsupported_reason,omitempty" yaml:"unsupported_reason,omitempty"`
 	Licence             string   `json:"licence,omitempty" yaml:"licence,omitempty"`
+	TemplateRelease     string   `json:"template_release,omitempty" yaml:"template_release,omitempty"`
+	TemplateCommit      string   `json:"template_commit,omitempty" yaml:"template_commit,omitempty"`
+}
+
+// EffectiveToolVersion returns Version, appending "+templates-<release>" when TemplateRelease is set.
+func (m ToolManifest) EffectiveToolVersion() string {
+	if m.TemplateRelease != "" {
+		return m.Version + "+templates-" + m.TemplateRelease
+	}
+	return m.Version
 }
 
 // ValidateDigest rejects missing, malformed, or all-zero sha256 digests.
@@ -222,6 +232,7 @@ type ScanJob struct {
 	JobID           string              `json:"job_id"`
 	EngagementID    string              `json:"engagement_id"`
 	Tool            string              `json:"tool"`
+	ToolVersion     string              `json:"tool_version,omitempty"`
 	Tier            Tier                `json:"tier"`
 	ScopeSHA256     string              `json:"scope_sha256"`
 	PinnedDNS       map[string][]string `json:"pinned_dns"`
@@ -232,6 +243,7 @@ type ScanJob struct {
 type JobStatus struct {
 	Version           string `json:"version"`
 	JobID             string `json:"job_id"`
+	ToolVersion       string `json:"tool_version,omitempty"`
 	State             string `json:"state"`
 	UpdatedAt         string `json:"updated_at"`
 	Checkpoint        string `json:"checkpoint,omitempty"`
@@ -242,6 +254,7 @@ type JobStatus struct {
 type Observation struct {
 	Version        string         `json:"version"`
 	Tool           string         `json:"tool"`
+	ToolVersion    string         `json:"tool_version"`
 	EngineFamily   string         `json:"engine_family"`
 	Tier           Tier           `json:"tier"`
 	Category       string         `json:"category"`
@@ -256,21 +269,27 @@ type Observation struct {
 	EvidenceSHA256 string         `json:"evidence_sha256"`
 }
 
+type SourceVersion struct {
+	Tool    string `json:"tool"`
+	Version string `json:"version"`
+}
+
 type CorrelatedFinding struct {
-	Version             string   `json:"version"`
-	FindingID           string   `json:"finding_id"`
-	Fingerprint         string   `json:"fingerprint"`
-	Sources             []string `json:"sources"`
-	CorroborationCount  int      `json:"corroboration_count"`
-	VerificationStatus  string   `json:"verification_status"`
-	ReviewStatus        string   `json:"review_status"`
-	Confidence          float64  `json:"confidence"`
-	Severity            string   `json:"severity"`
-	CheckID             string   `json:"check_id"`
-	CWE                 []string `json:"cwe"`
-	OWASP               []string `json:"owasp"`
-	RawEvidenceRef         string   `json:"raw_evidence_ref"`
-	RedactedEvidenceRef    string   `json:"redacted_evidence_ref"`
-	RawEvidenceSHA256      string   `json:"raw_evidence_sha256,omitempty"`
-	RedactedEvidenceSHA256 string   `json:"redacted_evidence_sha256,omitempty"`
+	Version                string          `json:"version"`
+	FindingID              string          `json:"finding_id"`
+	Fingerprint            string          `json:"fingerprint"`
+	Sources                []string        `json:"sources"`
+	SourceVersions         []SourceVersion `json:"source_versions"`
+	CorroborationCount     int             `json:"corroboration_count"`
+	VerificationStatus     string          `json:"verification_status"`
+	ReviewStatus           string          `json:"review_status"`
+	Confidence             float64         `json:"confidence"`
+	Severity               string          `json:"severity"`
+	CheckID                string          `json:"check_id"`
+	CWE                    []string        `json:"cwe"`
+	OWASP                  []string        `json:"owasp"`
+	RawEvidenceRef         string          `json:"raw_evidence_ref"`
+	RedactedEvidenceRef    string          `json:"redacted_evidence_ref"`
+	RawEvidenceSHA256      string          `json:"raw_evidence_sha256,omitempty"`
+	RedactedEvidenceSHA256 string          `json:"redacted_evidence_sha256,omitempty"`
 }

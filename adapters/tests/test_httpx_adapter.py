@@ -18,6 +18,7 @@ def _job(max_obs: int = 5000) -> ScanJob:
         job_id="job-test",
         engagement_id="eng-test",
         tool="httpx",
+        tool_version="1.13.1",
         tier="safe-active",
         scope_sha256="b" * 64,
         pinned_dns={"www.example.com": ["93.184.216.34"]},

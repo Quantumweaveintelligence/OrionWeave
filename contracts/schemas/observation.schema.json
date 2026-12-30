@@ -6,6 +6,7 @@
   "required": [
     "version",
     "tool",
+    "tool_version",
     "engine_family",
     "tier",
     "category",
@@ -18,8 +19,9 @@
   ],
   "additionalProperties": false,
   "properties": {
-    "version": { "type": "string", "const": "1.0.0" },
+    "version": { "type": "string", "const": "1.1.0" },
     "tool": { "type": "string", "minLength": 1 },
+    "tool_version": { "type": "string", "minLength": 1 },
     "engine_family": { "type": "string", "minLength": 1 },
     "tier": { "type": "string", "enum": ["passive", "safe-active", "intrusive"] },
     "category": { "type": "string", "enum": ["recon", "web", "api", "tls", "network", "cloud", "manual"] },

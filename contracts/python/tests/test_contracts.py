@@ -18,6 +18,7 @@ def _load_schema(name: str) -> dict:
 def test_observation_matches_json_schema() -> None:
     obs = Observation(
         tool="httpx",
+        tool_version="1.13.1",
         engine_family="projectdiscovery-httpx",
         tier="safe-active",
         category="recon",

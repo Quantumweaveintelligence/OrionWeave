@@ -626,10 +626,11 @@ func TestLinuxNucleiThroughProxyAcceptance(t *testing.T) {
 	startProductionProxyLoop(odl, tp, proxyStats)
 
 	job := contracts.ScanJob{
-		Version:      "1.0.0",
+		Version:      "1.1.0",
 		JobID:        jobID,
 		EngagementID: "eng-nuclei-acc",
 		Tool:         "nuclei",
+		ToolVersion:  "3.11.1+templates-v10.5.4",
 		Tier:         contracts.TierSafeActive,
 		PinnedDNS:    map[string][]string{"172.31.0.2": {"172.31.0.2"}},
 		Targets:      []string{"http://172.31.0.2"},

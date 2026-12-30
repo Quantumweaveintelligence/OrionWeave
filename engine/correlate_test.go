@@ -13,8 +13,9 @@ import (
 
 func makeObs(tool, family string, tier contracts.Tier, cat, target, checkID, sev, req, resp string) contracts.Observation {
 	return contracts.Observation{
-		Version:        "1.0.0",
+		Version:        "1.1.0",
 		Tool:           tool,
+		ToolVersion:    "1.0.0",
 		EngineFamily:   family,
 		Tier:           tier,
 		Category:       cat,
@@ -529,5 +530,42 @@ for item in items:
 	cmd.Stdin = strings.NewReader(string(raw))
 	if outBytes, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("schema conformance failed: %v\n%s", err, string(outBytes))
+	}
+}
+
+func TestCorrelateSourceVersionsAcrossUpgradeAndMissingVersionRejected(t *testing.T) {
+	obs1 := makeObs("sslyze", "nablac0d3-sslyze", contracts.TierSafeActive, "tls", "172.31.0.2:443", "sslyze:protocol:tls_1_0_cipher_suites", "medium", "", "")
+	obs1.ToolVersion = "7.0.1"
+	steps := []ReconStepResult{{Tool: "sslyze", ToolVersion: "7.0.1", Status: "completed"}}
+	initial, err := CorrelateFindings([]contracts.Observation{obs1}, steps, nil)
+	if err != nil {
+		t.Fatalf("initial correlate: %v", err)
+	}
+
+	obs2 := obs1
+	obs2.ToolVersion = "7.1.0"
+	steps2 := []ReconStepResult{{Tool: "sslyze", ToolVersion: "7.1.0", Status: "completed"}}
+	upgraded, err := CorrelateFindings([]contracts.Observation{obs2}, steps2, initial)
+	if err != nil {
+		t.Fatalf("upgraded correlate: %v", err)
+	}
+	if len(upgraded) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(upgraded))
+	}
+	f := upgraded[0]
+	if len(f.Sources) != 1 || f.Sources[0] != "sslyze" {
+		t.Fatalf("expected bare tool name in Sources=[sslyze], got %v", f.Sources)
+	}
+	if f.CorroborationCount != 1 {
+		t.Fatalf("expected version upgrade not to inflate corroboration_count, got %d", f.CorroborationCount)
+	}
+	if len(f.SourceVersions) != 2 || f.SourceVersions[0] != (contracts.SourceVersion{Tool: "sslyze", Version: "7.0.1"}) || f.SourceVersions[1] != (contracts.SourceVersion{Tool: "sslyze", Version: "7.1.0"}) {
+		t.Fatalf("expected both versions in SourceVersions, got %+v", f.SourceVersions)
+	}
+
+	bad := obs1
+	bad.ToolVersion = ""
+	if _, err := CorrelateFindings([]contracts.Observation{bad}, steps, nil); err == nil {
+		t.Fatal("expected missing tool_version to fail closed")
 	}
 }

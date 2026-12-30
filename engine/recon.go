@@ -100,14 +100,16 @@ type ScopedAsset struct {
 
 // ReconStepResult records the outcome of one recon stage.
 type ReconStepResult struct {
-	Tool    string `json:"tool"`
-	Status  string `json:"status"` // "completed", "failed", "skipped"
-	Detail  string `json:"detail,omitempty"`
-	Targets int    `json:"targets"`
+	Tool        string `json:"tool"`
+	ToolVersion string `json:"tool_version,omitempty"`
+	Status      string `json:"status"` // "completed", "failed", "skipped"
+	Detail      string `json:"detail,omitempty"`
+	Targets     int    `json:"targets"`
 }
 
 // ReconStepOutput holds structured discoveries returned by a tool step adapter.
 type ReconStepOutput struct {
+	ToolVersion  string `json:"tool_version,omitempty"`
 	Domains      []string
 	ResolvedIPs  map[string][]string // domain -> IP strings
 	CNAMEs       map[string][]string // domain -> CNAME targets
@@ -386,7 +388,7 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 		}
 		out, err := o.runner.RunStep(ctx, tool, targets, stepPorts, scope)
 		if err != nil {
-			res.StepResults = append(res.StepResults, ReconStepResult{Tool: tool, Status: "failed", Detail: err.Error(), Targets: len(targets)})
+			res.StepResults = append(res.StepResults, ReconStepResult{Tool: tool, ToolVersion: out.ToolVersion, Status: "failed", Detail: err.Error(), Targets: len(targets)})
 			if errors.Is(err, ErrSandboxFatal) {
 				return ReconStepOutput{}, false, err
 			}
@@ -399,7 +401,7 @@ func (o *ReconOrchestrator) Run(ctx context.Context, scope contracts.ScopeRecord
 				res.Observations = append(res.Observations, out.Obs...)
 			}
 		}
-		res.StepResults = append(res.StepResults, ReconStepResult{Tool: tool, Status: "completed", Targets: len(targets)})
+		res.StepResults = append(res.StepResults, ReconStepResult{Tool: tool, ToolVersion: out.ToolVersion, Status: "completed", Targets: len(targets)})
 		return out, true, nil
 	}
 

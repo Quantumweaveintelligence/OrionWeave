@@ -333,10 +333,11 @@ func runZAPAcceptance(t *testing.T, jobID string, port int, targetURL string, tl
 	}
 
 	job := contracts.ScanJob{
-		Version:         "1.0.0",
+		Version:         "1.1.0",
 		JobID:           jobID,
 		EngagementID:    "eng-zap-acc",
 		Tool:            "zap",
+		ToolVersion:     "2.17.1",
 		Tier:            contracts.TierPassive,
 		ScopeSHA256:     strings.Repeat("0", 64),
 		PinnedDNS:       map[string][]string{"172.31.0.2": {"172.31.0.2"}},
@@ -548,10 +549,11 @@ func TestLinuxZAPRouteViolationAbortsJob(t *testing.T) {
 		},
 	}
 	job := contracts.ScanJob{
-		Version:      "1.0.0",
+		Version:      "1.1.0",
 		JobID:        jobID,
 		EngagementID: "eng-zap-bypass",
 		Tool:         "zap",
+		ToolVersion:  "2.17.1",
 		Tier:         contracts.TierPassive,
 		ScopeSHA256:  strings.Repeat("0", 64),
 		PinnedDNS:    map[string][]string{"172.31.0.2": {"172.31.0.2"}},

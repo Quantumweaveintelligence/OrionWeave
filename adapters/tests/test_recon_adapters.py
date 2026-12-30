@@ -22,6 +22,7 @@ def _job(tool: str, max_obs: int = 50) -> ScanJob:
         job_id="recon-test-1",
         engagement_id="eng-1",
         tool=tool,
+        tool_version="1.0.0",
         tier="passive" if tool in {"subfinder", "cdncheck"} else "safe-active",
         scope_sha256="a" * 64,
         pinned_dns={},

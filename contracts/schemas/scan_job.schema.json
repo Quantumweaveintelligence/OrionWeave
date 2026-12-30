@@ -6,10 +6,11 @@
   "required": ["version", "job_id", "engagement_id", "tool", "tier", "scope_sha256", "pinned_dns", "targets"],
   "additionalProperties": false,
   "properties": {
-    "version": { "type": "string", "const": "1.0.0" },
+    "version": { "type": "string", "const": "1.1.0" },
     "job_id": { "type": "string", "minLength": 1 },
     "engagement_id": { "type": "string", "minLength": 1 },
     "tool": { "type": "string", "minLength": 1 },
+    "tool_version": { "type": "string", "minLength": 1 },
     "tier": { "type": "string", "enum": ["passive", "safe-active", "intrusive"] },
     "scope_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "pinned_dns": {

@@ -461,7 +461,7 @@ func parseReconAdapterObs(t *testing.T, tool string, rawOut string) []contracts.
 	}
 	script := fmt.Sprintf(
 		"import json, pathlib, sys; from orionweave_contracts.models import ScanJob; import %s_adapter as a; "+
-			"job = ScanJob(version='1.0.0', job_id='e2e-%s', engagement_id='eng-e2e', tool=%q, tier='safe-active', scope_sha256='0'*64, pinned_dns={}, targets=['127.0.0.1']); "+
+			"job = ScanJob(version='1.1.0', job_id='e2e-%s', engagement_id='eng-e2e', tool=%q, tool_version='e2e-1.0.0', tier='safe-active', scope_sha256='0'*64, pinned_dns={}, targets=['127.0.0.1']); "+
 			"obs = a.parse(pathlib.Path(sys.argv[1]), job); "+
 			"print(json.dumps([o.model_dump(mode='json') for o in obs]))",
 		tool, tool, tool,

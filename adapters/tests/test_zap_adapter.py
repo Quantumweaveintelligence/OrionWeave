@@ -23,6 +23,7 @@ def _job(max_obs: int = 5000) -> ScanJob:
         job_id="zap-job-1",
         engagement_id="eng-1",
         tool="zap",
+        tool_version="2.17.1",
         tier="safe-active",
         scope_sha256="a" * 64,
         pinned_dns={"example.com": ["93.184.216.34"]},

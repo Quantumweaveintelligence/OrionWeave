@@ -52,6 +52,14 @@ def safe_text(value: Any, max_len: int = 512) -> str:
     return _CTRL_RE.sub("", str(value or "")).strip()[:max_len]
 
 
+def require_tool_version(job: Any) -> str:
+    """Return non-empty ScanJob.tool_version or fail closed."""
+    tv = getattr(job, "tool_version", None)
+    if not isinstance(tv, str) or not tv.strip():
+        raise ValueError("ScanJob.tool_version is required")
+    return tv.strip()
+
+
 def iter_jsonl_records(raw_path: Path, max_records: int) -> Iterator[dict[str, Any]]:
     """Yield validated JSON objects from raw_path up to min(max_records, MAX_OBSERVATIONS_CAP)."""
     limit = max(0, min(max_records, MAX_OBSERVATIONS_CAP))

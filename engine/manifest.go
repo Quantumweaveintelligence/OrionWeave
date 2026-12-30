@@ -14,6 +14,7 @@ import (
 var (
 	validManifestName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 	reImageField      = regexp.MustCompile(`^[a-z0-9][a-z0-9./_:-]*$`)
+	reTemplateCommit  = regexp.MustCompile(`^[a-f0-9]{40}$`)
 )
 
 // ManifestLoader reads and validates tool manifests from a directory tree.
@@ -114,6 +115,14 @@ func validateManifest(m contracts.ToolManifest) error {
 	}
 	if m.EngineFamily == "" {
 		return fmt.Errorf("engine_family is required")
+	}
+	if strings.EqualFold(m.Name, "nuclei") {
+		if strings.TrimSpace(m.TemplateRelease) == "" {
+			return fmt.Errorf("nuclei manifest requires template_release")
+		}
+		if !reTemplateCommit.MatchString(m.TemplateCommit) {
+			return fmt.Errorf("nuclei manifest requires 40-char hex template_commit, got %q", m.TemplateCommit)
+		}
 	}
 	switch m.InputType {
 	case "urls", "hosts", "domains", "cidr", "openapi", "none":
