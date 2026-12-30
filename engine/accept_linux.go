@@ -27,30 +27,31 @@ var ErrIPv6Dest = errors.New("reject: IPv6 original destination (fail closed)")
 var ErrConnLimitReached = errors.New("reject: connection limit reached")
 
 const (
-	soOriginalDst = 80 // Linux SO_ORIGINAL_DST for IPv4
-	defaultConnLimit = 256
-	// Fixed total connection lifetime (not a rolling idle timeout): bounds hung
-	// and slow-loris connections. Long-lived flows will be cut after 60s; revisit
-	// in a follow-up issue if streaming/long-lived proxy flows require it.
-	connReadDeadline  = 60 * time.Second
-	connWriteDeadline = 60 * time.Second
+	soOriginalDst          = 80 // Linux SO_ORIGINAL_DST for IPv4
+	defaultConnLimit       = 256
+	defaultConnIdleTimeout = 60 * time.Second
+	defaultConnMaxLifetime = 10 * time.Minute
 )
 
 // AcceptLoopConfig configures the production SO_ORIGINAL_DST accept loop.
 type AcceptLoopConfig struct {
-	GatewayIP netip.Addr
-	ConnLimit int
+	GatewayIP   netip.Addr
+	ConnLimit   int
+	IdleTimeout time.Duration // Rolling idle read/write timeout; defaults to 60s.
+	MaxLifetime time.Duration // Hard upper bound per connection; defaults to 10m.
 }
 
 // OriginalDstListener wraps a net.Listener, extracts original destination from
 // DNAT'd connections via SO_ORIGINAL_DST, and enforces hardening requirements.
 type OriginalDstListener struct {
-	inner     net.Listener
-	gatewayIP netip.Addr
-	connLimit int
-	semaphore chan struct{}
-	closed    atomic.Bool
-	origDstFn func(net.Conn) (netip.Addr, int, error)
+	inner       net.Listener
+	gatewayIP   netip.Addr
+	connLimit   int
+	idleTimeout time.Duration
+	maxLifetime time.Duration
+	semaphore   chan struct{}
+	closed      atomic.Bool
+	origDstFn   func(net.Conn) (netip.Addr, int, error)
 
 	mu     sync.Mutex
 	active map[net.Conn]*OrigDstConn
@@ -65,6 +66,12 @@ func NewOriginalDstListener(gatewayIP netip.Addr, port int, cfg AcceptLoopConfig
 	if cfg.ConnLimit <= 0 {
 		cfg.ConnLimit = defaultConnLimit
 	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultConnIdleTimeout
+	}
+	if cfg.MaxLifetime <= 0 {
+		cfg.MaxLifetime = defaultConnMaxLifetime
+	}
 
 	addr := net.JoinHostPort(gatewayIP.String(), fmt.Sprintf("%d", port))
 	ln, err := net.Listen("tcp4", addr)
@@ -73,12 +80,14 @@ func NewOriginalDstListener(gatewayIP netip.Addr, port int, cfg AcceptLoopConfig
 	}
 
 	return &OriginalDstListener{
-		inner:     ln,
-		gatewayIP: gatewayIP,
-		connLimit: cfg.ConnLimit,
-		semaphore: make(chan struct{}, cfg.ConnLimit),
-		origDstFn: extractOriginalDst,
-		active:    make(map[net.Conn]*OrigDstConn),
+		inner:       ln,
+		gatewayIP:   gatewayIP,
+		connLimit:   cfg.ConnLimit,
+		idleTimeout: cfg.IdleTimeout,
+		maxLifetime: cfg.MaxLifetime,
+		semaphore:   make(chan struct{}, cfg.ConnLimit),
+		origDstFn:   extractOriginalDst,
+		active:      make(map[net.Conn]*OrigDstConn),
 	}, nil
 }
 
@@ -91,23 +100,130 @@ func WrapListener(ln net.Listener, gatewayIP netip.Addr, cfg AcceptLoopConfig) (
 	if cfg.ConnLimit <= 0 {
 		cfg.ConnLimit = defaultConnLimit
 	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultConnIdleTimeout
+	}
+	if cfg.MaxLifetime <= 0 {
+		cfg.MaxLifetime = defaultConnMaxLifetime
+	}
 	return &OriginalDstListener{
-		inner:     ln,
-		gatewayIP: gatewayIP,
-		connLimit: cfg.ConnLimit,
-		semaphore: make(chan struct{}, cfg.ConnLimit),
-		origDstFn: extractOriginalDst,
-		active:    make(map[net.Conn]*OrigDstConn),
+		inner:       ln,
+		gatewayIP:   gatewayIP,
+		connLimit:   cfg.ConnLimit,
+		idleTimeout: cfg.IdleTimeout,
+		maxLifetime: cfg.MaxLifetime,
+		semaphore:   make(chan struct{}, cfg.ConnLimit),
+		origDstFn:   extractOriginalDst,
+		active:      make(map[net.Conn]*OrigDstConn),
 	}, nil
 }
 
-// OrigDstConn wraps a net.Conn with the extracted original destination.
+// OrigDstConn wraps a net.Conn with the extracted original destination and a
+// rolling idle deadline bounded by maxDeadline. Embedding the net.Conn
+// interface promotes only net.Conn's 8 methods (not ReadFrom/WriteTo), so
+// io.Copy always routes through Read/Write here.
 type OrigDstConn struct {
 	net.Conn
 	OrigIP      netip.Addr
 	OrigPort    int
 	releaseOnce sync.Once
 	releaseFn   func()
+
+	deadlineMu          sync.Mutex
+	idleTimeout         time.Duration
+	maxDeadline         time.Time
+	customReadDeadline  bool
+	customWriteDeadline bool
+}
+
+func (oc *OrigDstConn) rollingDeadlineLocked(now time.Time) time.Time {
+	d := now.Add(oc.idleTimeout)
+	if !oc.maxDeadline.IsZero() && d.After(oc.maxDeadline) {
+		return oc.maxDeadline
+	}
+	return d
+}
+
+func (oc *OrigDstConn) clampDeadlineLocked(t time.Time) time.Time {
+	if !oc.maxDeadline.IsZero() && (t.IsZero() || t.After(oc.maxDeadline)) {
+		return oc.maxDeadline
+	}
+	return t
+}
+
+func (oc *OrigDstConn) extendIdleDeadlines() {
+	if oc.idleTimeout <= 0 {
+		return
+	}
+	oc.deadlineMu.Lock()
+	defer oc.deadlineMu.Unlock()
+	next := oc.rollingDeadlineLocked(time.Now())
+	if !oc.customReadDeadline {
+		_ = oc.Conn.SetReadDeadline(next)
+	}
+	if !oc.customWriteDeadline {
+		_ = oc.Conn.SetWriteDeadline(next)
+	}
+}
+
+func (oc *OrigDstConn) Read(p []byte) (int, error) {
+	n, err := oc.Conn.Read(p)
+	if n > 0 {
+		oc.extendIdleDeadlines()
+	}
+	return n, err
+}
+
+func (oc *OrigDstConn) Write(p []byte) (int, error) {
+	n, err := oc.Conn.Write(p)
+	if n > 0 {
+		oc.extendIdleDeadlines()
+	}
+	return n, err
+}
+
+func (oc *OrigDstConn) SetReadDeadline(t time.Time) error {
+	if oc.idleTimeout <= 0 && oc.maxDeadline.IsZero() {
+		return oc.Conn.SetReadDeadline(t)
+	}
+	oc.deadlineMu.Lock()
+	defer oc.deadlineMu.Unlock()
+	if t.IsZero() {
+		oc.customReadDeadline = false
+		return oc.Conn.SetReadDeadline(oc.rollingDeadlineLocked(time.Now()))
+	}
+	oc.customReadDeadline = true
+	return oc.Conn.SetReadDeadline(oc.clampDeadlineLocked(t))
+}
+
+func (oc *OrigDstConn) SetWriteDeadline(t time.Time) error {
+	if oc.idleTimeout <= 0 && oc.maxDeadline.IsZero() {
+		return oc.Conn.SetWriteDeadline(t)
+	}
+	oc.deadlineMu.Lock()
+	defer oc.deadlineMu.Unlock()
+	if t.IsZero() {
+		oc.customWriteDeadline = false
+		return oc.Conn.SetWriteDeadline(oc.rollingDeadlineLocked(time.Now()))
+	}
+	oc.customWriteDeadline = true
+	return oc.Conn.SetWriteDeadline(oc.clampDeadlineLocked(t))
+}
+
+func (oc *OrigDstConn) SetDeadline(t time.Time) error {
+	if oc.idleTimeout <= 0 && oc.maxDeadline.IsZero() {
+		return oc.Conn.SetDeadline(t)
+	}
+	oc.deadlineMu.Lock()
+	defer oc.deadlineMu.Unlock()
+	if t.IsZero() {
+		oc.customReadDeadline = false
+		oc.customWriteDeadline = false
+		return oc.Conn.SetDeadline(oc.rollingDeadlineLocked(time.Now()))
+	}
+	oc.customReadDeadline = true
+	oc.customWriteDeadline = true
+	return oc.Conn.SetDeadline(oc.clampDeadlineLocked(t))
 }
 
 func (oc *OrigDstConn) release() {
@@ -170,10 +286,16 @@ func (l *OriginalDstListener) processConn(conn net.Conn) (*OrigDstConn, error) {
 		return nil, err
 	}
 
-	if err := conn.SetReadDeadline(time.Now().Add(connReadDeadline)); err != nil {
+	now := time.Now()
+	oc.idleTimeout = l.idleTimeout
+	if l.maxLifetime > 0 {
+		oc.maxDeadline = now.Add(l.maxLifetime)
+	}
+	initialDeadline := oc.rollingDeadlineLocked(now)
+	if err := conn.SetReadDeadline(initialDeadline); err != nil {
 		return nil, fmt.Errorf("set read deadline: %w", err)
 	}
-	if err := conn.SetWriteDeadline(time.Now().Add(connWriteDeadline)); err != nil {
+	if err := conn.SetWriteDeadline(initialDeadline); err != nil {
 		return nil, fmt.Errorf("set write deadline: %w", err)
 	}
 
@@ -233,6 +355,10 @@ func (l *OriginalDstListener) ActiveConns() int {
 }
 
 // validateDest checks that the recovered original destination is safe.
+// Host/IP exclusion lists are intentionally not enforced here: OriginalDstListener
+// sees only raw origIP before PeekClientHelloSNI, whereas TransparentProxy
+// (SSRFGuard + OPA OutOfScope.Hosts) and nftables enforce full host/IP exclusions
+// across both HTTP interception and TLS passthrough.
 func (l *OriginalDstListener) validateDest(origIP netip.Addr, origPort int) error {
 	if !origIP.Is4() {
 		return ErrIPv6Dest

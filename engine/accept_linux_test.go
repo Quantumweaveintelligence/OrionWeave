@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -723,5 +724,175 @@ func TestServeAcceptLoop_NonDNATPassesThrough(t *testing.T) {
 
 	if !odl.closed.Load() {
 		t.Fatal("listener should be closed after context cancel")
+	}
+}
+
+func newTestRollingConn(t *testing.T, idleTimeout, maxLifetime time.Duration) (*OrigDstConn, net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	gw := netip.MustParseAddr("172.31.0.1")
+	odl, err := WrapListener(ln, gw, AcceptLoopConfig{
+		ConnLimit:   4,
+		IdleTimeout: idleTimeout,
+		MaxLifetime: maxLifetime,
+	})
+	if err != nil {
+		t.Fatalf("WrapListener: %v", err)
+	}
+	odl.origDstFn = func(net.Conn) (netip.Addr, int, error) {
+		return netip.MustParseAddr("93.184.216.34"), 443, nil
+	}
+
+	peerCh := make(chan net.Conn, 1)
+	go func() {
+		c, derr := net.DialTimeout("tcp4", ln.Addr().String(), 2*time.Second)
+		if derr == nil {
+			peerCh <- c
+		}
+	}()
+
+	oc, err := odl.Accept()
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	peer := <-peerCh
+	t.Cleanup(func() {
+		_ = peer.Close()
+		_ = oc.Close()
+		odl.Release(oc.Conn)
+		_ = odl.Close()
+	})
+	return oc, peer
+}
+
+func TestOrigDstConnRollingIdleDeadlineKeepsActiveFlowAlive(t *testing.T) {
+	oc, peer := newTestRollingConn(t, 250*time.Millisecond, 1200*time.Millisecond)
+	buf := make([]byte, 4)
+	for i := 0; i < 6; i++ {
+		time.Sleep(80 * time.Millisecond)
+		if _, err := peer.Write([]byte("ping")); err != nil {
+			t.Fatalf("peer write %d: %v", i, err)
+		}
+		if _, err := io.ReadFull(oc, buf); err != nil {
+			t.Fatalf("oc read %d (total %dms > 250ms idle): %v", i, (i+1)*80, err)
+		}
+	}
+}
+
+func TestOrigDstConnWriteOnlyExtendsPendingRead(t *testing.T) {
+	oc, peer := newTestRollingConn(t, 250*time.Millisecond, 1500*time.Millisecond)
+
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4)
+		_, err := io.ReadFull(oc, buf)
+		readDone <- err
+	}()
+
+	// Drain writes on peer so oc.Write never blocks, and keep writing every 80ms for 400ms (> 250ms idle).
+	go func() {
+		_, _ = io.Copy(io.Discard, peer)
+	}()
+
+	for i := 0; i < 5; i++ {
+		time.Sleep(80 * time.Millisecond)
+		if _, err := oc.Write([]byte("pong")); err != nil {
+			t.Fatalf("oc write %d: %v", i, err)
+		}
+		select {
+		case rerr := <-readDone:
+			t.Fatalf("pending Read failed early at tick %d despite active Writes: %v", i, rerr)
+		default:
+		}
+	}
+	if _, err := peer.Write([]byte("done")); err != nil {
+		t.Fatalf("peer final write: %v", err)
+	}
+	select {
+	case rerr := <-readDone:
+		if rerr != nil {
+			t.Fatalf("expected pending Read to succeed after Write activity, got %v", rerr)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for pending Read")
+	}
+}
+
+func TestOrigDstConnIdleTimeoutFires(t *testing.T) {
+	oc, _ := newTestRollingConn(t, 120*time.Millisecond, 1200*time.Millisecond)
+	start := time.Now()
+	_, err := oc.Read(make([]byte, 4))
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected idle read timeout")
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("idle timeout took too long: %v", elapsed)
+	}
+}
+
+func TestOrigDstConnMaxLifetimeBoundsSlowLoris(t *testing.T) {
+	oc, peer := newTestRollingConn(t, 250*time.Millisecond, 350*time.Millisecond)
+	go func() {
+		for {
+			if _, err := peer.Write([]byte("x")); err != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	buf := make([]byte, 1)
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		_, err := oc.Read(buf)
+		if err != nil {
+			return
+		}
+	}
+	t.Fatal("expected MaxLifetime (350ms) to cut active trickle connection")
+}
+
+func TestOrigDstConnCustomDeadlineClampedAndRestored(t *testing.T) {
+	oc, _ := newTestRollingConn(t, 150*time.Millisecond, 300*time.Millisecond)
+
+	// 1. Caller deadline beyond MaxLifetime must be clamped to maxDeadline (300ms).
+	if err := oc.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline far future: %v", err)
+	}
+	start := time.Now()
+	_, err := oc.Read(make([]byte, 4))
+	if err == nil {
+		t.Fatal("expected clamped maxDeadline timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 700*time.Millisecond {
+		t.Fatalf("caller deadline beyond MaxLifetime was not clamped: elapsed=%v", elapsed)
+	}
+
+	// 2. Fresh conn: short custom deadline (40ms) is honored; clearing with time.Time{} restores rolling IdleTimeout (220ms).
+	oc2, _ := newTestRollingConn(t, 220*time.Millisecond, 1200*time.Millisecond)
+	if err := oc2.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline 40ms: %v", err)
+	}
+	start2 := time.Now()
+	if _, err := oc2.Read(make([]byte, 4)); err == nil {
+		t.Fatal("expected 40ms custom deadline to fire")
+	}
+	if elapsed := time.Since(start2); elapsed > 180*time.Millisecond {
+		t.Fatalf("custom 40ms deadline took too long: %v", elapsed)
+	}
+	if err := oc2.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatalf("SetReadDeadline clear: %v", err)
+	}
+	start3 := time.Now()
+	if _, err := oc2.Read(make([]byte, 4)); err == nil {
+		t.Fatal("expected restored IdleTimeout (220ms) to fire after clearing deadline")
+	}
+	if elapsed := time.Since(start3); elapsed > 600*time.Millisecond {
+		t.Fatalf("restored IdleTimeout took too long: %v", elapsed)
 	}
 }
