@@ -21,9 +21,12 @@ TOOL_VERSION_PROBES: dict[str, tuple[list[str], list[str]]] = {
     "naabu": ([], ["-version"]),
     "nuclei": ([], ["-version"]),
     "screenshot": ([], ["--version"]),
-    "sslyze": ([], ["--version"]),
+    "sslyze": (
+        ["--entrypoint", "python3"],
+        ["-c", "import importlib.metadata; print(importlib.metadata.version('sslyze'))"],
+    ),
     "subfinder": ([], ["-version"]),
-    "testssl": ([], ["--version"]),
+    "testssl": (["--entrypoint", "/opt/testssl/testssl.sh"], ["--version"]),
     "tlsx": ([], ["-version"]),
     "zap": (["--entrypoint", "/zap/zap.sh"], ["-dir", "/tmp/zap", "-version"]),
 }
