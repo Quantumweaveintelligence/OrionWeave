@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from _common import require_tool_version
 from orionweave_contracts import Observation, ScanJob
 
 MAX_LINE_BYTES = 1024 * 1024  # 1 MiB per JSONL line
@@ -104,6 +105,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
             observations.append(
                 Observation(
                     tool="httpx",
+                    tool_version=require_tool_version(job),
                     engine_family="projectdiscovery-httpx",
                     tier=job.tier,
                     category="recon",

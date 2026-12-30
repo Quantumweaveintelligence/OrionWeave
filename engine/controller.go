@@ -116,8 +116,17 @@ type JobController struct {
 	// truncatedJobs tracks jobs where tool stdout exceeded the capture cap. Audit record.
 	truncatedJobs []StdoutTruncationEvent
 
+	lastToolVersion string
+
 	// wg tracks background recovery goroutines for clean shutdown and testing.
 	wg sync.WaitGroup
+}
+
+// LastToolVersion returns the manifest-derived tool_version from the most recent RunJob.
+func (c *JobController) LastToolVersion() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastToolVersion
 }
 
 func NewJobController(sandbox Sandbox, runner ContainerRunner, loader *ManifestLoader, proxyPort int) *JobController {
@@ -441,6 +450,12 @@ func (c *JobController) RunJob(ctx context.Context, job contracts.ScanJob, scope
 		c.setState(JobStateFailed)
 		return nil, err
 	}
+
+	// Always overwrite caller-supplied ToolVersion from the verified manifest.
+	job.ToolVersion = manifest.EffectiveToolVersion()
+	c.mu.Lock()
+	c.lastToolVersion = job.ToolVersion
+	c.mu.Unlock()
 
 	stdinPayload := ""
 	if !hasTemplateTargetSlot(manifest.CommandTemplate) && len(normalizedTargets) > 0 {

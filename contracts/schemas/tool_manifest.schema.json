@@ -43,6 +43,8 @@
     "network_profile": { "type": "string", "enum": ["target", "intel", "offline"], "default": "target" },
     "intel_hosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "unsupported_reason": { "type": "string" },
-    "licence": { "type": "string" }
+    "licence": { "type": "string" },
+    "template_release": { "type": "string", "minLength": 1 },
+    "template_commit": { "type": "string", "pattern": "^[a-f0-9]{40}$" }
   }
 }

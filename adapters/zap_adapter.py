@@ -17,6 +17,7 @@ from _common import (
     _check_depth,
     _no_duplicate_keys_hook,
     compute_file_sha256,
+    require_tool_version,
     safe_text,
 )
 from orionweave_contracts import Observation, ScanJob
@@ -285,6 +286,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> ZapP
 
                 obs = Observation(
                     tool="zap",
+                    tool_version=require_tool_version(job),
                     engine_family="zaproxy",
                     tier=job.tier,
                     category="web",

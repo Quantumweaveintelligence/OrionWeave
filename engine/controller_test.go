@@ -296,6 +296,8 @@ func TestValidateNucleiArgvRequiresZeroRetries(t *testing.T) {
 func TestControllerAbortsNucleiOnPassthroughRouteAndReturnsStats(t *testing.T) {
 	manifestYAML := `name: nuclei
 version: "3.11.1"
+template_release: "v10.5.4"
+template_commit: "e7a2f7f0267cc447568b0463bf398a85685e6793"
 image: "projectdiscovery/nuclei"
 image_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 command_template: ["-jsonl", "-silent", "-retries=0", "{{targets}}"]
@@ -1389,5 +1391,53 @@ func TestRunJob_StdoutTruncatedFailsAndAudits(t *testing.T) {
 	events := c.TruncatedJobs()
 	if len(events) != 1 || events[0].Reason != "stdout_truncated" || events[0].Bytes != len(out) || !events[0].At.Equal(now) {
 		t.Fatalf("unexpected truncation audit events: %+v", events)
+	}
+}
+
+func TestControllerOverwritesToolVersionFromManifest(t *testing.T) {
+	manifestYAML := `name: dnsx
+version: "1.2.2"
+image: "projectdiscovery/dnsx"
+image_digest: "sha256:8fced0bedf360000000000000000000000000000000000000000000000000000"
+command_template: ["-silent", "-json"]
+allowed_flags: ["-silent", "-json"]
+input_type: domains
+timeout_sec: 60
+cpu_limit: "0.5"
+mem_limit: "256m"
+output_format: jsonl
+tier: safe-active
+engine_family: projectdiscovery-dnsx
+speaks_http: false
+needs_tls_passthrough: false
+`
+	toolsDir := t.TempDir()
+	writeManifest(t, toolsDir, "dnsx", manifestYAML)
+	runner := &mockRunner{captureData: []byte{}} // 0 observations
+	sandbox := &mockSandbox{}
+	ctrl := NewJobController(sandbox, runner, NewManifestLoader(toolsDir), 0)
+	if err := ctrl.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	now := time.Now().UTC()
+	scope := testScope(false)
+	scope.Limits.Window.Start = now.Add(-time.Minute).Format(time.RFC3339)
+	scope.Limits.Window.End = now.Add(time.Minute).Format(time.RFC3339)
+	job := contracts.ScanJob{
+		Version:      "1.1.0",
+		JobID:        "job-tv-1",
+		EngagementID: "eng-1",
+		Tool:         "dnsx",
+		ToolVersion:  "9.9.9-spoofed",
+		Tier:         contracts.TierSafeActive,
+		ScopeSHA256:  strings.Repeat("0", 64),
+		PinnedDNS:    map[string][]string{},
+		Targets:      []string{"example.com"},
+	}
+	if _, err := ctrl.RunJob(context.Background(), job, scope); err != nil {
+		t.Fatalf("RunJob: %v", err)
+	}
+	if ctrl.LastToolVersion() != "1.2.2" {
+		t.Fatalf("expected controller to overwrite spoofed tool_version with manifest 1.2.2, got %q", ctrl.LastToolVersion())
 	}
 }

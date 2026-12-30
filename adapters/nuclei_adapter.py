@@ -17,6 +17,7 @@ from _common import (
     _check_depth,
     _no_duplicate_keys_hook,
     compute_file_sha256,
+    require_tool_version,
     safe_text,
 )
 from orionweave_contracts import Observation, ScanJob
@@ -175,6 +176,7 @@ def _record_to_observation(
 
     return Observation(
         tool="nuclei",
+        tool_version=require_tool_version(job),
         engine_family="projectdiscovery-nuclei",
         tier=job.tier,
         category=category,

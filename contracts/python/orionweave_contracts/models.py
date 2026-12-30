@@ -83,14 +83,17 @@ class ToolManifest(BaseModel):
     intel_hosts: list[str] | None = None
     unsupported_reason: str | None = None
     licence: str | None = None
+    template_release: str | None = Field(default=None, min_length=1)
+    template_commit: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}$")
 
 
 class ScanJob(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    version: Literal["1.0.0"] = "1.0.0"
+    version: Literal["1.1.0"] = "1.1.0"
     job_id: str = Field(min_length=1)
     engagement_id: str = Field(min_length=1)
     tool: str = Field(min_length=1)
+    tool_version: str | None = Field(default=None, min_length=1)
     tier: Tier
     scope_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     pinned_dns: dict[str, list[str]]
@@ -100,8 +103,9 @@ class ScanJob(BaseModel):
 
 class JobStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    version: Literal["1.0.0"] = "1.0.0"
+    version: Literal["1.1.0"] = "1.1.0"
     job_id: str = Field(min_length=1)
+    tool_version: str | None = Field(default=None, min_length=1)
     state: Literal["queued", "running", "paused", "completed", "failed", "aborted"]
     updated_at: str
     checkpoint: str | None = None
@@ -111,8 +115,9 @@ class JobStatus(BaseModel):
 
 class Observation(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    version: Literal["1.0.0"] = "1.0.0"
+    version: Literal["1.1.0"] = "1.1.0"
     tool: str = Field(min_length=1)
+    tool_version: str = Field(min_length=1)
     engine_family: str = Field(min_length=1)
     tier: Tier
     category: Literal["recon", "web", "api", "tls", "network", "cloud", "manual"]
@@ -127,12 +132,19 @@ class Observation(BaseModel):
     evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class SourceVersion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tool: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+
+
 class CorrelatedFinding(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    version: Literal["1.0.0"] = "1.0.0"
+    version: Literal["1.1.0"] = "1.1.0"
     finding_id: str = Field(min_length=1)
     fingerprint: str = Field(min_length=1)
     sources: list[str] = Field(min_length=1)
+    source_versions: list[SourceVersion] = Field(min_length=1)
     corroboration_count: int = Field(ge=1)
     verification_status: Literal["none", "verified", "unverified", "not_possible"]
     review_status: Literal["pending", "confirmed", "rejected"]

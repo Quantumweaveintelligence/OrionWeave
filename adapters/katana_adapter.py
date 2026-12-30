@@ -5,7 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from _common import compute_file_sha256, iter_jsonl_records, safe_text
+from _common import (
+    compute_file_sha256,
+    iter_jsonl_records,
+    require_tool_version,
+    safe_text,
+)
 from orionweave_contracts import Observation, ScanJob
 
 
@@ -27,6 +32,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
         observations.append(
             Observation(
                 tool="katana",
+                tool_version=require_tool_version(job),
                 engine_family="projectdiscovery-katana",
                 tier=job.tier,
                 category="recon",

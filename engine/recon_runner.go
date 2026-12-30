@@ -71,10 +71,11 @@ func (r *ControllerReconStepRunner) RunStep(ctx context.Context, tool string, ta
 	}
 
 	job := contracts.ScanJob{
-		Version:      "1.0.0",
+		Version:      "1.1.0",
 		JobID:        jobID,
 		EngagementID: scope.EngagementID,
 		Tool:         tool,
+		ToolVersion:  m.EffectiveToolVersion(),
 		Tier:         m.Tier,
 		ScopeSHA256:  scopeHash,
 		PinnedDNS:    r.pinnedDNS,
@@ -85,9 +86,9 @@ func (r *ControllerReconStepRunner) RunStep(ctx context.Context, tool string, ta
 	if err != nil {
 		stats, haveStats := r.controller.ProxyTrafficForJob(jobID)
 		if strings.EqualFold(tool, "nuclei") && haveStats {
-			return ReconStepOutput{ProxyTraffic: stats}, fmt.Errorf("controller run %s: %w", tool, err)
+			return ReconStepOutput{ToolVersion: job.ToolVersion, ProxyTraffic: stats}, fmt.Errorf("controller run %s: %w", tool, err)
 		}
-		return ReconStepOutput{}, fmt.Errorf("controller run %s: %w", tool, err)
+		return ReconStepOutput{ToolVersion: job.ToolVersion}, fmt.Errorf("controller run %s: %w", tool, err)
 	}
 	var parsed ReconStepOutput
 	if strings.EqualFold(tool, "testssl") || strings.EqualFold(tool, "sslyze") {
@@ -96,12 +97,13 @@ func (r *ControllerReconStepRunner) RunStep(ctx context.Context, tool string, ta
 		parsed, err = parseReconStepOutput(tool, bytes.NewReader(rawOut))
 	}
 	if err != nil {
-		return ReconStepOutput{}, err
+		return ReconStepOutput{ToolVersion: job.ToolVersion}, err
 	}
 	stats, haveStats := r.controller.ProxyTrafficForJob(jobID)
 	if strings.EqualFold(tool, "nuclei") && !haveStats {
-		return ReconStepOutput{}, errors.New("Nuclei job completed without proxy route statistics")
+		return ReconStepOutput{ToolVersion: job.ToolVersion}, errors.New("Nuclei job completed without proxy route statistics")
 	}
+	parsed.ToolVersion = job.ToolVersion
 	parsed.ProxyTraffic = stats
 	return parsed, nil
 }

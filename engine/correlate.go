@@ -12,7 +12,7 @@ import (
 	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
 
-const correlatedFindingVersion = "1.0.0"
+const correlatedFindingVersion = "1.1.0"
 
 var knownToolEngineFamily = map[string]string{
 	"testssl":   "testssl-sh",
@@ -144,6 +144,9 @@ func validateObservationForCorrelation(o contracts.Observation) error {
 	if strings.TrimSpace(o.Tool) == "" {
 		return fmt.Errorf("tool is required")
 	}
+	if strings.TrimSpace(o.ToolVersion) == "" {
+		return fmt.Errorf("tool_version is required")
+	}
 	if strings.TrimSpace(o.EngineFamily) == "" {
 		return fmt.Errorf("engine_family is required")
 	}
@@ -270,6 +273,7 @@ func mergeObservationGroup(
 	completedByTool map[string]bool,
 ) contracts.CorrelatedFinding {
 	sourceSet := make(map[string]struct{})
+	sourceVersionSet := make(map[contracts.SourceVersion]struct{})
 	cweSet := make(map[string]struct{})
 	owaspSet := make(map[string]struct{})
 	priorSourceSet := make(map[string]struct{})
@@ -283,6 +287,13 @@ func mergeObservationGroup(
 				if fam, ok := knownToolEngineFamily[strings.ToLower(s)]; ok {
 					priorFamilies[fam] = struct{}{}
 				}
+			}
+		}
+		for _, sv := range prior.SourceVersions {
+			t := strings.TrimSpace(sv.Tool)
+			v := strings.TrimSpace(sv.Version)
+			if t != "" && v != "" {
+				sourceVersionSet[contracts.SourceVersion{Tool: t, Version: v}] = struct{}{}
 			}
 		}
 		for _, c := range prior.CWE {
@@ -324,6 +335,7 @@ func mergeObservationGroup(
 	for i := range sortedGroup {
 		o := &sortedGroup[i]
 		sourceSet[o.Tool] = struct{}{}
+		sourceVersionSet[contracts.SourceVersion{Tool: o.Tool, Version: o.ToolVersion}] = struct{}{}
 
 		normSev := strings.ToLower(strings.TrimSpace(o.Severity))
 		if severityRank(normSev) > severityRank(bestSev) {
@@ -362,6 +374,16 @@ func mergeObservationGroup(
 	}
 
 	sources := sortedKeys(sourceSet)
+	sourceVersions := make([]contracts.SourceVersion, 0, len(sourceVersionSet))
+	for sv := range sourceVersionSet {
+		sourceVersions = append(sourceVersions, sv)
+	}
+	sort.Slice(sourceVersions, func(i, j int) bool {
+		if sourceVersions[i].Tool != sourceVersions[j].Tool {
+			return sourceVersions[i].Tool < sourceVersions[j].Tool
+		}
+		return sourceVersions[i].Version < sourceVersions[j].Version
+	})
 	cwes := sortedKeys(cweSet)
 	owasps := sortedKeys(owaspSet)
 
@@ -446,6 +468,7 @@ func mergeObservationGroup(
 		FindingID:              findingID,
 		Fingerprint:            fp,
 		Sources:                sources,
+		SourceVersions:         sourceVersions,
 		CorroborationCount:     corroboration,
 		VerificationStatus:     verificationStatus,
 		ReviewStatus:           reviewStatus,
@@ -550,6 +573,7 @@ func sortedKeys(m map[string]struct{}) []string {
 func cloneCorrelatedFinding(f contracts.CorrelatedFinding) contracts.CorrelatedFinding {
 	cp := f
 	cp.Sources = append([]string(nil), f.Sources...)
+	cp.SourceVersions = append([]contracts.SourceVersion(nil), f.SourceVersions...)
 	if f.CWE == nil {
 		cp.CWE = []string{}
 	} else {

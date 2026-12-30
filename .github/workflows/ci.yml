@@ -44,7 +44,7 @@ jobs:
       - name: Python contract, adapter & pinning tests + ruff + digest pin check
         run: |
           pip install pydantic jsonschema pytest ruff
-          PYTHONPATH=.:contracts/python:adapters pytest contracts/python/tests adapters/tests scripts/test_pin_images.py -v
+          PYTHONPATH=.:contracts/python:adapters pytest contracts/python/tests adapters/tests scripts/test_pin_images.py scripts/test_verify_manifest_versions.py -v
           ruff check contracts adapters scripts
           python3 scripts/pin_images.py --tools-dir tools --check
 
@@ -286,6 +286,10 @@ jobs:
           sed -i "s|^image_digest: \"sha256:[a-f0-9]\\{64\\}\"|image_digest: \"${CI_NUCLEI_ID}\"|" tools/nuclei/manifest.yaml
           sed -i "s|^image_id: \"sha256:[a-f0-9]\\{64\\}\"|image_id: \"${CI_NUCLEI_ID}\"|" tools/nuclei/manifest.yaml
 
+      - name: Verify pinned container binary versions match manifests
+        timeout-minutes: 5
+        run: python3 scripts/verify_manifest_versions.py --tools-dir tools --tools cdncheck,dnsx,httpx,katana,naabu,nuclei,screenshot,sslyze,subfinder,testssl,tlsx
+
       - name: Verify old control paths exist in curated templates
         run: |
           echo "Checking which of the original 11 control paths exist in the curated set:"
@@ -442,6 +446,7 @@ jobs:
           echo "ci_zap_image_id=$CI_ZAP_ID"
           sed -i "s|^image_digest: \"sha256:[a-f0-9]\\{64\\}\"|image_digest: \"${CI_ZAP_ID}\"|" tools/zap/manifest.yaml
           sed -i "s|^image_id: \"sha256:[a-f0-9]\\{64\\}\"|image_id: \"${CI_ZAP_ID}\"|" tools/zap/manifest.yaml
+          python3 scripts/verify_manifest_versions.py --tools-dir tools --tools zap
 
       - name: Generate separate upstream test CA for ZAP HTTPS fixture
         run: |

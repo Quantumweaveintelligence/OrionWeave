@@ -3,6 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -21,6 +24,9 @@ func TestNucleiManifestPolicyAndArgv(t *testing.T) {
 	}
 	if m.ImageID == "" {
 		t.Fatal("nuclei manifest must pin provisional local image_id")
+	}
+	if m.EffectiveToolVersion() != m.Version+"+templates-"+m.TemplateRelease {
+		t.Fatalf("unexpected EffectiveToolVersion: %q", m.EffectiveToolVersion())
 	}
 	if err := validateHTTPToolProxyRequirements(m, true, true); err != nil {
 		t.Fatalf("validateHTTPToolProxyRequirements: %v", err)
@@ -111,4 +117,24 @@ func TestVerifyManifestImage(t *testing.T) {
 			t.Fatal("expected error for invalid manifest image_id")
 		}
 	})
+}
+
+func TestNucleiManifestTemplateCommitMatchesDockerfile(t *testing.T) {
+	loader := NewManifestLoader("../tools")
+	m, err := loader.Load("nuclei")
+	if err != nil {
+		t.Fatalf("load nuclei manifest: %v", err)
+	}
+	dfBytes, err := os.ReadFile(filepath.Clean("../tools/nuclei/Dockerfile"))
+	if err != nil {
+		t.Fatalf("read nuclei Dockerfile: %v", err)
+	}
+	re := regexp.MustCompile(`(?m)^ARG\s+TEMPLATES_COMMIT=([a-f0-9]{40})\s*$`)
+	matches := re.FindSubmatch(dfBytes)
+	if len(matches) != 2 {
+		t.Fatalf("TEMPLATES_COMMIT not found in tools/nuclei/Dockerfile")
+	}
+	if string(matches[1]) != m.TemplateCommit {
+		t.Fatalf("nuclei manifest template_commit %q != Dockerfile TEMPLATES_COMMIT %q", m.TemplateCommit, string(matches[1]))
+	}
 }

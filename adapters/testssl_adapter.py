@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from _common import compute_file_sha256, safe_text
+from _common import compute_file_sha256, require_tool_version, safe_text
 from orionweave_contracts import Observation, ScanJob
 
 MAX_RAW_BYTES = 8 * 1024 * 1024
@@ -97,6 +97,7 @@ def parse(raw_path: Path, job: ScanJob, evidence_ref: str | None = None) -> list
         observations.append(
             Observation(
                 tool="testssl",
+                tool_version=require_tool_version(job),
                 engine_family="testssl-sh",
                 tier=job.tier,
                 category="tls",

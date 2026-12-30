@@ -26,6 +26,7 @@ def _job(max_obs: int = 50) -> ScanJob:
         job_id="job-nuclei-1",
         engagement_id="eng-1",
         tool="nuclei",
+        tool_version="3.11.1+templates-v10.5.4",
         tier="safe-active",
         scope_sha256="a" * 64,
         targets=["https://target.example.com"],
