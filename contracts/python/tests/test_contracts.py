@@ -147,3 +147,50 @@ def test_tool_manifest_accepts_optional_image_id() -> None:
     manifest["image_id"] = "not-a-sha"
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(manifest, schema)
+
+
+def test_scope_record_out_of_scope_cidrs_and_strict_validation() -> None:
+    schema = _load_schema("scope_record.schema.json")
+    base_kwargs = {
+        "engagement_id": "eng-cidr",
+        "in_scope": {
+            "hosts": ["www.example.com"],
+            "cidrs": ["198.51.100.0/24"],
+            "ports": [443],
+            "ip_versions": [4, 6],
+            "wildcard_policy": "queue_for_admin",
+        },
+        "out_of_scope": {
+            "hosts": [],
+            "cidrs": ["198.51.100.128/25", "2001:db8:1:8000::/49"],
+            "paths": [],
+            "dangerous_urls": [],
+            "methods_blocked": [],
+        },
+        "tiers_allowed": ["passive"],
+        "limits": {
+            "max_rps": 5,
+            "max_queue_depth": 10,
+            "max_wait_ms": 1000,
+            "window": {"tz": "UTC", "start": "2026-12-12T00:00:00Z", "end": "2026-12-13T00:00:00Z"},
+            "hard_stop": True,
+        },
+    }
+    s110 = ScopeRecord(version="1.1.0", **base_kwargs)
+    jsonschema.validate(s110.model_dump(exclude_none=True), schema)
+
+    with pytest.raises(ValueError, match="1.1.0"):
+        ScopeRecord(version="1.0.0", **base_kwargs)
+
+    for bad in [
+        "not-a-cidr",
+        "198.51.100.1",
+        "198.51.100.1/33",
+        "198.51.100.5/24",
+        "2001:db8::1/64",
+        "::ffff:198.51.100.0/120",
+        "::ffff:0:0/96",
+    ]:
+        bad_kw = {**base_kwargs, "out_of_scope": {**base_kwargs["out_of_scope"], "cidrs": [bad]}}
+        with pytest.raises(ValueError):
+            ScopeRecord(version="1.1.0", **bad_kw)

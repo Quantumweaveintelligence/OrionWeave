@@ -111,7 +111,7 @@ func NewTransparentProxy(ctx context.Context, cfg Config) (*TransparentProxy, er
 	if err != nil {
 		return nil, err
 	}
-	ssrf, err := NewSSRFGuard(cfg.Scope.InScope.CIDRs, cfg.Scope.InScope.Hosts, cfg.Scope.InScope.IPVersions)
+	ssrf, err := NewSSRFGuard(cfg.Scope.InScope.CIDRs, cfg.Scope.OutOfScope.CIDRs, cfg.Scope.InScope.Hosts, cfg.Scope.InScope.IPVersions)
 	if err != nil {
 		return nil, err
 	}

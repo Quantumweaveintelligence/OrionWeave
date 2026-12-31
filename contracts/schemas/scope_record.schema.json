@@ -6,7 +6,7 @@
   "required": ["version", "engagement_id", "in_scope", "out_of_scope", "tiers_allowed", "limits"],
   "additionalProperties": false,
   "properties": {
-    "version": { "type": "string", "const": "1.0.0" },
+    "version": { "type": "string", "enum": ["1.0.0", "1.1.0"] },
     "engagement_id": { "type": "string", "minLength": 1 },
     "consent_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "in_scope": {
@@ -34,6 +34,7 @@
       "additionalProperties": false,
       "properties": {
         "hosts": { "type": "array", "items": { "type": "string" } },
+        "cidrs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "paths": { "type": "array", "items": { "type": "string" } },
         "dangerous_urls": { "type": "array", "items": { "type": "string" } },
         "methods_blocked": { "type": "array", "items": { "type": "string" } },
@@ -68,5 +69,17 @@
     },
     "waf": { "type": "string", "enum": ["client_allowlists_our_ips", "test_waf"] },
     "allow_intel_egress": { "type": "boolean", "default": false }
+  },
+  "not": {
+    "required": ["version", "out_of_scope"],
+    "properties": {
+      "version": { "const": "1.0.0" },
+      "out_of_scope": {
+        "required": ["cidrs"],
+        "properties": {
+          "cidrs": { "minItems": 1 }
+        }
+      }
+    }
   }
 }

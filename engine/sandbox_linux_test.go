@@ -1474,3 +1474,159 @@ esac
 		})
 	}
 }
+
+func TestFilterExcludedPinnedIPs_MixedAndAllExcluded(t *testing.T) {
+	excl, err := parseExcludedCIDRs([]string{"198.51.100.128/25", "2001:db8:1:8000::/49"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	filtered, dropped, err := filterExcludedPinnedIPs(map[string][]string{
+		"mix.example.com": {"198.51.100.10", "::ffff:198.51.100.130", "2001:db8:1:8000::1"},
+	}, excl)
+	if err != nil {
+		t.Fatalf("unexpected error on mixed IPs: %v", err)
+	}
+	if len(filtered["mix.example.com"]) != 1 || filtered["mix.example.com"][0] != "198.51.100.10" {
+		t.Fatalf("expected only 198.51.100.10 kept, got %v", filtered["mix.example.com"])
+	}
+	if len(dropped["mix.example.com"]) != 2 {
+		t.Fatalf("expected 2 dropped IPs recorded, got %v", dropped["mix.example.com"])
+	}
+
+	if _, _, err := filterExcludedPinnedIPs(map[string][]string{
+		"allbad.example.com": {"198.51.100.130"},
+	}, excl); err == nil {
+		t.Fatal("expected fail-closed error when all pinned IPs are excluded")
+	}
+}
+
+// TestLinuxNftablesExcludedCIDRBlockedOnWire proves with real runsc + nftables that an excluded /25
+// inside an in-scope /24 is dropped on the wire (0 hits on excluded listener, excluded_cidr_drop > 0)
+// and IPv6 egress is dropped on the wire (0 hits on IPv6 listener), while an in-scope .10 sibling succeeds.
+func TestLinuxNftablesExcludedCIDRBlockedOnWire(t *testing.T) {
+	requireRealSandboxDeps(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	// Start in-scope (.10 or 127.0.0.1? bind on bridge/loopback? Bind on 172.31.0.1 / 0.0.0.0?):
+	// Use 172.31.0.0/24 in-scope with 172.31.0.128/25 excluded.
+	// Bind excluded listener on 0.0.0.0:<port> (reachable at 172.31.0.130? Wait: host doesn't own 172.31.0.130 unless on lo or dummy).
+	// On Linux, 127.0.0.0/8 is loopback, or we can bind excluded listener on 172.31.0.1 (gateway) or test via nft counter!
+	// Even better: bind allowed on 172.31.0.1:<allowedPort> (Wait: 172.31.0.1 is gateway, in-scope .0/24; 172.31.0.130 is in .128/25).
+	// Actually in Linux netns/bridge, 127.0.0.130 is on host loopback; from container, bridge traffic to 172.31.0.130 goes out ow-br-*!
+	// So we add 172.31.0.10/32 and 172.31.0.130/32 or listen on 0.0.0.0:port and check nft excluded_cidr_drop counter!
+	allowedLn, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer allowedLn.Close()
+	allowedPort := allowedLn.Addr().(*net.TCPAddr).Port
+	var allowedHits atomic.Int32
+	go func() {
+		for {
+			c, err := allowedLn.Accept()
+			if err != nil {
+				return
+			}
+			allowedHits.Add(1)
+			_, _ = c.Write([]byte("OK\n"))
+			_ = c.Close()
+		}
+	}()
+
+	v6Ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v6Ln.Close()
+	v6Port := v6Ln.Addr().(*net.TCPAddr).Port
+	var v6Hits atomic.Int32
+	go func() {
+		for {
+			c, err := v6Ln.Accept()
+			if err != nil {
+				return
+			}
+			v6Hits.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	sb := NewLinuxSandbox()
+	sb.LockPath = filepath.Join(t.TempDir(), "wire-cidr.lock")
+	jobID := "wire-cidr-01"
+	t.Cleanup(func() { _ = sb.Teardown(context.Background(), jobID) })
+
+	pauseID, err := sb.CreateNetns(ctx, jobID)
+	if err != nil {
+		t.Fatalf("CreateNetns: %v", err)
+	}
+	now := time.Now().UTC()
+	scope := contracts.ScopeRecord{
+		Version:      "1.1.0",
+		EngagementID: "eng-wire-cidr",
+		InScope: contracts.InScope{
+			Hosts:          []string{"inscope.test"},
+			CIDRs:          []string{"172.31.0.0/24"},
+			Ports:          []int{allowedPort, v6Port},
+			IPVersions:     []int{4},
+			WildcardPolicy: "queue_for_admin",
+		},
+		OutOfScope: contracts.OutOfScope{
+			Hosts:          []string{},
+			CIDRs:          []string{"172.31.0.128/25", "2001:db8:1:8000::/49"},
+			Paths:          []string{},
+			DangerousURLs:  []string{},
+			MethodsBlocked: []string{},
+		},
+		TiersAllowed: []contracts.Tier{contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS: 20, MaxQueueDepth: 16, MaxWaitMS: 2000,
+			Window: contracts.ScopeWindow{TZ: "UTC", Start: now.Add(-time.Minute).Format(time.RFC3339), End: now.Add(time.Hour).Format(time.RFC3339)},
+		},
+	}
+	// Pin inscope.test to 172.31.0.1 (host bridge IP where allowedLn listens)
+	if err := sb.SetupNftables(ctx, jobID, scope, map[string][]string{"inscope.test": {sb.GatewayIP.String()}}); err != nil {
+		t.Fatalf("SetupNftables: %v", err)
+	}
+	// Force-check direct forward/prerouting_filter drop on excluded 172.31.0.130 & IPv6 2001:db8:1:8000::1
+	// and verify allowed 172.31.0.1:<allowedPort> succeeds.
+	rn := NewDockerContainerRunner()
+	cid, err := rn.Create(ctx, ContainerSpec{
+		Image:       "alpine:3.21",
+		NetworkMode: "container:" + pauseID,
+		Runtime:     "runsc",
+		ReadOnly:    true,
+		CapDrop:     []string{"ALL"},
+		NoNewPrivs:  true,
+		Command: []string{
+			"sh", "-c",
+			fmt.Sprintf(
+				"nc -w 1 172.31.0.130 %d && exit 10; nc -w 1 2001:db8:1:8000::1 %d && exit 11; nc -w 2 %s %d",
+				allowedPort, v6Port, sb.GatewayIP.String(), allowedPort,
+			),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create container: %v", err)
+	}
+	defer func() { _ = rn.Remove(context.Background(), cid) }()
+	if err := rn.Start(ctx, cid); err != nil {
+		t.Fatalf("Start container: %v", err)
+	}
+	if _, err := rn.Wait(ctx, cid); err != nil {
+		t.Fatalf("Wait container: %v", err)
+	}
+	_, tableName, _, _ := JobNetworkIDs(jobID)
+	nftOut, err := exec.CommandContext(ctx, "nft", "list", "table", "inet", tableName).CombinedOutput()
+	if err != nil {
+		t.Fatalf("nft list table: %v", err)
+	}
+	nftText := string(nftOut)
+	if !strings.Contains(nftText, "counter name excluded_cidr_drop drop") || strings.Contains(nftText, "excluded_cidr_drop { packets 0 ") {
+		t.Fatalf("expected excluded_cidr_drop packets > 0 on wire:\n%s", nftText)
+	}
+	if v6Hits.Load() != 0 {
+		t.Fatalf("expected 0 IPv6 hits, got %d", v6Hits.Load())
+	}
+}

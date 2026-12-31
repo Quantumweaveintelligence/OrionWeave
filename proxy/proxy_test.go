@@ -122,7 +122,7 @@ func TestCANameConstraintsDNSAndIP(t *testing.T) {
 }
 
 func TestSSRFGuardExtendedDenylist(t *testing.T) {
-	g, err := NewSSRFGuard([]string{"10.10.0.0/16", "169.254.0.0/16"}, []string{"www.example.com"}, []int{4, 6})
+	g, err := NewSSRFGuard([]string{"10.10.0.0/16", "169.254.0.0/16"}, nil, []string{"www.example.com"}, []int{4, 6})
 	if err != nil {
 		t.Fatalf("NewSSRFGuard: %v", err)
 	}
@@ -1040,7 +1040,7 @@ func TestVAPTRegressions(t *testing.T) {
 	}
 
 	// VAPT-09: ::/128 IPv6 unspecified blocked
-	g, _ := NewSSRFGuard([]string{"10.10.0.0/16"}, nil, []int{4, 6})
+	g, _ := NewSSRFGuard([]string{"10.10.0.0/16"}, nil, nil, []int{4, 6})
 	if _, err := g.CheckDial("www.example.com", "::"); err == nil {
 		t.Fatal("VAPT-09 failed: expected ::/128 to be blocked")
 	}
@@ -2681,5 +2681,191 @@ func TestProxyOutOfScopeHostDeniedOnHTTPAndTLSPassthrough(t *testing.T) {
 
 	if string(reply) != "TLS-STUB-OK" || tlsDials.Load() != 1 || tlsTP.TrafficStats().PassthroughRejections != 1 {
 		t.Fatalf("expected sibling api.example.com passthrough to succeed; reply=%q dials=%d stats=%+v", string(reply), tlsDials.Load(), tlsTP.TrafficStats())
+	}
+}
+
+func TestSSRFGuard_OutOfScopeCIDRsAndStrictParsing(t *testing.T) {
+	g, err := NewSSRFGuard(
+		[]string{"198.51.100.0/24", "2001:db8:1::/48"},
+		[]string{"198.51.100.128/25", "2001:db8:1:8000::/49"},
+		[]string{"www.example.com"},
+		[]int{4, 6},
+	)
+	if err != nil {
+		t.Fatalf("NewSSRFGuard: %v", err)
+	}
+	if _, err := g.CheckDial("www.example.com", "198.51.100.10"); err != nil {
+		t.Fatalf("expected .10 allowed, got %v", err)
+	}
+	if _, err := g.CheckDial("www.example.com", "198.51.100.130"); err == nil {
+		t.Fatal("expected .130 in excluded /25 to be denied")
+	}
+	if _, err := g.CheckDial("www.example.com", "::ffff:198.51.100.130"); err == nil {
+		t.Fatal("expected IPv4-mapped ::ffff:198.51.100.130 in excluded /25 to be denied")
+	}
+	if _, err := g.CheckDial("www.example.com", "2001:db8:1:8000::1"); err == nil {
+		t.Fatal("expected IPv6 2001:db8:1:8000::1 in excluded /49 to be denied")
+	}
+	if _, err := g.CheckDial("www.example.com", "2001:db8:1:1::1"); err != nil {
+		t.Fatalf("expected IPv6 2001:db8:1:1::1 allowed, got %v", err)
+	}
+	for _, bad := range []string{"198.51.100.5/24", "::ffff:198.51.100.0/120", "bad-cidr"} {
+		if _, err := NewSSRFGuard([]string{"198.51.100.0/24"}, []string{bad}, nil, []int{4}); err == nil {
+			t.Fatalf("expected NewSSRFGuard to reject excluded CIDR %q", bad)
+		}
+	}
+}
+
+func TestOPAEvaluator_InvalidAndMissingIPDenied(t *testing.T) {
+	regoBytes, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	scope := contracts.ScopeRecord{
+		Version:      "1.1.0",
+		EngagementID: "eng-opa-ip",
+		InScope: contracts.InScope{
+			Hosts:          []string{"www.example.com"},
+			CIDRs:          []string{"198.51.100.0/24"},
+			Ports:          []int{443},
+			IPVersions:     []int{4},
+			WildcardPolicy: "queue_for_admin",
+		},
+		OutOfScope: contracts.OutOfScope{
+			Hosts:          []string{},
+			CIDRs:          []string{"198.51.100.128/25"},
+			Paths:          []string{},
+			DangerousURLs:  []string{},
+			MethodsBlocked: []string{},
+		},
+		TiersAllowed: []contracts.Tier{contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS: 10, MaxQueueDepth: 8, MaxWaitMS: 1000,
+			Window: contracts.ScopeWindow{
+				TZ: "UTC", Start: now.Add(-time.Minute).Format(time.RFC3339), End: now.Add(time.Hour).Format(time.RFC3339),
+			},
+			HardStop: true,
+		},
+	}
+	ev, err := NewOPAEvaluator(context.Background(), string(regoBytes), scope)
+	if err != nil {
+		t.Fatalf("NewOPAEvaluator: %v", err)
+	}
+	for _, badIP := range []string{"", "<nil>", "not-an-ip"} {
+		ok, err := ev.Allowed(context.Background(), PolicyInput{
+			Host: "www.example.com", IP: badIP, Port: 443, Method: "GET", Path: "/", Tier: "safe-active", Time: now.Format(time.RFC3339),
+		})
+		if ok || err == nil {
+			t.Fatalf("expected invalid/missing IP %q to be denied with error, got ok=%v err=%v", badIP, ok, err)
+		}
+	}
+}
+
+func TestProxy_OutOfScopeCIDRBlockedOnHTTP_Redirect_And_Passthrough(t *testing.T) {
+	regoBytes, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allowedHits, excludedHits atomic.Int32
+	allowedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		allowedHits.Add(1)
+		if r.URL.Path == "/redir" {
+			http.Redirect(w, r, "http://excluded.example.com/", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer allowedSrv.Close()
+	excludedLn, err := net.Listen("tcp4", "127.0.0.130:0")
+	if err != nil {
+		t.Skipf("loopback 127.0.0.130 unavailable on host: %v", err)
+	}
+	defer excludedLn.Close()
+	go func() {
+		for {
+			c, err := excludedLn.Accept()
+			if err != nil {
+				return
+			}
+			excludedHits.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	allowedPort := allowedSrv.Listener.Addr().(*net.TCPAddr).Port
+	excludedPort := excludedLn.Addr().(*net.TCPAddr).Port
+	now := time.Now().UTC()
+	scope := contracts.ScopeRecord{
+		Version:      "1.1.0",
+		EngagementID: "eng-cidr-proxy",
+		InScope: contracts.InScope{
+			Hosts:          []string{"allowed.example.com", "excluded.example.com"},
+			CIDRs:          []string{"127.0.0.0/24"},
+			Ports:          []int{allowedPort, excludedPort},
+			IPVersions:     []int{4},
+			WildcardPolicy: "queue_for_admin",
+		},
+		OutOfScope: contracts.OutOfScope{
+			Hosts:          []string{},
+			CIDRs:          []string{"127.0.0.128/25"},
+			Paths:          []string{},
+			DangerousURLs:  []string{},
+			MethodsBlocked: []string{},
+		},
+		TiersAllowed: []contracts.Tier{contracts.TierSafeActive},
+		Limits: contracts.ScopeLimits{
+			MaxRPS: 20, MaxQueueDepth: 16, MaxWaitMS: 2000,
+			Window: contracts.ScopeWindow{
+				TZ: "UTC", Start: now.Add(-time.Minute).Format(time.RFC3339), End: now.Add(10 * time.Minute).Format(time.RFC3339),
+			},
+			HardStop: true,
+		},
+	}
+	pinnedDNS := map[string][]string{
+		"allowed.example.com":  {"127.0.0.1"},
+		"excluded.example.com": {"127.0.0.130"},
+	}
+
+	httpTP, err := NewTransparentProxy(context.Background(), Config{
+		JobID: "job-cidr-http", Tier: contracts.TierSafeActive, Scope: scope, PinnedDNS: pinnedDNS, RegoSource: string(regoBytes),
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy http: %v", err)
+	}
+	defer httpTP.Abort()
+
+	// Allowed .1 succeeds
+	recOK := httptest.NewRecorder()
+	httpTP.HandleHTTP(recOK, httptest.NewRequest(http.MethodGet, "http://allowed.example.com:"+strconv.Itoa(allowedPort)+"/", nil), "127.0.0.1", allowedPort, "")
+	if recOK.Code != http.StatusOK || allowedHits.Load() != 1 {
+		t.Fatalf("expected 200 on allowed .1, got %d hits=%d", recOK.Code, allowedHits.Load())
+	}
+	// Redirect target .130 in excluded /25 is blocked with 0 wire hits
+	recExcl := httptest.NewRecorder()
+	httpTP.HandleHTTP(recExcl, httptest.NewRequest(http.MethodGet, "http://excluded.example.com:"+strconv.Itoa(excludedPort)+"/", nil), "127.0.0.130", excludedPort, "")
+	if recExcl.Code != http.StatusForbidden || excludedHits.Load() != 0 {
+		t.Fatalf("expected 403 and 0 hits on excluded .130, got %d hits=%d", recExcl.Code, excludedHits.Load())
+	}
+
+	// TLS passthrough to .130 is also blocked with 0 wire hits
+	tlsTP, err := NewTransparentProxy(context.Background(), Config{
+		JobID: "job-cidr-tls", Tier: contracts.TierSafeActive, Scope: scope, PinnedDNS: pinnedDNS, RegoSource: string(regoBytes), Passthrough: true,
+	})
+	if err != nil {
+		t.Fatalf("NewTransparentProxy tls: %v", err)
+	}
+	defer tlsTP.Abort()
+
+	c, s := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); tlsTP.ServeTransparentTLS(s, "127.0.0.130", excludedPort) }()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = c.Write([]byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00})
+	_, _ = c.Read(make([]byte, 8))
+	_ = c.Close()
+	<-done
+	if excludedHits.Load() != 0 || tlsTP.TrafficStats().PassthroughRejections == 0 {
+		t.Fatalf("expected 0 hits and passthrough rejection for excluded .130, got hits=%d stats=%+v", excludedHits.Load(), tlsTP.TrafficStats())
 	}
 }

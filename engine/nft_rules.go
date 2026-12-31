@@ -36,6 +36,7 @@ type NftRuleSpec struct {
 	DNSStubIP           netip.Addr // Optional local pinned DNS stub IPv4 (static map only, no upstream)
 	DNSStubPort         int        // Optional local pinned DNS stub port
 	AllowedDests        []AllowedDest
+	ExcludedCIDRs       []netip.Prefix
 	SpeaksHTTP          bool
 	NeedsTLSPassthrough bool
 	RateLimitPerSec     int
@@ -112,7 +113,36 @@ func (s NftRuleSpec) Validate() error {
 			}
 		}
 	}
+	for _, p := range s.ExcludedCIDRs {
+		if !p.IsValid() {
+			return fmt.Errorf("invalid excluded CIDR %v", p)
+		}
+		if p.Addr().Is4In6() {
+			return fmt.Errorf("ipv4-mapped ipv6 excluded CIDR %s is not allowed", p)
+		}
+		if p.Masked() != p {
+			return fmt.Errorf("excluded CIDR %s has host bits set (want %s)", p, p.Masked())
+		}
+	}
 	return nil
+}
+
+func (s NftRuleSpec) normalizedExcludedCIDRs() (v4 []netip.Prefix, v6 []netip.Prefix) {
+	seen := make(map[netip.Prefix]struct{}, len(s.ExcludedCIDRs))
+	for _, p := range s.ExcludedCIDRs {
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		if p.Addr().Is4() {
+			v4 = append(v4, p)
+		} else {
+			v6 = append(v6, p)
+		}
+	}
+	sort.Slice(v4, func(i, j int) bool { return v4[i].String() < v4[j].String() })
+	sort.Slice(v6, func(i, j int) bool { return v6[i].String() < v6[j].String() })
+	return v4, v6
 }
 
 func (s NftRuleSpec) normalizedDests() []AllowedDest {
@@ -164,6 +194,7 @@ func RenderSetupRuleset(s NftRuleSpec) (string, error) {
 	for _, cname := range []string{
 		"allow_fwd",
 		"antispoof_drop",
+		"excluded_cidr_drop",
 		"udp_drop",
 		"default_drop_v6",
 		"default_drop_fwd",
@@ -179,6 +210,22 @@ func RenderSetupRuleset(s NftRuleSpec) (string, error) {
 	if s.ZAPAPIPort > 0 {
 		b.WriteString("  counter zap_api_drop { }\n")
 	}
+
+	v4Excl, v6Excl := s.normalizedExcludedCIDRs()
+
+	// Prerouting filter chain: runs BEFORE dstnat (-10) so excluded CIDRs are dropped before DNAT/redirect.
+	b.WriteString("\n  chain prerouting_filter {\n")
+	b.WriteString("    type filter hook prerouting priority dstnat - 20; policy accept;\n")
+	if !s.AllowIPv6 {
+		fmt.Fprintf(&b, "    iifname %q meta nfproto ipv6 counter name default_drop_v6 drop\n", s.BridgeName)
+	}
+	for _, p := range v4Excl {
+		fmt.Fprintf(&b, "    iifname %q ip daddr %s counter name excluded_cidr_drop drop\n", s.BridgeName, p)
+	}
+	for _, p := range v6Excl {
+		fmt.Fprintf(&b, "    iifname %q ip6 daddr %s counter name excluded_cidr_drop drop\n", s.BridgeName, p)
+	}
+	b.WriteString("  }\n")
 
 	// Declare one bounded (size 1) dynamic set for the shared per-job rate budget.
 	if !redirectToProxy && s.RateLimitPerSec > 0 && len(dests) > 0 {
@@ -203,6 +250,12 @@ func RenderSetupRuleset(s NftRuleSpec) (string, error) {
 	fmt.Fprintf(&b, "    iifname %q meta l4proto udp counter name udp_drop drop\n", s.BridgeName)
 	if s.ZAPAPIPort > 0 {
 		fmt.Fprintf(&b, "    iifname %q tcp dport %d counter name zap_api_drop drop\n", s.BridgeName, s.ZAPAPIPort)
+	}
+	for _, p := range v4Excl {
+		fmt.Fprintf(&b, "    iifname %q ip daddr %s counter name excluded_cidr_drop drop\n", s.BridgeName, p)
+	}
+	for _, p := range v6Excl {
+		fmt.Fprintf(&b, "    iifname %q ip6 daddr %s counter name excluded_cidr_drop drop\n", s.BridgeName, p)
 	}
 
 	if !redirectToProxy {
@@ -253,6 +306,12 @@ func RenderSetupRuleset(s NftRuleSpec) (string, error) {
 	b.WriteString("    type filter hook output priority -10; policy accept;\n")
 	b.WriteString("    ct state established,related accept\n")
 	fmt.Fprintf(&b, "    meta skuid %d ct mark set %s\n", s.ProxyUID, markHex)
+	for _, p := range v4Excl {
+		fmt.Fprintf(&b, "    meta skuid %d ip daddr %s counter name excluded_cidr_drop drop\n", s.ProxyUID, p)
+	}
+	for _, p := range v6Excl {
+		fmt.Fprintf(&b, "    meta skuid %d ip6 daddr %s counter name excluded_cidr_drop drop\n", s.ProxyUID, p)
+	}
 	for _, d := range dests {
 		fmt.Fprintf(&b, "    meta skuid %d ip daddr %s tcp dport %s counter name allow_output accept\n",
 			s.ProxyUID, d.IP, formatPortSet(d.Ports))

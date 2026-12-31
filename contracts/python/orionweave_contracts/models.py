@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Tier = Literal["passive", "safe-active", "intrusive"]
 Severity = Literal["info", "low", "medium", "high", "critical"]
+
+
+def parse_strict_cidr(raw: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    """Parse CIDR strictly, rejecting bare IPs, host bits, and IPv4-mapped IPv6 prefixes."""
+    s = raw.strip()
+    if not s:
+        raise ValueError("empty cidr")
+    if "/" not in s:
+        raise ValueError(f"CIDR {raw!r} must include a prefix length")
+    net = ipaddress.ip_network(s, strict=True)
+    if net.version == 6 and net.network_address.ipv4_mapped is not None:
+        raise ValueError(f"IPv4-mapped IPv6 CIDR {raw!r} is not allowed")
+    return net
 
 
 class ScopeWindow(BaseModel):
@@ -41,6 +55,7 @@ class InScope(BaseModel):
 class OutOfScope(BaseModel):
     model_config = ConfigDict(extra="forbid")
     hosts: list[str]
+    cidrs: list[str] | None = None
     paths: list[str]
     dangerous_urls: list[str]
     methods_blocked: list[str]
@@ -49,7 +64,7 @@ class OutOfScope(BaseModel):
 
 class ScopeRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    version: Literal["1.0.0"] = "1.0.0"
+    version: Literal["1.0.0", "1.1.0"] = "1.0.0"
     engagement_id: str = Field(min_length=1)
     consent_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     in_scope: InScope
@@ -58,6 +73,16 @@ class ScopeRecord(BaseModel):
     limits: ScopeLimits
     waf: Literal["client_allowlists_our_ips", "test_waf"] | None = None
     allow_intel_egress: bool = False
+
+    @model_validator(mode="after")
+    def _validate_cidrs_and_version(self) -> ScopeRecord:
+        if self.version == "1.0.0" and self.out_of_scope.cidrs:
+            raise ValueError("out_of_scope.cidrs requires scope version 1.1.0 (got 1.0.0)")
+        for c in self.in_scope.cidrs or []:
+            parse_strict_cidr(c)
+        for c in self.out_of_scope.cidrs or []:
+            parse_strict_cidr(c)
+        return self
 
 
 class ToolManifest(BaseModel):

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -264,14 +265,27 @@ func (s *LinuxSandbox) SetupNftables(ctx context.Context, jobID string, scope co
 		return fmt.Errorf("unknown job %q", jobID)
 	}
 
-	stub := proxy.NewPinnedDNSStub(pinnedIPs)
+	exclCIDRs, err := parseExcludedCIDRs(scope.OutOfScope.CIDRs)
+	if err != nil {
+		return err
+	}
+	filteredPinned, droppedPinned, err := filterExcludedPinnedIPs(pinnedIPs, exclCIDRs)
+	if err != nil {
+		return err
+	}
+	if len(droppedPinned) > 0 {
+		log.Printf("sandbox: dropped excluded pinned IPs for job %s: %v", jobID, droppedPinned)
+	}
+
+	stub := proxy.NewPinnedDNSStub(filteredPinned)
 	// Bind explicitly to GatewayIP:5353, never 0.0.0.0:5353.
 	if _, err := stub.Start(netip.AddrPortFrom(s.GatewayIP, defaultDNSStubPort).String()); err != nil {
 		return fmt.Errorf("start pinned dns stub on %s:%d: %w", s.GatewayIP, defaultDNSStubPort, err)
 	}
 	st.dnsStub = stub
 
-	st.spec.AllowedDests = buildAllowedDests(pinnedIPs, scope.InScope.Ports)
+	st.spec.ExcludedCIDRs = exclCIDRs
+	st.spec.AllowedDests = buildAllowedDests(filteredPinned, scope.InScope.Ports)
 	st.spec.AllowIPv6 = false
 
 	// Flush stale conntrack for PauseIP before loading ruleset.
@@ -615,6 +629,60 @@ func applyNft(ctx context.Context, rules string) error {
 		return fmt.Errorf("nft -f -: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
+}
+
+func parseExcludedCIDRs(raw []string) ([]netip.Prefix, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, c := range raw {
+		p, err := contracts.ParseStrictCIDR(c)
+		if err != nil {
+			return nil, fmt.Errorf("invalid out_of_scope.cidrs entry %q: %w", c, err)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func filterExcludedPinnedIPs(pinnedIPs map[string][]string, excludedCIDRs []netip.Prefix) (map[string][]string, map[string][]string, error) {
+	filtered := make(map[string][]string, len(pinnedIPs))
+	var dropped map[string][]string
+	for host, ips := range pinnedIPs {
+		if len(excludedCIDRs) == 0 {
+			filtered[host] = append([]string(nil), ips...)
+			continue
+		}
+		kept := make([]string, 0, len(ips))
+		for _, raw := range ips {
+			addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+			if err != nil {
+				continue
+			}
+			addr = addr.WithZone("").Unmap()
+			excluded := false
+			for _, p := range excludedCIDRs {
+				if p.Contains(addr) {
+					excluded = true
+					break
+				}
+			}
+			if excluded {
+				if dropped == nil {
+					dropped = make(map[string][]string)
+				}
+				dropped[host] = append(dropped[host], addr.String())
+				continue
+			}
+			kept = append(kept, addr.String())
+		}
+		if len(ips) > 0 && len(kept) == 0 {
+			return nil, dropped, fmt.Errorf("all pinned IPs for %q fall in out_of_scope.cidrs (%v)", host, dropped[host])
+		}
+		filtered[host] = kept
+	}
+	return filtered, dropped, nil
 }
 
 func buildAllowedDests(pinnedIPs map[string][]string, ports []int) []AllowedDest {

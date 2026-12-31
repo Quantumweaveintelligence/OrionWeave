@@ -77,10 +77,30 @@ type InScope struct {
 
 type OutOfScope struct {
 	Hosts                []string `json:"hosts"`
+	CIDRs                []string `json:"cidrs,omitempty"`
 	Paths                []string `json:"paths"`
 	DangerousURLs        []string `json:"dangerous_urls"`
 	MethodsBlocked       []string `json:"methods_blocked"`
 	APIEndpointsExcluded []string `json:"api_endpoints_excluded,omitempty"`
+}
+
+// ParseStrictCIDR parses a CIDR prefix and rejects malformed, host-bit, and IPv4-mapped IPv6 CIDRs.
+func ParseStrictCIDR(raw string) (netip.Prefix, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Prefix{}, fmt.Errorf("empty cidr")
+	}
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	if p.Addr().Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("ipv4-mapped ipv6 cidr %q is not allowed", raw)
+	}
+	if p.Masked() != p {
+		return netip.Prefix{}, fmt.Errorf("cidr %q has host bits set (want %s)", raw, p.Masked())
+	}
+	return p, nil
 }
 
 type ScopeRecord struct {
@@ -107,8 +127,14 @@ func (s ScopeRecord) SHA256() (string, error) {
 
 // Validate checks ScopeRecord structural and security-limit invariants.
 func (s ScopeRecord) Validate() error {
-	if s.Version != "1.0.0" {
-		return fmt.Errorf("unsupported scope version %q (want 1.0.0)", s.Version)
+	switch s.Version {
+	case "1.0.0":
+		if len(s.OutOfScope.CIDRs) > 0 {
+			return fmt.Errorf("out_of_scope.cidrs requires scope version 1.1.0 (got 1.0.0)")
+		}
+	case "1.1.0":
+	default:
+		return fmt.Errorf("unsupported scope version %q (want 1.0.0 or 1.1.0)", s.Version)
 	}
 	if strings.TrimSpace(s.EngagementID) == "" {
 		return fmt.Errorf("engagement_id is required")
@@ -173,8 +199,13 @@ func (s ScopeRecord) Validate() error {
 		}
 	}
 	for _, c := range s.InScope.CIDRs {
-		if _, err := netip.ParsePrefix(strings.TrimSpace(c)); err != nil {
+		if _, err := ParseStrictCIDR(c); err != nil {
 			return fmt.Errorf("invalid in_scope cidr %q: %w", c, err)
+		}
+	}
+	for _, c := range s.OutOfScope.CIDRs {
+		if _, err := ParseStrictCIDR(c); err != nil {
+			return fmt.Errorf("invalid out_of_scope cidr %q: %w", c, err)
 		}
 	}
 	if _, err := s.SHA256(); err != nil {
