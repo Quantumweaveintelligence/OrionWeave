@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1625,8 +1626,14 @@ func TestLinuxNftablesExcludedCIDRBlockedOnWire(t *testing.T) {
 		t.Fatalf("nft list table: %v", err)
 	}
 	nftText := string(nftOut)
-	if !strings.Contains(nftText, "counter name excluded_cidr_drop drop") || strings.Contains(nftText, "excluded_cidr_drop { packets 0 ") {
-		t.Fatalf("expected excluded_cidr_drop packets > 0 on wire:\n%s", nftText)
+	reExclDrop := regexp.MustCompile(`counter excluded_cidr_drop \{\s*packets ([0-9]+) bytes ([0-9]+)`)
+	m := reExclDrop.FindStringSubmatch(nftText)
+	if m == nil {
+		t.Fatalf("missing excluded_cidr_drop counter in nft output:\n%s", nftText)
+	}
+	pktCount, _ := strconv.Atoi(m[1])
+	if pktCount <= 0 {
+		t.Fatalf("expected excluded_cidr_drop packets > 0 on wire, got %s:\n%s", m[1], nftText)
 	}
 	if v6Hits.Load() != 0 {
 		t.Fatalf("expected 0 IPv6 hits, got %d", v6Hits.Load())
