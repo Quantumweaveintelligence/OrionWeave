@@ -8,6 +8,7 @@ allowed if {
 	tier_allowed
 	window_allowed
 	ip_version_allowed
+	ip_not_excluded
 	ssrf_safe
 	host_allowed
 	port_allowed
@@ -68,6 +69,37 @@ is_private_ip if {
 ip_in_scope_cidrs if {
 	some cidr in object.get(data.scope.in_scope, "cidrs", [])
 	net.cidr_contains(cidr, input.ip)
+}
+
+has_excluded_cidrs if {
+	count(object.get(data.scope.out_of_scope, "cidrs", [])) > 0
+}
+
+valid_input_ip if {
+	is_string(input.ip)
+	input.ip != ""
+	net.cidr_contains("0.0.0.0/0", input.ip)
+}
+
+valid_input_ip if {
+	is_string(input.ip)
+	input.ip != ""
+	net.cidr_contains("::/0", input.ip)
+}
+
+ip_in_excluded_cidrs if {
+	some cidr in object.get(data.scope.out_of_scope, "cidrs", [])
+	net.cidr_contains(cidr, input.ip)
+}
+
+ip_not_excluded if {
+	not has_excluded_cidrs
+	object.get(input, "ip", "") == ""
+}
+
+ip_not_excluded if {
+	valid_input_ip
+	not ip_in_excluded_cidrs
 }
 
 ssrf_safe if {

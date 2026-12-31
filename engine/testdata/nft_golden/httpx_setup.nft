@@ -2,6 +2,7 @@ create table inet ow_job_3b1cd8fd
 table inet ow_job_3b1cd8fd {
   counter allow_fwd { }
   counter antispoof_drop { }
+  counter excluded_cidr_drop { }
   counter udp_drop { }
   counter default_drop_v6 { }
   counter default_drop_fwd { }
@@ -11,6 +12,11 @@ table inet ow_job_3b1cd8fd {
   counter allow_output { }
   counter default_drop_output { }
   counter redirect_cnt { }
+
+  chain prerouting_filter {
+    type filter hook prerouting priority dstnat - 20; policy accept;
+    iifname "ow-br-3b1cd8fd" meta nfproto ipv6 counter name default_drop_v6 drop
+  }
 
   chain forward {
     type filter hook forward priority -10; policy accept;

@@ -392,3 +392,61 @@ test_connect_method_blocked if {
 		"is_connect": true,
 	}
 }
+
+# out_of_scope.cidrs: excluded /25 inside in-scope /24 denied even when host is in_scope.hosts;
+# invalid/missing input.ip denied when exclusions exist.
+test_out_of_scope_cidrs_and_invalid_input_ip if {
+	excl_scope := json.patch(base_scope, [
+		{"op": "add", "path": "/in_scope/cidrs/-", "value": "198.51.100.0/24"},
+		{"op": "add", "path": "/out_of_scope/cidrs", "value": ["198.51.100.128/25"]},
+	])
+	# Allowed .10 inside /24 outside /25
+	allowed with data.scope as excl_scope with input as {
+		"host": "www.example.com",
+		"ip": "198.51.100.10",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+	# Excluded .130 inside /25 denied even when host matches in_scope.hosts
+	not allowed with data.scope as excl_scope with input as {
+		"host": "www.example.com",
+		"ip": "198.51.100.130",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+	# Unparseable "<nil>" and empty "" input.ip denied when exclusions exist
+	not allowed with data.scope as excl_scope with input as {
+		"host": "www.example.com",
+		"ip": "<nil>",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+	not allowed with data.scope as excl_scope with input as {
+		"host": "www.example.com",
+		"ip": "",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+	# Unparseable "<nil>" denied even without exclusions
+	not allowed with data.scope as base_scope with input as {
+		"host": "www.example.com",
+		"ip": "<nil>",
+		"port": 443,
+		"method": "GET",
+		"path": "/",
+		"tier": "safe-active",
+		"time": "2026-12-12T23:00:00+05:30",
+	}
+}

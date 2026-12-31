@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
+	"strings"
 
 	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/storage/inmem"
@@ -28,7 +30,8 @@ type PolicyInput struct {
 
 // OPAEvaluator embeds OPA with a pre-prepared query for sub-millisecond scope decisions.
 type OPAEvaluator struct {
-	prepared rego.PreparedEvalQuery
+	prepared         rego.PreparedEvalQuery
+	hasExcludedCIDRs bool
 }
 
 // NewOPAEvaluator compiles policy/scope.rego with the given ScopeRecord into memory.
@@ -54,11 +57,22 @@ func NewOPAEvaluator(ctx context.Context, regoSource string, scope contracts.Sco
 	if err != nil {
 		return nil, fmt.Errorf("prepare opa query: %w", err)
 	}
-	return &OPAEvaluator{prepared: pq}, nil
+	return &OPAEvaluator{
+		prepared:         pq,
+		hasExcludedCIDRs: len(scope.OutOfScope.CIDRs) > 0,
+	}, nil
 }
 
 // Allowed evaluates data.orionweave.scope.allowed for a single request.
 func (e *OPAEvaluator) Allowed(ctx context.Context, in PolicyInput) (bool, error) {
+	ipStr := strings.TrimSpace(in.IP)
+	if ipStr == "" {
+		if e.hasExcludedCIDRs {
+			return false, fmt.Errorf("policy input ip is required when out_of_scope.cidrs is configured")
+		}
+	} else if _, err := netip.ParseAddr(ipStr); err != nil {
+		return false, fmt.Errorf("invalid policy input ip %q: %w", in.IP, err)
+	}
 	rs, err := e.prepared.Eval(ctx, rego.EvalInput(in))
 	if err != nil {
 		return false, fmt.Errorf("eval opa: %w", err)

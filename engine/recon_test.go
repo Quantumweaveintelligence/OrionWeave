@@ -350,3 +350,57 @@ func TestReconAuditHashChainAndIntelOptIn(t *testing.T) {
 		t.Fatalf("expected non-ASCII domain logged as blocked with reason, got %+v", res2.Blocked)
 	}
 }
+
+func TestReconOrchestrator_OutOfScopeCIDRsBlocked(t *testing.T) {
+	scope := testReconScope()
+	scope.Version = "1.1.0"
+	scope.InScope.CIDRs = []string{"93.184.216.0/24"}
+	scope.OutOfScope.CIDRs = []string{"93.184.216.128/25"}
+
+	gate := &fakeScopeGate{allowedHosts: map[string]bool{"www.example.com": true}}
+	runner := &fakeReconRunner{
+		outputs: map[string]ReconStepOutput{
+			"dnsx": {
+				ResolvedIPs: map[string][]string{"www.example.com": {"93.184.216.10", "93.184.216.130"}},
+			},
+			"cdncheck": {SharedCDNs: map[string]bool{}},
+			"naabu":    {OpenPorts: map[string][]int{"93.184.216.10": {443}}},
+			"tlsx":     {TLSPorts: map[string][]int{"93.184.216.10": {443}}},
+		},
+	}
+	orch := NewReconOrchestrator(gate, runner, ReconConfig{RunID: "run-cidr-block"})
+	res, err := orch.Run(context.Background(), scope)
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	var allowed10, blocked130 bool
+	for _, a := range res.Allowed {
+		if a.Value == "93.184.216.10" {
+			allowed10 = true
+		}
+	}
+	for _, b := range res.Blocked {
+		if b.Value == "93.184.216.130" && strings.Contains(b.Reason, "out_of_scope.cidrs") {
+			blocked130 = true
+		}
+	}
+	if !allowed10 || !blocked130 {
+		t.Fatalf("expected .10 allowed and .130 blocked by out_of_scope.cidrs, got allowed=%v blocked=%v", res.Allowed, res.Blocked)
+	}
+
+	var dummy []ScopedAsset
+	seen := make(map[string]struct{})
+	orch.checkAndRecordDomain(context.Background(), &res, seen, scope, "93.184.216.131", "scope", &dummy)
+	if len(dummy) != 0 {
+		t.Fatalf("expected excluded literal IP not added to allowedDomains, got %+v", dummy)
+	}
+	var blocked131 bool
+	for _, b := range res.Blocked {
+		if b.Value == "93.184.216.131" && strings.Contains(b.Reason, "out_of_scope.cidrs") {
+			blocked131 = true
+		}
+	}
+	if !blocked131 {
+		t.Fatalf("expected literal IP 93.184.216.131 in res.Blocked, got %+v", res.Blocked)
+	}
+}

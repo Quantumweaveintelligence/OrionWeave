@@ -278,6 +278,13 @@ func (o *ReconOrchestrator) checkAndRecordDomain(ctx context.Context, res *Recon
 		o.record(res, seen, AssetDomain, raw, source, DecisionBlocked, "pivot cap reached (max_assets)")
 		return
 	}
+	if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+		unmapped := ip.WithZone("").Unmap()
+		if matched, cidr := ipInExcludedCIDRs(unmapped, scope.OutOfScope.CIDRs); matched {
+			o.record(res, seen, AssetIP, unmapped.String(), source, DecisionBlocked, fmt.Sprintf("IP in out_of_scope.cidrs (%s)", cidr))
+			return
+		}
+	}
 	domain, err := ValidateDomain(raw)
 	if err != nil {
 		o.record(res, seen, AssetDomain, raw, source, DecisionBlocked, fmt.Sprintf("invalid domain: %v", err))
@@ -307,6 +314,10 @@ func (o *ReconOrchestrator) checkAndRecordIP(res *ReconResult, seen map[string]s
 	}
 	if isDeniedOrNonPublicIP(addr) {
 		o.record(res, seen, AssetIP, addr.String(), source, DecisionBlocked, "SSRF guard: non-public/mapped/reserved IP")
+		return
+	}
+	if matched, cidr := ipInExcludedCIDRs(unmapped, scope.OutOfScope.CIDRs); matched {
+		o.record(res, seen, AssetIP, unmapped.String(), source, DecisionBlocked, fmt.Sprintf("IP in out_of_scope.cidrs (%s)", cidr))
 		return
 	}
 	if len(res.Allowed) >= o.cfg.MaxAssets {
@@ -347,11 +358,29 @@ func (o *ReconOrchestrator) checkAndRecordURL(ctx context.Context, res *ReconRes
 			o.record(res, seen, AssetURL, cleanURL, source, DecisionBlocked, "SSRF guard: non-public URL host")
 			return
 		}
+		if matched, cidr := ipInExcludedCIDRs(unmapped, scope.OutOfScope.CIDRs); matched {
+			o.record(res, seen, AssetURL, cleanURL, source, DecisionBlocked, fmt.Sprintf("URL host IP in out_of_scope.cidrs (%s)", cidr))
+			return
+		}
 	}
 	dec, reason := o.gate.IsURLAllowed(ctx, cleanURL, scope)
 	if asset, ok := o.record(res, seen, AssetURL, cleanURL, source, dec, reason); ok && dec == DecisionAllowed {
 		*allowedURLs = append(*allowedURLs, asset)
 	}
+}
+
+func ipInExcludedCIDRs(addr netip.Addr, cidrs []string) (bool, string) {
+	addr = addr.WithZone("").Unmap()
+	for _, raw := range cidrs {
+		p, err := contracts.ParseStrictCIDR(raw)
+		if err != nil {
+			return true, raw
+		}
+		if p.Contains(addr) {
+			return true, p.String()
+		}
+	}
+	return false, ""
 }
 
 func allowsIPv6(versions []int) bool {

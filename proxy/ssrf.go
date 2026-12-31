@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+
+	contracts "github.com/quantumweave/orionweave/contracts/go"
 )
 
 var (
@@ -33,26 +35,34 @@ func mustPrefixes(cidrs ...string) []netip.Prefix {
 	return out
 }
 
-// SSRFGuard validates IPs against unconditional metadata/link-local denylists
-// and scope-permitted private ranges.
+// SSRFGuard validates IPs against unconditional metadata/link-local denylists,
+// out-of-scope excluded CIDRs, and scope-permitted private ranges.
 type SSRFGuard struct {
-	scopeCIDRs []netip.Prefix
-	scopeHosts map[string]struct{}
-	allowV4    bool
-	allowV6    bool
+	scopeCIDRs    []netip.Prefix
+	excludedCIDRs []netip.Prefix
+	scopeHosts    map[string]struct{}
+	allowV4       bool
+	allowV6       bool
 }
 
-// NewSSRFGuard builds a guard from the engagement's in-scope CIDRs, hosts, and IP versions.
-func NewSSRFGuard(cidrs, hosts []string, ipVersions []int) (*SSRFGuard, error) {
+// NewSSRFGuard builds a guard from the engagement's in-scope CIDRs, excluded CIDRs, hosts, and IP versions.
+func NewSSRFGuard(cidrs, excludedCIDRs, hosts []string, ipVersions []int) (*SSRFGuard, error) {
 	g := &SSRFGuard{
 		scopeHosts: make(map[string]struct{}, len(hosts)),
 	}
 	for _, c := range cidrs {
-		p, err := netip.ParsePrefix(strings.TrimSpace(c))
+		p, err := contracts.ParseStrictCIDR(c)
 		if err != nil {
 			return nil, fmt.Errorf("invalid scope cidr %q: %w", c, err)
 		}
 		g.scopeCIDRs = append(g.scopeCIDRs, p)
+	}
+	for _, c := range excludedCIDRs {
+		p, err := contracts.ParseStrictCIDR(c)
+		if err != nil {
+			return nil, fmt.Errorf("invalid excluded cidr %q: %w", c, err)
+		}
+		g.excludedCIDRs = append(g.excludedCIDRs, p)
 	}
 	for _, h := range hosts {
 		g.scopeHosts[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
@@ -99,6 +109,11 @@ func (g *SSRFGuard) CheckDial(host string, rawIP string) (netip.Addr, error) {
 	}
 	if addr.Is6() && !g.allowV6 {
 		return netip.Addr{}, fmt.Errorf("ipv6 disabled in scope")
+	}
+	for _, p := range g.excludedCIDRs {
+		if p.Contains(addr) {
+			return netip.Addr{}, fmt.Errorf("ip %s in out_of_scope cidr %s", addr, p)
+		}
 	}
 	for _, p := range alwaysDeniedPrefixes {
 		if p.Contains(addr) {

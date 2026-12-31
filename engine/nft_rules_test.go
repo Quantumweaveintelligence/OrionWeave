@@ -326,3 +326,51 @@ func TestNftRulesTLSToolsPassthroughNoDNAT(t *testing.T) {
 		})
 	}
 }
+
+func TestNftRules_ExcludedCIDRsDropBeforeAcceptAndDNAT(t *testing.T) {
+	spec := testHttpxSpec(t)
+	spec.ExcludedCIDRs = []netip.Prefix{
+		netip.MustParsePrefix("198.51.100.128/25"),
+		netip.MustParsePrefix("2001:db8:1:8000::/49"),
+	}
+	rules, err := RenderSetupRuleset(spec)
+	if err != nil {
+		t.Fatalf("RenderSetupRuleset: %v", err)
+	}
+	// Prerouting filter chain must run before dstnat (-10) and must not put drops inside nat chain.
+	preFilterIdx := strings.Index(rules, "chain prerouting_filter {\n    type filter hook prerouting priority dstnat - 20;")
+	preNatIdx := strings.Index(rules, "chain prerouting {\n    type nat hook prerouting priority dstnat - 10;")
+	if preFilterIdx < 0 || preNatIdx < 0 || preFilterIdx > preNatIdx {
+		t.Fatalf("expected prerouting_filter (dstnat - 20) before prerouting nat (dstnat - 10):\n%s", rules)
+	}
+	natSection := rules[preNatIdx:]
+	if strings.Contains(natSection, " drop") {
+		t.Fatalf("nat prerouting chain must not contain drop rules:\n%s", natSection)
+	}
+	for _, want := range []string{
+		`ip daddr 198.51.100.128/25 counter name excluded_cidr_drop drop`,
+		`ip6 daddr 2001:db8:1:8000::/49 counter name excluded_cidr_drop drop`,
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("missing rule %q in:\n%s", want, rules)
+		}
+	}
+	// Output chain: excluded_cidr_drop must appear before allow_output accept.
+	outIdx := strings.Index(rules, "chain output {")
+	outSection := rules[outIdx:]
+	if strings.Index(outSection, "excluded_cidr_drop drop") > strings.Index(outSection, "allow_output accept") {
+		t.Fatalf("excluded_cidr_drop must appear before allow_output accept:\n%s", outSection)
+	}
+
+	// Host-bit and IPv4-mapped excluded CIDRs must fail validation.
+	for _, bad := range []netip.Prefix{
+		netip.MustParsePrefix("198.51.100.5/24"),
+		netip.MustParsePrefix("::ffff:198.51.100.0/120"),
+	} {
+		badSpec := testHttpxSpec(t)
+		badSpec.ExcludedCIDRs = []netip.Prefix{bad}
+		if err := badSpec.Validate(); err == nil {
+			t.Fatalf("expected ExcludedCIDRs=%s to fail validation", bad)
+		}
+	}
+}
