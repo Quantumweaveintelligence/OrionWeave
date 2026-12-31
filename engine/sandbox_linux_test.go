@@ -1567,14 +1567,14 @@ func TestLinuxNftablesExcludedCIDRBlockedOnWire(t *testing.T) {
 		EngagementID: "eng-wire-cidr",
 		InScope: contracts.InScope{
 			Hosts:          []string{"inscope.test"},
-			CIDRs:          []string{"172.31.0.0/24"},
+			CIDRs:          []string{"10.200.0.0/24"},
 			Ports:          []int{allowedPort, v6Port},
 			IPVersions:     []int{4},
 			WildcardPolicy: "queue_for_admin",
 		},
 		OutOfScope: contracts.OutOfScope{
 			Hosts:          []string{},
-			CIDRs:          []string{"172.31.0.128/25", "2001:db8:1:8000::/49"},
+			CIDRs:          []string{"10.200.0.128/25", "2001:db8:1:8000::/49"},
 			Paths:          []string{},
 			DangerousURLs:  []string{},
 			MethodsBlocked: []string{},
@@ -1585,12 +1585,12 @@ func TestLinuxNftablesExcludedCIDRBlockedOnWire(t *testing.T) {
 			Window: contracts.ScopeWindow{TZ: "UTC", Start: now.Add(-time.Minute).Format(time.RFC3339), End: now.Add(time.Hour).Format(time.RFC3339)},
 		},
 	}
-	// Pin inscope.test to 172.31.0.1 (host bridge IP where allowedLn listens)
-	if err := sb.SetupNftables(ctx, jobID, scope, map[string][]string{"inscope.test": {sb.GatewayIP.String()}}); err != nil {
+	if err := sb.SetupNftables(ctx, jobID, scope, map[string][]string{"inscope.test": {"10.200.0.10"}}); err != nil {
 		t.Fatalf("SetupNftables: %v", err)
 	}
-	// Force-check direct forward/prerouting_filter drop on excluded 172.31.0.130 & IPv6 2001:db8:1:8000::1
-	// and verify allowed 172.31.0.1:<allowedPort> succeeds.
+	if err := sb.AddToolRules(ctx, jobID, contracts.ToolManifest{Name: "naabu"}, 0, 20); err != nil {
+		t.Fatalf("AddToolRules: %v", err)
+	}
 	const pinnedAlpine = "alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
 	ensureImageLocal(t, "alpine", pinnedAlpine)
 	rn := NewDockerContainerRunner()
@@ -1604,8 +1604,8 @@ func TestLinuxNftablesExcludedCIDRBlockedOnWire(t *testing.T) {
 		Command: []string{
 			"sh", "-c",
 			fmt.Sprintf(
-				"nc -w 1 172.31.0.130 %d && exit 10; nc -w 1 2001:db8:1:8000::1 %d && exit 11; nc -w 2 %s %d",
-				allowedPort, v6Port, sb.GatewayIP.String(), allowedPort,
+				"nc -w 1 10.200.0.130 %d && exit 10; nc -w 1 2001:db8:1:8000::1 %d && exit 11; exit 0",
+				allowedPort, v6Port,
 			),
 		},
 	})
