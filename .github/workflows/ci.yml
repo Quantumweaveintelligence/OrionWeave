@@ -171,8 +171,8 @@ jobs:
           echo "$OUT2" | grep -q "missing expected rules in naabu setup ruleset"
 
           rm -rf /tmp/ow-selftest && cp -a . /tmp/ow-selftest
-          sed -i 's/delArgs, err := ConntrackDeleteArgs(st.spec.PauseIP, st.spec.JobMark)/delArgs, err := [][]string(nil), error(nil)/' /tmp/ow-selftest/engine/sandbox_linux.go
-          if grep -q 'ConntrackDeleteArgs(st.spec.PauseIP, st.spec.JobMark)' /tmp/ow-selftest/engine/sandbox_linux.go; then
+          sed -i 's/delArgs, err := ConntrackDeleteArgs(spec.PauseIP, spec.JobMark)/delArgs, err := [][]string(nil), error(nil)/' /tmp/ow-selftest/engine/sandbox_linux.go
+          if grep -q 'ConntrackDeleteArgs(spec.PauseIP, spec.JobMark)' /tmp/ow-selftest/engine/sandbox_linux.go; then
             echo "ERROR: Mutation 3 sed did not match!"
             exit 1
           fi
