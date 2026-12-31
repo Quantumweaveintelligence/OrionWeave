@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/tester"
 	"github.com/quantumweave/orionweave/contracts/go"
 )
 
@@ -2868,4 +2870,37 @@ func TestProxy_OutOfScopeCIDRBlockedOnHTTP_Redirect_And_Passthrough(t *testing.T
 	if excludedHits.Load() != 0 || tlsTP.TrafficStats().PassthroughRejections == 0 {
 		t.Fatalf("expected 0 hits and passthrough rejection for excluded .130, got hits=%d stats=%+v", excludedHits.Load(), tlsTP.TrafficStats())
 	}
+}
+
+func TestOPAPolicyRegoSuite(t *testing.T) {
+	scopeSrc, err := os.ReadFile(filepath.Join("..", "policy", "scope.rego"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	testSrc, err := os.ReadFile(filepath.Join("..", "policy", "scope_test.rego"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	modules := map[string]*ast.Module{
+		"scope.rego":      ast.MustParseModuleWithOpts(string(scopeSrc), ast.ParserOptions{RegoVersion: ast.RegoV1}),
+		"scope_test.rego": ast.MustParseModuleWithOpts(string(testSrc), ast.ParserOptions{RegoVersion: ast.RegoV1}),
+	}
+	ch, err := tester.NewRunner().Run(context.Background(), modules)
+	if err != nil {
+		t.Fatalf("opa tester Run: %v", err)
+	}
+	count := 0
+	for res := range ch {
+		count++
+		if res.Fail || res.Error != nil {
+			t.Fatalf("rego test %s.%s failed: fail=%v err=%v", res.Package, res.Name, res.Fail, res.Error)
+		}
+		if res.Skip {
+			t.Fatalf("rego test %s.%s unexpectedly skipped", res.Package, res.Name)
+		}
+	}
+	if count == 0 {
+		t.Fatal("expected at least 1 rego test in scope_test.rego")
+	}
+	t.Logf("executed %d Rego tests in policy/scope_test.rego", count)
 }

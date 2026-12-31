@@ -356,18 +356,22 @@ func (s *LinuxSandbox) RemoveToolRules(ctx context.Context, jobID string, _ stri
 func (s *LinuxSandbox) Abort(ctx context.Context, jobID string) error {
 	s.mu.Lock()
 	st, ok := s.jobs[jobID]
+	var spec NftRuleSpec
+	if ok {
+		spec = st.spec
+	}
 	s.mu.Unlock()
 	if !ok {
 		return nil
 	}
-	rules, err := RenderAbortRuleset(st.spec)
+	rules, err := RenderAbortRuleset(spec)
 	if err != nil {
 		return err
 	}
 	if err := applyNft(ctx, rules); err != nil {
 		return err
 	}
-	delArgs, err := ConntrackDeleteArgs(st.spec.PauseIP, st.spec.JobMark)
+	delArgs, err := ConntrackDeleteArgs(spec.PauseIP, spec.JobMark)
 	if err != nil {
 		return err
 	}
