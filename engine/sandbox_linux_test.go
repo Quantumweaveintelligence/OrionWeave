@@ -1591,9 +1591,11 @@ func TestLinuxNftablesExcludedCIDRBlockedOnWire(t *testing.T) {
 	}
 	// Force-check direct forward/prerouting_filter drop on excluded 172.31.0.130 & IPv6 2001:db8:1:8000::1
 	// and verify allowed 172.31.0.1:<allowedPort> succeeds.
+	const pinnedAlpine = "alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+	ensureImageLocal(t, "alpine", pinnedAlpine)
 	rn := NewDockerContainerRunner()
 	cid, err := rn.Create(ctx, ContainerSpec{
-		Image:       "alpine:3.21",
+		Image:       pinnedAlpine,
 		NetworkMode: "container:" + pauseID,
 		Runtime:     "runsc",
 		ReadOnly:    true,
